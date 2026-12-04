@@ -2,7 +2,8 @@
 
 ## Project Structure & Module Organization
 - `Cargo.toml`: Rust crate metadata and dependencies (`serde`, `serde_json`).
-- `src/main.rs`: Single-binary CLI (`otl`) that parses Sidekick Plus `.OTL` files and prints JSON, text, or canonical dumps.
+- `src/main.rs`: Single-binary CLI (`otl`) that parses Sidekick Plus `.OTL` files and prints JSON, text, or canonical dumps; also an `.OTL` writer (`serialize_tree_to_otl`), so far used by the tests.
+- `about_skplus/cmds_key_mappings.md`: the Outliner's commands and keys, transcribed from the 1988 handbook; `make skpdoc` renders it to PDF.
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs of `--canon`, and archive snapshots to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
 - `README.md`: Background and roadmap. No separate library modules yet.
@@ -13,7 +14,8 @@
   - Run: `make run ARGS='--canon path/to/file.OTL'`
   - JSON: `make json FILE=path/to/file.OTL`
   - Canon diff: `make diff PREV=prev.OTL CURR=curr.OTL CURSOR=1`
-  - Watch: `make watch TARGET=<file|dir> ARGS='--validate'` (needs `inotifywait`, `diff`, `awk`).
+  - Watch: `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` (default `~/SKPLUS`; needs `inotifywait`, `diff`, `awk`).
+  - Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
   - Hygiene: `make check` (fmt + clippy + test). See all: `make help`.
 - Cargo (alternative): `cargo build --release`, `cargo run -- --canon file.OTL`, `cargo fmt --all`, `cargo clippy -- -D warnings`, `cargo test`.
 
@@ -24,8 +26,8 @@
 - Keep `main.rs` focused on CLI/IO; prefer small pure helpers for parsing/rendering.
 
 ## Testing Guidelines
-- Current status: no tests checked in. Add unit tests under `#[cfg(test)]` in `src/main.rs` or create `tests/` for integration.
-- Suggested: golden tests for `--canon` output and JSON structure. Run with `cargo test`.
+- Unit tests live under `#[cfg(test)]` in `src/main.rs`: parsing, tree building, a golden `--canon` test, and a tree → `.OTL` → tree round trip. Run with `cargo test` (or `make check`).
+- Two tests are `#[ignore]`d: `roundtrip_real_dir` (run by `make roundtrip`) and `generate_sample_tree_otl`, which writes a sample `.OTL` under `target/` to open in SKPLUS.
 - Keep tests deterministic (normalize CRLF to LF as the app does).
 
 ## Commit & Pull Request Guidelines

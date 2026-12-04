@@ -8,7 +8,8 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 - Run: `make run ARGS='--canon path/to/file.OTL'`
 - JSON: `make json FILE=path/to/file.OTL`
 - Diff: `make diff PREV=prev.OTL CURR=curr.OTL CURSOR=1`
-- Watch: `make watch TARGET=<file|dir> ARGS='--validate'` (needs `inotifywait`, `diff`, `awk`).
+- Watch: `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` (default `~/SKPLUS`; needs `inotifywait`, `diff`, `awk`).
+- Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
 - Hygiene: `make check` (fmt + clippy + test). All targets: `make help`.
 
 # Storytime
