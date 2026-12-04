@@ -1,0 +1,6 @@
+# Whatever cargo runs (the tests, `cargo run`) gets at most 4 GB of address
+# space. A test that allocates without end then fails by itself; without the
+# limit one took 109 GB, and the kernel's out-of-memory kill of it stopped the
+# terminal it had been started from (2026-12-04).
+[target.'cfg(target_os = "linux")']
+runner = ["prlimit", "--as=4294967296", "--core=0"]

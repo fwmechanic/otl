@@ -2,6 +2,7 @@
 
 ## Project Structure & Module Organization
 - `Cargo.toml`: Rust crate metadata and dependencies (`serde`, `serde_json`, `crossterm`, `ratatui`). One library and two programs; `cargo run` runs `otl`.
+- `.cargo/config.toml`: whatever cargo runs (the tests, `cargo run`) gets at most 4 GB of memory, through `prlimit`. A test that allocates without end then fails by itself; one without the limit took 109 GB and brought the terminal down with it. Keep it, and run a test binary by hand the same way.
 - `src/lib.rs`: the library both programs share. Nothing in it knows about a terminal.
   - `src/format.rs`: the `.OTL` reader (`parse_otl`, `build_tree`) and writer (`serialize_tree_to_otl`).
   - `src/key.rs`: a key press, named as the handbook names it (`kp+`, `c-i`, `a-enter`); two modifiers held at once are written `ca-=`.
