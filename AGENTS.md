@@ -4,6 +4,8 @@
 - `Cargo.toml`: Rust crate metadata and dependencies (`serde`, `serde_json`).
 - `src/main.rs`: Single-binary CLI (`otl`) that parses Sidekick Plus `.OTL` files and prints JSON, text, or canonical dumps; also an `.OTL` writer (`serialize_tree_to_otl`), so far used by the tests.
 - `about_skplus/cmds_key_mappings.md`: the Outliner's commands and keys, transcribed from the 1988 handbook; `make skpdoc` renders it to PDF.
+- `about_skplus/otl_file_format.md`: the `.OTL` format in full, with the evidence for each part (SKPlus's load/save code, the real files, runs of the real program). Change the parser or writer only in step with it.
+- `testdata/skplus_features.OTL`: a small outline that SideKick Plus 1.00A loaded and saved back byte for byte; the tests read and re-write it.
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs of `--canon`, and archive snapshots to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
 - `README.md`: Background and roadmap. No separate library modules yet.
@@ -26,8 +28,8 @@
 - Keep `main.rs` focused on CLI/IO; prefer small pure helpers for parsing/rendering.
 
 ## Testing Guidelines
-- Unit tests live under `#[cfg(test)]` in `src/main.rs`: parsing, tree building, a golden `--canon` test, and a tree → `.OTL` → tree round trip. Run with `cargo test` (or `make check`).
-- Two tests are `#[ignore]`d: `roundtrip_real_dir` (run by `make roundtrip`) and `generate_sample_tree_otl`, which writes a sample `.OTL` under `target/` to open in SKPLUS.
+- Unit tests live under `#[cfg(test)]` at the end of `src/main.rs`: text packing, parsing, tree building, a golden `--canon` test, what is rejected, and byte-for-byte `.OTL` → tree → `.OTL` round trips, one of them on `testdata/skplus_features.OTL`. Run with `cargo test` (or `make check`).
+- Two tests are `#[ignore]`d: `roundtrip_real_dir` (run by `make roundtrip`), which must reproduce every complete file byte for byte or differ only by spaces SKPlus left unfolded, and `generate_sample_tree_otl`, which writes a sample `.OTL` under `target/` to open in SKPLUS.
 - Keep tests deterministic (normalize CRLF to LF as the app does).
 
 ## Commit & Pull Request Guidelines
@@ -36,5 +38,5 @@
 - CI hygiene: run `cargo fmt`, `cargo clippy`, and `cargo test` locally before opening.
 
 ## Security & Configuration Tips
-- The tool reads untrusted `.OTL`; bounds checks exist, but avoid committing sample binaries with sensitive data.
+- The tool reads untrusted `.OTL`; bounds checks exist, but avoid committing sample binaries with sensitive data. A file without the `1A 93` magic or without its closing `1A` is an error (exit 1), which is how `watch-otl.sh` tells an unfinished write.
 - `watch-otl.sh` env: `OTL_ARCHDIR` to set archive location; `ALWAYS_ARCHIVE=1` to archive even when canonical is unchanged.

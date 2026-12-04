@@ -12,6 +12,13 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 - Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
 - Hygiene: `make check` (fmt + clippy + test). All targets: `make help`.
 
+# File format
+
+`about_skplus/otl_file_format.md` describes the format in full, with the
+evidence for each part: SideKick Plus's own load and save code, the files
+under `~/SKPLUS`, and test files run through the real program.
+`testdata/skplus_features.OTL` is one of those test files.
+
 # Storytime
 
 As someone who *actually used* DOS-era outliners (and found them VERY
