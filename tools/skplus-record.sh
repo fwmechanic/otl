@@ -3,9 +3,10 @@
 # the editor must replay.
 #
 #   tools/skplus-record.sh CASE INPUT.OTL KEY...
+#   tools/skplus-record.sh CASE new KEY...        SKPlus starts with no file
 #
 # Writes testdata/cases/CASE/:
-#   in.OTL      the outline SKPlus was given
+#   in.OTL      the outline SKPlus was given (none: it started a new outline)
 #   keys.txt    the KEYs, one to a line: handbook key names, and text:... for typing
 #   out.OTL     the file SKPlus saved on f2, pressed after the last KEY
 #   screen.txt  its screen after the last KEY as text, with the cursor's place and
@@ -16,23 +17,27 @@
 #
 # Needs what tools/skplus-run.sh needs (tools/skplus-setup.sh once).
 set -euo pipefail
-[ $# -ge 2 ] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 CASE=$1; IN=$2; shift 2
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
 OUT=$REPO/target/skplus/out
 DEST=$REPO/testdata/cases/$CASE
 
-# Four pictures a moment apart: the cursor blinks, and is the cell that differs.
-"$REPO/tools/skplus-run.sh" "$CASE" "$IN" "$@" sleep:0.4 \
-  "shot:${CASE}_a" sleep:0.13 "shot:${CASE}_b" sleep:0.13 "shot:${CASE}_c" sleep:0.13 "shot:${CASE}_d" \
-  f2 sleep:1 >/dev/null
+# Two pictures, with the cursor on and off: it blinks, and is the cell that differs.
+# Then f2 twice: when SKPlus has a "Cannot ..." box up, the first f2 only takes
+# the box away and the second saves.
+# Only the window is watched (rows 1 to 45 of the screen, 16 pixels each in the
+# picture), not the clock on the frame below it.
+rm -f "$OUT/${CASE}"_[ab].png
+"$REPO/tools/skplus-run.sh" "$CASE" "$IN" "$@" sleep:0.4 "blink:${CASE}:1280x720+0+16" f2 sleep:0.6 f2 sleep:1 >/dev/null
 
 mkdir -p "$DEST"
-[ "$IN" -ef "$DEST/in.OTL" ] || cp "$IN" "$DEST/in.OTL"
+if [ "$IN" = new ]; then rm -f "$DEST/in.OTL"; else [ "$IN" -ef "$DEST/in.OTL" ] || cp "$IN" "$DEST/in.OTL"; fi
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$DEST/keys.txt"; else : > "$DEST/keys.txt"; fi
 cp "$OUT/$CASE.OTL" "$DEST/out.OTL"
-"$REPO/tools/skplus-screen.py" read "$OUT/${CASE}"_[abcd].png \
+"$REPO/tools/skplus-screen.py" read "$OUT/${CASE}"_[ab].png \
   | sed -E 's/[ 1][0-9]:[0-9][0-9][ap]m/--:--xm/' > "$DEST/screen.txt"
 echo "recorded $DEST"
 grep -E '^cursor:' "$DEST/screen.txt"
+grep -q -E '^cursor: row' "$DEST/screen.txt" || { echo "skplus-record: the cursor was not found; record $CASE again" >&2; exit 1; }

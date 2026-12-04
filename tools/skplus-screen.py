@@ -51,9 +51,13 @@ def shape(cell, background):
 
 
 def row_background(row):
-    """The color of most of the row's empty cells; None if it has none."""
-    plain = Counter(cell[0] for cell in row if len(set(cell)) == 1)
-    return plain.most_common(1)[0][0] if plain else None
+    """The color most of the row's pixels have. (Not the color of its empty cells:
+    a headline can fill the bar to the window's edge, and the bar's letters have the
+    color the window has behind it.)"""
+    pixels = Counter()
+    for cell in row:
+        pixels.update(cell)
+    return pixels.most_common(1)[0][0]
 
 
 def learn(png):
@@ -70,9 +74,12 @@ def learn(png):
     print(f"{len(lines)} characters written to {FONT}")
 
 
-# Characters below 10h cannot be learned from a headline. This one is on SKPlus's
-# bottom frame, before the outline's number.
-SEEN_ELSEWHERE = {0x003C664242663C00: 0x09}
+# Characters below 10h cannot be learned from a headline. These are on SKPlus's
+# bottom frame: 09h before the outline's number, 07h after it once the outline's
+# text has changed.
+SEEN_ELSEWHERE = {0x003C664242663C00: 0x09, 0x0000183C3C180000: 0x07}
+# The rows of the screen that the outline's window takes; the cursor is in one of them.
+WINDOW_ROWS = range(1, 46)
 
 
 def load_font():
@@ -89,9 +96,10 @@ def load_font():
 def read_cell(cell, background, font):
     colors = set(cell)
     if len(colors) == 1:
-        return " "
+        return " " if cell[0] == background else "█"
     if len(colors) == 2:
-        tries = [background] if background in colors else sorted(colors)
+        # The row's background first; a box over the window has a background of its own.
+        tries = sorted(colors, key=lambda c: (c != background, c))
         for bg in tries:
             code = font.get(shape(cell, bg))
             if code is not None:
@@ -108,12 +116,18 @@ def read(pngs):
         background = row_background(screen[r])
         for c in range(COLS):
             seen = {shot[r][c] for shot in shots}
-            if len(seen) > 1:  # the blinking cursor: the cell without it has the fewest lit pixels
+            # The blinking cursor: the cell without it has the fewest lit pixels.
+            # (A cell that changed on the frame is the clock.)
+            if len(seen) > 1 and r in WINDOW_ROWS:
                 cursor.append((r, c))
                 screen[r][c] = min(seen, key=lambda cell: sum(p != background for p in cell))
     for r in range(ROWS):
         background = row_background(screen[r])
-        print("".join(read_cell(cell, background, font) for cell in screen[r]).rstrip())
+        # The bar on the cursor's headline starts at its mark; the cells before it
+        # are empty, in the window's color.
+        start = next((c for c in range(1, COLS) if len(set(screen[r][c])) > 1), COLS)
+        print("".join(" " if 0 < c < start else read_cell(screen[r][c], background, font)
+                      for c in range(COLS)).rstrip())
     if len(cursor) == 1:
         print(f"cursor: row {cursor[0][0]} col {cursor[0][1]}")
     else:
@@ -121,7 +135,7 @@ def read(pngs):
     main = Counter(row_background(row) for row in screen).most_common(1)[0][0]
     for r in range(ROWS):
         background = row_background(screen[r])
-        if background not in (main, None):
+        if background != main:
             print(f"background: row {r} {background:06x}")
 
 

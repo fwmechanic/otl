@@ -11,6 +11,9 @@ Used by tools/skplus-run.sh; needs python-xlib (tools/skplus-setup.sh).
   text:Hello there                          type the characters
   sleep:0.5                                 wait that many seconds
   shot:NAME                                 save the window, twice its size, as $SKPLUS_OUT/NAME.png
+  blink:NAME[:WxH+X+Y]                      save it as NAME_a.png, then again as NAME_b.png once it
+                                            looks different (the cursor blinked), in that part of
+                                            the picture if one is given; gives up after 5 s
 """
 import os
 import re
@@ -100,6 +103,24 @@ def shot(name):
     subprocess.run(["import", "-display", os.environ["DISPLAY"], "-window",
                     hex(target.id) if target else "root", out], check=True)
     subprocess.run(["convert", out, "-scale", "200%", out], check=True)
+    return out
+
+
+def pixels(png, part):
+    """A hash of the picture's pixels (the file itself also holds the time it was made)."""
+    crop = ["-crop", part, "+repage"] if part else []
+    return subprocess.run(["convert", png, *crop, "-format", "%#", "info:"], check=True, capture_output=True).stdout
+
+
+def blink(name, part):
+    first = pixels(shot(name + "_a"), part)
+    until = time.time() + 5
+    while time.time() < until:
+        time.sleep(0.07)
+        second = shot(name + "_b")
+        if pixels(second, part) != first:
+            return
+    os.remove(second)
 
 
 for tok in sys.argv[1:]:
@@ -107,6 +128,9 @@ for tok in sys.argv[1:]:
         time.sleep(float(tok[6:]))
     elif tok.startswith("shot:"):
         shot(tok[5:])
+    elif tok.startswith("blink:"):
+        name, _, part = tok[6:].partition(":")
+        blink(name, part)
     elif tok.startswith("text:"):
         for ch in tok[5:]:
             tap("space" if ch == " " else ch)
