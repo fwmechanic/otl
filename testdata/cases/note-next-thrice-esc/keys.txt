@@ -1,0 +1,7 @@
+c-q
+z
+c-q
+z
+c-q
+z
+esc

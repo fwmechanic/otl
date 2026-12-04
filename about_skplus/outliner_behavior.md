@@ -518,3 +518,279 @@ Changes become final:
   `delete-before-at-file-start`, `join-before-both-noted`), a command that
   SKPlus answers with a "Cannot" box (`demote-first`), a character that is
   refused (`char-right-260-type`).
+
+## A note's window
+
+A note is edited by SKPlus's Notepad, in a window of its own. What follows is
+what that window does with the keys the outliner's handbook names for a
+headline; the Notepad's other commands (blocks, search, reformatting a
+paragraph, its settings) were not looked at.
+
+- *Attached Note* (`f9`, or `*` on the keypad) opens the note of the cursor's
+  headline in a window over the outline's top left corner: 8 rows of 48
+  columns in a double frame, while the outline's frame goes single. The top
+  frame line holds the headline's text and "Line n Col n", both counted from
+  1. The bottom one holds a dot once the note has changed, the word Insert in
+  insert mode, "Indent", "Margin 65" and the time. The legend's last row reads
+  "Outlook Attached Note" and ends in "Esc-Outline" (`note-open`,
+  `note-open-keypad`). A headline without a note gets an empty window
+  (`note-open-new`).
+- The cursor starts at Line 1 Col 1, also in a note that was open before
+  (`note-reopen`).
+- The window's dot is its own: it says that the note has changed since this
+  window was opened, and is gone when the note is opened again
+  (`note-reopen-changed`). The outline's dot goes on with it and stays
+  (`note-close-new-typed`).
+- Insert and overwrite mode are the Notepad's own. The outline's mode does not
+  go into the window (`note-open-own-insert-mode`), the window's does not come
+  back to the outline (`note-close-overwrite`), and the next note's window
+  opens in the mode the last one was left in (`note-reopen-overwrite`).
+- Inside the window `f9` does nothing (`note-f9-inside`), and `*` on the
+  keypad types a `*` (`note-keypad-star-inside`).
+- `f2` does nothing in the window: no file is written. So a recording that
+  ends in the window is made with `tools/skplus-record.sh -n`, which closes
+  the window with `esc` before it saves.
+
+## Moving in a note
+
+- The cursor goes anywhere: right of a line's end as well (`note-right`,
+  `note-right-past-end`), and `up` and `down` keep its column whatever the
+  lines hold (`note-down-keeps-col`). It stops at the note's first and last
+  line (`note-up-at-top`, `note-down-at-end`), and at column 1 going left:
+  `left` does not go on to the line above (`note-left-at-start`).
+- `end` goes behind the line's last character and `home` to column 1
+  (`note-end`, `note-end-home`); `c-pgup` goes to the note's start, `c-pgdn`
+  behind the last character of its last line (`note-note-end`,
+  `note-note-end-start`).
+- The WordStar keys do the same: `c-e`, `c-x`, `c-s` and `c-d` for the arrows,
+  `c-q s` and `c-q d` for the line's ends, `c-q r` and `c-q c` for the note's,
+  `c-r` and `c-c` for a screen (`note-wordstar-moves`,
+  `note-wordstar-line-end`, `note-wordstar-line-start`,
+  `note-wordstar-note-start`, `note-wordstar-pages`).
+- *Word Right* (`c-f`). A word is letters and digits; everything else stands
+  between words. The cursor goes to the start of the next word on its line,
+  and after the line's last word to the line's end (`note-word-right-3`,
+  `note-word-right-4`, `note-word-right-punct`). From the end of a line, or
+  from beyond it, it goes to the first word of the lines below, over lines
+  that have none (`note-word-right-over-empty`, `note-word-right-past-end`);
+  with no word below, to the end of the note's last line
+  (`note-word-right-last`, `note-word-right-no-more`).
+- *Word Left* (`c-a`) goes to the start of the word the cursor is in or behind
+  (`note-word-left-first-word`, `note-word-left-punct`). With no word before
+  the cursor on its line it goes to the end of the line above, an empty one
+  too (`note-word-left-line-above`, `note-word-left-twice`,
+  `note-word-left-empty-above`); on the note's first line, to column 1
+  (`note-word-left-at-start`).
+
+## How a note's window follows
+
+- Down, the cursor keeps off the window's last row, as in the outline: from
+  the row before it the text moves up instead (`note-scroll-down-6`,
+  `note-scroll-down-7`, `note-scroll-down-9`). Up, the text moves only when
+  the cursor is on the first row (`note-scroll-down-9-up-8`). A jump moves
+  the text as little as it takes (`note-long-end`, `note-page-then-end`).
+- `pgdn` moves the text and the cursor 7 lines down, the cursor staying on its
+  row (`note-page-down`, `note-page-down-twice`, `note-page-down-row-3`).
+  Neither goes beyond the note's last line, so the text can end with that
+  line alone on the window's first row (`note-page-down-thrice`), and a note
+  shorter than the window does so at once (`note-page-down-short`). `pgup`
+  takes both 7 lines up, as far as there are lines (`note-page-down-up`,
+  `note-page-up-from-end`, `note-page-up-near-top`).
+- Sideways the text moves as little as it takes, in both directions, and the
+  cursor can stand on the window's first and last column (`note-wide-end`,
+  `note-wide-end-left-30`, `note-wide-end-left-60`, `note-wide-right-47`,
+  `note-wide-right-50`, `note-wide-right-50-left-10`); `home` brings it back
+  to the left edge (`note-wide-end-home`). So does a new line
+  (`note-enter-wide`) and the wrapping of a line (`note-wrap-wide-end`).
+
+## Typing in a note
+
+- In insert mode a character goes in at the cursor and pushes the rest of the
+  line along; in overwrite mode it takes the place of the character under the
+  cursor, and at the line's end it is added (`note-type-insert`,
+  `note-type-overwrite`, `note-type-overwrite-end`, `note-type-new`). `ins` or
+  `c-v` goes from one mode to the other (`note-wordstar-insert-mode`).
+- Beyond the end of a line the gap is filled with spaces
+  (`note-type-past-end`, `note-type-empty-line`).
+- A space typed at the end of a line or beyond it moves the cursor and is not
+  kept (`note-space-at-end`); the spaces are there once a character follows
+  them (`note-space-then-text`). In overwrite mode a space typed over a
+  line's last character takes that character away (`note-overwrite-space-last`).
+
+## A new line, and the tab
+
+- `enter` (`c-m`) in insert mode cuts the line in two at the cursor. The upper
+  part keeps what it ends in, spaces too. The lower part starts with as many
+  spaces as the upper part starts with ("Indent" on the frame), and the
+  cursor goes behind them (`note-enter-mid`, `note-enter-end`,
+  `note-enter-start`, `note-enter-past-end`, `note-enter-indent`,
+  `note-enter-indent-mid`, `note-enter-before-space`, `note-wordstar-enter`).
+  Inside a line's own indentation, only the spaces before the cursor count
+  (`note-enter-in-indent`, `note-enter-in-indent-1`). At the line's end
+  there is nothing to take down: the new line is empty, and the cursor stands
+  in the column where the spaces would end (`note-enter-wide`).
+- In overwrite mode `enter` cuts nothing: the cursor goes to column 1 of the
+  next line, and only after the note's last line is there a new one
+  (`note-enter-overwrite`, `note-enter-overwrite-indent`,
+  `note-enter-overwrite-last`).
+- `tab` (`c-i`) goes by the nearest line above that is not empty: to the
+  column where that line's next word starts, or to its end after its last
+  word (`note-tab`, `note-tab-thrice`, `note-tab-ctrl-i`,
+  `note-tab-empty-line`, `note-tab-twice-comma`, `note-tab-from-line-end`,
+  `note-tab-under-empty-line`, `note-tab-under-empty-line-twice`,
+  `note-tab-under-empty-line-mid`). A line of nothing but spaces is not
+  empty: its end is the stop (`note-tab-under-spaces`). A word is what
+  stands between spaces here, with its hyphens, commas and periods
+  (`note-tab-punctuation`); for `c-f` and `c-a` it is letters and digits.
+- In insert mode spaces are put in at the cursor up to the stop. In overwrite
+  mode, and with the cursor at the end of its own line or beyond it, only
+  the cursor moves (`note-tab-overwrite`, `note-tab-from-line-end`).
+- On the note's first line `tab` does nothing (`note-tab-first-line`,
+  `note-tab-first-line-mid`).
+- With the cursor at the end of that line above or beyond it, `tab` goes to
+  the first character that is not a space in the cursor's own line, which
+  can be to the left (`note-tab-beyond-line-above`,
+  `note-tab-beyond-no-indent`, `note-tab-overwrite-past-line-above`). In
+  insert mode, where that is to the right, the spaces put in push the text
+  as far again: an indented line moves right by its indentation with each
+  `tab` (`note-tab-past-line-above`, `note-tab-past-line-above-twice`). If
+  the cursor's line has no such character, the column is that of the first
+  one in the lines below (`note-tab-beyond-empty-then-indent`,
+  `note-tab-beyond-on-empty-line`, `note-tab-beyond-on-spaces`,
+  `note-tab-line-end-then-beyond`), and column 1 if there is none
+  (`note-tab-beyond-last-line`, `note-tab-only-empty-above`).
+
+## The margin
+
+- A character typed in a column beyond the margin, 65, wraps its line if the
+  line is then longer than the margin (`note-wrap-64`, `note-wrap-65`,
+  `note-wrap-66`, `note-wrap-more`). Typing before the margin never wraps,
+  however long the line gets (`note-wrap-not-before-margin`,
+  `note-wrap-wide-start`); typing beyond it does so in overwrite mode too
+  (`note-wrap-overwrite`), and with the cursor far beyond the line's end
+  (`note-wrap-free-cursor`, `note-wrap-free-cursor-66`).
+- The line is cut at the last space that leaves it no longer than the margin.
+  That space goes, with any that follow it; spaces before it stay at the end
+  of the upper line (`note-wrap-two-spaces`, `note-wrap-spaces-kept`,
+  `note-wrap-end-spaces-kept`). The break is in the note as a line's end: the
+  file has the lines as the window shows them.
+- A word longer than the margin is not cut: the line is cut at the first space
+  after it, and without one not at all (`note-wrap-long-word`,
+  `note-wrap-long-first-word`). A word of just 65 characters fills a line,
+  and the word typed after it goes to the next (`note-wrap-word-64-space-text`,
+  `note-wrap-word-65-space-text`).
+- Wrapping fills the rest of the paragraph again: the cursor's line and the
+  lines below it, up to a line that is empty or all spaces or to the note's
+  end, are taken as one text, each line joined to the one before by a single
+  space in place of the spaces it starts with, and that text is cut at the
+  margin line after line (`note-wrap-paragraph`, `note-wrap-paragraph-more`,
+  `note-wrap-three-lines`, `note-wrap-empty-line-ends`,
+  `note-wrap-spaces-line-ends`, `note-wrap-indented-line-joins`,
+  `note-wrap-full-line-below`, `note-wrap-last-line`, `note-wrap-wide-end`,
+  `note-wrap-wide-mid`).
+- Every line cut off starts with as many spaces as the cursor's line does
+  (`note-wrap-indent`, `note-wrap-indent-paragraph`).
+- The cursor stays with the character it was at
+  (`note-wrap-64-space-text`, `note-wrap-65-space-text`,
+  `note-wrap-paragraph-65-space-text`, `note-wrap-wide-mid`,
+  `note-wrap-wide-mid-space`).
+- A space typed at a line's end is not kept beyond the margin either
+  (`note-wrap-65-space`, `note-wrap-paragraph-65-space`,
+  `note-wrap-free-cursor-space`). But when the line is longer than the margin
+  the space wraps it all the same, and the cursor then comes back to the end
+  of the text: the space is lost, and the next character joins the last word.
+  So a line from a file that is longer than the margin is cut into lines by a
+  space at its end (`note-wrap-wide-end-space`), the word typed after that
+  space joins the line's last word (`note-wrap-wide-end-space-text`), and the
+  word typed after a word longer than the margin becomes part of it
+  (`note-wrap-long-word-space`, `note-wrap-long-word-space-text`,
+  `note-wrap-word-66-space-text`, `note-wrap-short-then-long-word`).
+
+## Deleting in a note
+
+- `bksp` (`c-h`) takes out the character before the cursor (`note-bksp-mid`).
+  Beyond a line's end only the cursor goes left (`note-bksp-past-end`). In
+  column 1 it joins the line to the one above, the cursor where the two meet
+  (`note-bksp-line-start`); at the note's start it does nothing
+  (`note-bksp-note-start`).
+- `del` (`c-g`) takes out the character under the cursor (`note-del-mid`,
+  `note-wordstar-delete`). At a line's end it joins the next line to it, and
+  from beyond the end it first fills the gap with spaces
+  (`note-del-line-end`, `note-del-past-end`); at the note's end it does
+  nothing (`note-del-note-end`).
+- *Delete Word* (`c-t`). On a space: the spaces from the cursor on go. On any
+  other character: that character goes, with the letters and digits right
+  after it and with every space that follows them, not one as in a headline
+  (`note-delete-word`, `note-delete-word-mid`, `note-delete-word-on-space`,
+  `note-delete-word-indent`, `note-delete-word-last`,
+  `note-delete-word-comma`, `note-delete-word-two-spaces`,
+  `note-delete-word-mid-two-spaces`). At a line's end or beyond it, it joins
+  the next line as `del` does (`note-delete-word-line-end`,
+  `note-delete-word-past-end`).
+- `c-y` takes out the cursor's line, and the cursor goes to column 1 of the
+  line that takes its place (`note-delete-line-first`,
+  `note-delete-line-mid`). The note's last line is emptied and stays
+  (`note-delete-line-last`).
+- `c-q y` takes out the rest of the line from the cursor on (`note-delete-rest`,
+  `note-delete-rest-last-word`).
+
+## Spaces at the end of a note's line
+
+- A line of a note can end in spaces: those that came from the file stay
+  (`note-trail-end`), and typing or deleting elsewhere in the line leaves
+  them (`note-trail-type`, `note-trail-space`, `note-trail-overwrite`,
+  `note-trail-del-first`, `note-trail-delete-word-first`), as does deleting
+  some of the spaces themselves (`note-trail-bksp-end`,
+  `note-trail-bksp-space`, `note-trail-delete-rest-spaces`).
+- They go when a deletion that reaches the line's end takes out a character
+  that is not a space: the line then ends at its last such character
+  (`note-trail-bksp-last-letter`, `note-trail-del-last-letter`,
+  `note-trail-bksp-four`, `note-trail-delete-word`, `note-trail-delete-rest`,
+  `note-trail-bksp-last-word`, `note-trail-del-last-word`,
+  `note-trail-del-last-word-enter`, `note-trail-split-then-bksp`).
+
+## Closing a note
+
+- `esc` closes the window, and the outline is as it was before, with the mark
+  of a note before the headline if it has one now (`note-close-unchanged`,
+  `note-close-new-typed`).
+- A note without any text is no note: the headline has none after the window
+  was opened and closed (`note-close-new-empty`), after what was typed was
+  deleted again (`note-close-typed-deleted`), after spaces that were not kept
+  (`note-close-spaces`), and when the note's text was deleted
+  (`note-close-delete-line`, `note-close-delete-rest`).
+- Empty lines are text: a note of one line's end is kept
+  (`note-close-enter-only`), and so are the empty lines a note ends in
+  (`note-close-empty-lines`).
+
+## From note to note
+
+- `c-q z` goes to the next headline that shows and has a note, and opens the
+  note; `c-q w` does the same toward the outline's start (`note-next`,
+  `note-next-twice`, `note-next-thrice`, `note-next-first`, `note-previous`,
+  `note-previous-end`, `note-next-esc`, `note-next-thrice-esc`). A note under
+  a closed headline is passed over. The cursor comes to the headline as
+  `up` and `down` bring it, keeping its column.
+- With no such headline nothing happens (`note-next-none`,
+  `note-previous-none`, `note-previous-first`).
+- On the outline's last headline `c-q z` opens that headline's own note, if it
+  has one (`note-next-on-last`); without one nothing happens
+  (`note-next-none-at-end`).
+- From inside a note's window both keys close it first and then do the same
+  (`note-next-from-note`, `note-next-from-changed-note`); with no other note
+  to go to, the window is closed all the same (`note-next-from-note-none`,
+  `note-previous-from-note-none`).
+
+## The most a note holds
+
+- A line takes 248 characters from the keyboard; the cursor's farthest place
+  is column 249 (`note-line-248`).
+- A line of 249 characters in a file is shown whole, and `end` puts the cursor
+  on its last character, not behind it (`note-line-249`). One of 250 or more
+  gets the box "Line too long - CR inserted" when the window opens (runs
+  with `tools/skplus-run.sh` on lines of 250, 254, 255, 256 and 300
+  characters).
+- A note of more than 8192 bytes is cut to its first 8192 bytes when its
+  window is opened, and is saved so even if nothing in it was changed
+  (`note-over-8192-bytes`). A note that is not opened is saved as it came,
+  whatever its length.

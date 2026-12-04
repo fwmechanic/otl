@@ -1,0 +1,5 @@
+down
+f9
+text:a
+bksp
+esc

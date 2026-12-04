@@ -1,0 +1,57 @@
+╔ first ══════════════════════════ Line 1 Col 1  ╗──────── Line    1 Level  1  ┐
+║  indented line here                            ║█████████████████████████████│
+║                                                ║                             │
+║fourth line, with more words in it              ║                             │
+║end                                             ║                             │
+║                                                ║                             │
+║                                                ║                             │
+║                                                ║                             │
+║                                                ║                             │
+╚ • Insert Indent Margin 65 ════════════--:--xm ═╝█████████████████████████████│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└ ○1   Insert ─────────────────────────────────────────────────────────────────┘
+ F1 Help      F3           F5 Zoom      F7 Begin Blk F9            F11 Menu
+ F2           F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
+ Outlook█Attached█Note                                          Esc-Outline
+cursor: row 1 col 1
+background: row 0 0000aa
+background: row 9 0000aa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

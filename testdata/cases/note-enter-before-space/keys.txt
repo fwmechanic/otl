@@ -1,0 +1,6 @@
+f9
+down
+c-f
+c-f
+left
+enter

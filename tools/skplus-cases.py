@@ -100,6 +100,9 @@ CASES = {
 }
 
 # Outlines for the recorded cases.
+# Six words of nine letters: 59 characters, six short of the Notepad's margin.
+PARA = b" ".join(bytes([c]) * 9 for c in b"abcdef")
+
 OUTLINES = {
     # 100 headlines on one level: more than the 45 rows of SKPlus's window.
     "tall": outline(*[rec(b"line %03d" % n, 1 if n == 1 else 0, CURSOR if n == 1 else 0) for n in range(1, 101)]),
@@ -286,6 +289,75 @@ OUTLINES = {
         rec(b"y" * 254, 0),
         rec(b"after", 0),
     ),
+    # Notes of a few lines: one indented, one empty, lines of different lengths.
+    # Headlines with and without a note, one of them hidden.
+    "note-lines": outline(
+        rec(b"first", 1, note=b"alpha beta gamma\r\n  indented line here\r\n\r\nfourth line, with more words in it\r\nend"),
+        rec(b"second", 0),
+        rec(b"third", 0, note=b"a note"),
+        rec(b"fourth", 0),
+        rec(b"kid", 1, note=b"kid note"),
+        rec(b"fifth closed", -1, word=CLOSED),
+        rec(b"hidden", 1, note=b"hidden note"),
+        rec(b"last", -1, note=b"last note"),
+    ),
+    # Paragraphs for the margin: a line of 59 characters followed by a line of the
+    # same paragraph, by an empty line, by an indented line, and by a line that is
+    # nearly full itself.
+    "note-para": outline(
+        rec(b"flow", 1, note=PARA + b"\r\nsecond line of the paragraph\r\nthird line"),
+        rec(b"blank", 0, note=PARA + b"\r\n\r\nafter the blank line"),
+        rec(b"indent", 0, note=PARA + b"\r\n  an indented line\r\nafter it"),
+        rec(b"full", 0, note=PARA + b"\r\n" + PARA + b"\r\nthird line"),
+        rec(b"only", 0, note=PARA),
+    ),
+    # More paragraphs for the margin: several spaces between words, spaces at a
+    # line's end, a line of spaces only, an indented first line, three full lines,
+    # and a line longer than any the Notepad makes.
+    "note-flow": outline(
+        rec(b"spaces", 1, note=PARA + b"\r\nsecond  line   of it\r\nthird"),
+        rec(b"trail", 0, note=PARA + b"\r\nsecond line   \r\nthird"),
+        rec(b"blanks", 0, note=PARA + b"\r\n   \r\nthird"),
+        rec(b"ind", 0, note=b"  " + PARA + b"\r\nsecond line of the paragraph is long enough to wrap again, yes\r\nthird line"),
+        rec(b"three", 0, note=PARA + b"\r\n" + PARA + b"\r\n" + PARA + b"\r\nthird line"),
+        rec(b"long", 0, note=b"y" * 300 + b"\r\nend"),
+    ),
+    # Headlines with and without a note, the first and the last without.
+    "note-ends": outline(
+        rec(b"a", 1),
+        rec(b"b", 0, note=b"note of b"),
+        rec(b"c", 0),
+        rec(b"d", 0, note=b"note of d"),
+        rec(b"e", 0),
+    ),
+    # A first word longer than the margin, a long indented line, and lines that
+    # end in spaces.
+    "note-odd": outline(
+        rec(b"longword", 1, note=b"x" * 70 + b" tail words here\r\nsecond line"),
+        rec(b"deep", 0, note=b"    " + b" ".join(b"word%02d" % n for n in range(1, 15)) + b"\r\nafter"),
+        rec(b"trailing", 0, note=b"first line   \r\nsecond line   \r\nthird"),
+    ),
+    # Lines around the longest the Notepad takes.
+    "note-limit": outline(
+        *[rec(b"L%d" % n, 1 if i == 0 else 0, note=b"y" * n + b"\r\nend") for i, n in enumerate((200, 248, 250, 254, 255, 256))]
+    ),
+    # A line of 249 characters, and a note of 300 lines of 30 characters (32 bytes each).
+    "note-limit2": outline(
+        rec(b"L249", 1, note=b"y" * 249 + b"\r\nend"),
+        rec(b"N300", 0, note=b"\r\n".join(b"line %04d " % k + b"z" * 20 for k in range(1, 301))),
+    ),
+    # Large notes.
+    "note-big": outline(
+        *[rec(b"B%d" % n, 1 if i == 0 else 0,
+              note=b"\r\n".join(b"line %04d " % k + b"z" * 52 for k in range(1, n // 64 + 1)))
+          for i, n in enumerate((5000, 20000, 60000))]
+    ),
+    # A note of more lines than its window has rows (8), and one with a line wider
+    # than the window (48 columns) and than the margin (65).
+    "note-long": outline(
+        rec(b"tall", 1, note=b"\r\n".join(b"line %02d" % n for n in range(1, 21))),
+        rec(b"wide", 0, note=b"short\r\n" + b" ".join(b"word%02d" % n for n in range(1, 15)) + b"\r\nafter"),
+    ),
 }
 
 # case: (outline, keys). The outline is one of OUTLINES or of CASES.
@@ -293,6 +365,16 @@ def down(n):
     """Keys to the n-th headline below the first. In "shape" the rows are
     A B C C2 D D2 E E2 F H I J K (G is hidden under F)."""
     return " ".join(["down"] * n)
+
+
+def rep(key, n):
+    return " ".join([key] * n)
+
+
+# Typing the six words of PARA and one more, `last`: 59 characters, a space, `last`.
+def para(last=""):
+    typed = " space ".join("text:" + chr(c) * 9 for c in b"abcdef")
+    return typed + (f" space text:{last}" if last else "")
 
 
 RECORDED = {
@@ -726,6 +808,249 @@ RECORDED = {
     "view-close-all-at-end": ("wide", "c-pgdn up up up c-kp-"),
     "view-close-then-end": ("wide", "kp- c-pgdn"),
     "view-open-at-bottom": ("wide", "kp- kp- c-pgdn c-pgup c-kp+ c-pgdn"),
+    # a note's window closed again: what the outline then shows and the file holds
+    "note-close-unchanged": ("note-lines", "f9 down esc"),
+    "note-close-new-empty": ("note-lines", "down f9 esc"),
+    "note-close-new-typed": ("note-lines", "down f9 text:new esc"),
+    "note-close-typed-deleted": ("note-lines", "down f9 text:a bksp esc"),
+    "note-close-spaces": ("note-lines", "down f9 space space esc"),
+    "note-close-enter-only": ("note-lines", "down f9 enter esc"),
+    "note-close-delete-line": ("note-lines", "down down f9 c-y esc"),
+    "note-close-delete-rest": ("note-lines", "down down f9 c-q y esc"),
+    "note-close-empty-lines": ("note-lines", "down f9 text:a enter enter esc"),
+    "note-close-overwrite": ("note-lines", "f9 ins esc"),
+    # to another note and back out of it; where there is none
+    "note-next-esc": ("note-lines", "c-q z esc"),
+    "note-next-thrice-esc": ("note-lines", "c-q z c-q z c-q z esc"),
+    "note-next-none": ("note-ends", "down down down c-q z"),
+    "note-next-none-at-end": ("note-ends", "c-pgdn c-q z"),
+    "note-previous-none": ("note-ends", "down c-q w"),
+    "note-previous-first": ("note-ends", "c-q w"),
+    "note-next-from-note-none": ("note-ends", "down down down f9 c-q z"),
+    "note-previous-from-note-none": ("note-ends", "down f9 c-q w"),
+}
+
+# Cases that end with a note's window open (tools/skplus-record.sh -n).
+RECORDED_IN_NOTE = {
+    # opening
+    "note-open": ("note-lines", "f9"),
+    "note-open-keypad": ("note-lines", "kp*"),
+    "note-open-new": ("note-lines", "down f9"),
+    "note-reopen": ("note-lines", "f9 down right esc f9"),
+    "note-reopen-changed": ("note-lines", "down f9 text:a esc f9"),
+    "note-reopen-overwrite": ("note-lines", "f9 ins esc f9"),
+    "note-open-own-insert-mode": ("note-lines", "ins f9"),
+    "note-f9-inside": ("note-lines", "f9 right f9"),
+    "note-keypad-star-inside": ("note-lines", "f9 kp*"),
+    # moving
+    "note-right": ("note-lines", "f9 right right right"),
+    "note-right-past-end": ("note-lines", "f9 end right"),
+    "note-left-at-start": ("note-lines", "f9 down left"),
+    "note-up-at-top": ("note-lines", "f9 right up"),
+    "note-down-keeps-col": ("note-lines", "f9 end down down"),
+    "note-down-at-end": ("note-lines", "f9 " + rep("down", 6)),
+    "note-end": ("note-lines", "f9 down end"),
+    "note-end-home": ("note-lines", "f9 down end home"),
+    "note-wordstar-moves": ("note-lines", "f9 c-x c-x c-d c-d c-e c-s"),
+    "note-wordstar-line-end": ("note-lines", "f9 down c-q d"),
+    "note-wordstar-line-start": ("note-lines", "f9 c-q c c-q s"),
+    "note-wordstar-note-start": ("note-lines", "f9 c-q c c-q r"),
+    "note-note-end": ("note-lines", "f9 c-pgdn"),
+    "note-note-end-start": ("note-lines", "f9 c-pgdn c-pgup"),
+    # by words
+    "note-word-right-3": ("note-lines", "f9 c-f c-f c-f"),
+    "note-word-right-4": ("note-lines", "f9 c-f c-f c-f c-f"),
+    "note-word-right-over-empty": ("note-lines", "f9 down end c-f"),
+    "note-word-right-past-end": ("note-lines", "f9 end right right c-f"),
+    "note-word-right-punct": ("note-lines", "f9 down down down c-f c-f"),
+    "note-word-right-last": ("note-lines", "f9 c-pgdn c-f"),
+    "note-word-right-no-more": ("note-lines", "down f9 text:a enter enter up up end c-f"),
+    "note-word-left-line-above": ("note-lines", "f9 down down c-a"),
+    "note-word-left-twice": ("note-lines", "f9 down down c-a c-a"),
+    "note-word-left-first-word": ("note-lines", "f9 down right right c-a"),
+    "note-word-left-at-start": ("note-lines", "f9 right right c-a c-a"),
+    "note-word-left-empty-above": ("note-lines", "f9 down down down c-a"),
+    "note-word-left-punct": ("note-lines", "f9 down down down end " + rep("c-a", 6)),
+    # a note longer than its window
+    "note-page-down": ("note-long", "f9 pgdn"),
+    "note-page-down-twice": ("note-long", "f9 pgdn pgdn"),
+    "note-page-down-thrice": ("note-long", "f9 pgdn pgdn pgdn"),
+    "note-page-down-row-3": ("note-long", "f9 down down pgdn pgdn pgdn"),
+    "note-page-down-up": ("note-long", "f9 pgdn pgup"),
+    "note-page-up-from-end": ("note-long", "f9 c-pgdn pgup"),
+    "note-page-up-near-top": ("note-long", "f9 " + rep("down", 9) + " pgup"),
+    "note-page-down-short": ("note-lines", "f9 pgdn"),
+    "note-page-then-end": ("note-long", "f9 pgdn pgdn c-pgdn"),
+    "note-wordstar-pages": ("note-long", "f9 c-c c-c c-r"),
+    "note-scroll-down-6": ("note-long", "f9 " + rep("down", 6)),
+    "note-scroll-down-7": ("note-long", "f9 " + rep("down", 7)),
+    "note-scroll-down-9": ("note-long", "f9 " + rep("down", 9)),
+    "note-scroll-down-9-up-8": ("note-long", "f9 " + rep("down", 9) + " " + rep("up", 8)),
+    "note-long-end": ("note-long", "f9 c-pgdn"),
+    # a line wider than the window
+    "note-wide-end": ("note-long", "down f9 down end"),
+    "note-wide-end-left-30": ("note-long", "down f9 down end " + rep("left", 30)),
+    "note-wide-end-left-60": ("note-long", "down f9 down end " + rep("left", 60)),
+    "note-wide-end-home": ("note-long", "down f9 down end home"),
+    "note-wide-right-47": ("note-long", "down f9 down " + rep("right", 47)),
+    "note-wide-right-50": ("note-long", "down f9 down " + rep("right", 50)),
+    "note-wide-right-50-left-10": ("note-long", "down f9 down " + rep("right", 50) + " " + rep("left", 10)),
+    # typing
+    "note-type-insert": ("note-lines", "f9 right right text:XY"),
+    "note-type-overwrite": ("note-lines", "f9 ins right right text:XY"),
+    "note-type-overwrite-end": ("note-lines", "f9 ins end text:XY"),
+    "note-type-past-end": ("note-lines", "f9 end right right text:X"),
+    "note-type-empty-line": ("note-lines", "f9 end down down text:X"),
+    "note-type-new": ("note-lines", "down f9 text:new"),
+    "note-space-at-end": ("note-lines", "f9 end space space"),
+    "note-space-then-text": ("note-lines", "down f9 text:a space space text:b"),
+    "note-overwrite-space-last": ("note-lines", "f9 ins end left space"),
+    "note-wordstar-insert-mode": ("note-lines", "f9 c-v text:X"),
+    # enter
+    "note-enter-mid": ("note-lines", "f9 " + rep("right", 5) + " enter"),
+    "note-enter-end": ("note-lines", "f9 end enter text:Z"),
+    "note-enter-start": ("note-lines", "f9 enter"),
+    "note-enter-past-end": ("note-lines", "f9 end right right enter text:Z"),
+    "note-enter-indent": ("note-lines", "f9 down end enter text:Z"),
+    "note-enter-indent-mid": ("note-lines", "f9 down c-f c-f enter"),
+    "note-enter-before-space": ("note-lines", "f9 down c-f c-f left enter"),
+    "note-enter-in-indent": ("note-lines", "f9 down enter"),
+    "note-enter-in-indent-1": ("note-lines", "f9 down right enter"),
+    "note-enter-overwrite": ("note-lines", "f9 ins end enter text:Z"),
+    "note-enter-overwrite-indent": ("note-lines", "f9 ins down enter"),
+    "note-enter-overwrite-last": ("note-lines", "f9 ins c-pgdn enter text:Z"),
+    "note-enter-wide": ("note-odd", "down f9 end enter"),
+    "note-wordstar-enter": ("note-lines", "f9 c-m"),
+    # tab: to the words of the line above
+    "note-tab": ("note-lines", "f9 down tab text:Z"),
+    "note-tab-thrice": ("note-lines", "f9 down tab tab tab text:Z"),
+    "note-tab-past-line-above": ("note-lines", "f9 down tab tab tab tab text:Z"),
+    "note-tab-first-line": ("note-lines", "f9 tab text:Z"),
+    "note-tab-empty-line": ("note-lines", "f9 down down tab text:Z"),
+    "note-tab-overwrite": ("note-lines", "f9 ins down tab text:Z"),
+    "note-tab-ctrl-i": ("note-lines", "f9 down c-i text:Z"),
+    # tab: the line above is the nearest one that is not empty
+    "note-tab-under-empty-line": ("note-lines", "f9 down down down tab text:Z"),
+    "note-tab-under-empty-line-twice": ("note-lines", "f9 down down down tab tab text:Z"),
+    "note-tab-under-empty-line-mid": ("note-lines", "f9 down down down right right right tab text:Z"),
+    "note-tab-under-spaces": ("note-flow", "down down f9 down down tab text:Z"),
+    "note-tab-twice-comma": ("note-lines", "f9 down down down down tab tab text:Z"),
+    "note-tab-from-line-end": ("note-lines", "f9 down down down down end tab text:Z"),
+    "note-tab-punctuation": ("note-lines", "down f9 text:ab-cd,ef space text:gh.ij enter tab tab text:Z"),
+    "note-tab-first-line-mid": ("note-lines", "f9 right right right tab text:Z"),
+    # tab at the end of that line or beyond it: to the first character that is not
+    # a space, in the cursor's line or below it
+    "note-tab-past-line-above-twice": ("note-lines", "f9 down tab tab tab tab tab text:Z"),
+    "note-tab-beyond-line-above": ("note-lines", "f9 down end tab text:Z"),
+    "note-tab-beyond-no-indent": ("note-lines", "f9 c-pgdn " + rep("right", 40) + " tab text:Z"),
+    "note-tab-beyond-on-empty-line": ("note-lines", "f9 down down " + rep("right", 25) + " tab text:Z"),
+    "note-tab-beyond-on-spaces": ("note-flow", "down down f9 down " + rep("right", 60) + " tab text:Z"),
+    "note-tab-beyond-empty-then-indent": ("note-lines", "f9 end enter " + rep("right", 20) + " tab text:Z"),
+    "note-tab-beyond-last-line": ("note-lines", "f9 c-pgdn enter right right right right right tab text:Z"),
+    "note-tab-only-empty-above": ("note-lines", "down f9 enter enter right right right tab text:Z"),
+    "note-tab-line-end-then-beyond": ("note-lines", "f9 down down tab tab tab tab tab text:Z"),
+    "note-tab-overwrite-past-line-above": ("note-lines", "f9 ins down tab tab tab tab text:Z"),
+    # the margin
+    "note-wrap-64": ("note-lines", "down f9 " + para("wxyz")),
+    "note-wrap-65": ("note-lines", "down f9 " + para("vwxyz")),
+    "note-wrap-66": ("note-lines", "down f9 " + para("uvwxyz")),
+    "note-wrap-more": ("note-lines", "down f9 " + para("uvwxyz") + " space text:more"),
+    "note-wrap-64-space-text": ("note-lines", "down f9 " + para("wxyz") + " space text:Q"),
+    "note-wrap-65-space": ("note-lines", "down f9 " + para("vwxyz") + " space"),
+    "note-wrap-65-space-text": ("note-lines", "down f9 " + para("vwxyz") + " space text:Q"),
+    "note-wrap-two-spaces": ("note-para", "c-pgdn f9 end space space space text:uvwxyz"),
+    "note-wrap-indent": ("note-lines", "down f9 space space " + para("uvwxyz")),
+    "note-wrap-not-before-margin": ("note-lines", "down f9 " + para() + " home text:INSERTED space"),
+    "note-wrap-overwrite": ("note-para", "c-pgdn f9 ins end space text:uvwxyz"),
+    "note-wrap-long-word": ("note-lines", "down f9 text:" + "x" * 70),
+    "note-wrap-long-word-space": ("note-lines", "down f9 text:" + "x" * 70 + " space"),
+    "note-wrap-long-word-space-text": ("note-lines", "down f9 text:" + "x" * 70 + " space text:cd"),
+    "note-wrap-word-64-space-text": ("note-lines", "down f9 text:" + "x" * 64 + " space text:cd"),
+    "note-wrap-word-65-space-text": ("note-lines", "down f9 text:" + "x" * 65 + " space text:cd"),
+    "note-wrap-word-66-space-text": ("note-lines", "down f9 text:" + "x" * 66 + " space text:cd"),
+    "note-wrap-short-then-long-word": ("note-lines", "down f9 text:ab space text:" + "x" * 70 + " space text:cd"),
+    "note-wrap-long-first-word": ("note-odd", "f9 end text:X"),
+    "note-wrap-free-cursor": ("note-lines", "f9 " + rep("right", 70) + " text:X"),
+    "note-wrap-free-cursor-66": ("note-lines", "f9 " + rep("right", 65) + " text:X"),
+    "note-wrap-free-cursor-space": ("note-lines", "f9 " + rep("right", 70) + " space"),
+    # the margin: the rest of the paragraph is filled again
+    "note-wrap-paragraph": ("note-para", "f9 end space text:uvwxyz"),
+    "note-wrap-paragraph-more": ("note-para", "f9 end space text:uvwxyz space text:more"),
+    "note-wrap-paragraph-65-space": ("note-para", "f9 end space text:vwxyz space"),
+    "note-wrap-paragraph-65-space-text": ("note-para", "f9 end space text:vwxyz space text:Q"),
+    "note-wrap-empty-line-ends": ("note-para", "down f9 end space text:uvwxyz"),
+    "note-wrap-indented-line-joins": ("note-para", "down down f9 end space text:uvwxyz"),
+    "note-wrap-full-line-below": ("note-para", "down down down f9 end space text:uvwxyz"),
+    "note-wrap-last-line": ("note-para", "c-pgdn f9 end space text:uvwxyz"),
+    "note-wrap-spaces-kept": ("note-flow", "f9 end space text:uvwxyz"),
+    "note-wrap-end-spaces-kept": ("note-flow", "down f9 end space text:uvwxyz"),
+    "note-wrap-spaces-line-ends": ("note-flow", "down down f9 end space text:uvwxyz"),
+    "note-wrap-indent-paragraph": ("note-flow", "down down down f9 end space text:uvwxyz"),
+    "note-wrap-three-lines": ("note-flow", "down down down down f9 end space text:uvwxyz"),
+    "note-wrap-wide-end": ("note-long", "down f9 down end text:X"),
+    "note-wrap-wide-mid": ("note-long", "down f9 down end " + rep("left", 10) + " text:X"),
+    "note-wrap-wide-start": ("note-long", "down f9 down text:X"),
+    "note-wrap-wide-mid-space": ("note-long", "down f9 down end " + rep("left", 10) + " space"),
+    "note-wrap-wide-end-space": ("note-long", "down f9 down end space"),
+    "note-wrap-wide-end-space-text": ("note-long", "down f9 down end space text:X"),
+    # deleting
+    "note-bksp-mid": ("note-lines", "f9 right right bksp"),
+    "note-bksp-line-start": ("note-lines", "f9 down bksp"),
+    "note-bksp-note-start": ("note-lines", "f9 bksp"),
+    "note-bksp-past-end": ("note-lines", "f9 end right right bksp"),
+    "note-del-mid": ("note-lines", "f9 del"),
+    "note-del-line-end": ("note-lines", "f9 end del"),
+    "note-del-past-end": ("note-lines", "f9 end right right del"),
+    "note-del-note-end": ("note-lines", "f9 c-pgdn del"),
+    "note-wordstar-delete": ("note-lines", "f9 c-d c-h c-g"),
+    "note-delete-word": ("note-lines", "f9 c-t"),
+    "note-delete-word-mid": ("note-lines", "f9 right right c-t"),
+    "note-delete-word-on-space": ("note-lines", "f9 " + rep("right", 5) + " c-t"),
+    "note-delete-word-indent": ("note-lines", "f9 down c-t"),
+    "note-delete-word-last": ("note-lines", "f9 c-f c-f c-t"),
+    "note-delete-word-line-end": ("note-lines", "f9 end c-t"),
+    "note-delete-word-past-end": ("note-lines", "f9 end right right c-t"),
+    "note-delete-word-two-spaces": ("note-flow", "f9 down c-t"),
+    "note-delete-word-mid-two-spaces": ("note-flow", "f9 down right right c-t"),
+    "note-delete-word-comma": ("note-lines", "f9 down down down c-f " + rep("right", 4) + " c-t"),
+    "note-delete-line-first": ("note-lines", "f9 right right c-y"),
+    "note-delete-line-mid": ("note-lines", "f9 down right right right c-y"),
+    "note-delete-line-last": ("note-lines", "f9 c-pgdn c-y"),
+    "note-delete-rest": ("note-lines", "f9 right right c-q y"),
+    "note-delete-rest-last-word": ("note-lines", "f9 c-f c-f c-q y"),
+    # spaces at a line's end: which deletions take them along
+    "note-trail-end": ("note-odd", "down down f9 end"),
+    "note-trail-type": ("note-odd", "down down f9 text:X"),
+    "note-trail-space": ("note-odd", "down down f9 end left space"),
+    "note-trail-overwrite": ("note-odd", "down down f9 ins end left text:x"),
+    "note-trail-del-first": ("note-odd", "down down f9 del"),
+    "note-trail-bksp-end": ("note-odd", "down down f9 end bksp"),
+    "note-trail-bksp-space": ("note-odd", "down down f9 end left bksp"),
+    "note-trail-bksp-last-letter": ("note-odd", "down down f9 end left left left bksp"),
+    "note-trail-del-last-letter": ("note-odd", "down down f9 end left left left left del"),
+    "note-trail-bksp-four": ("note-odd", "down down f9 end bksp bksp bksp bksp"),
+    "note-trail-delete-word": ("note-odd", "down down f9 c-f c-t"),
+    "note-trail-delete-word-first": ("note-odd", "down down f9 c-t"),
+    "note-trail-delete-rest": ("note-odd", "down down f9 c-f c-q y"),
+    "note-trail-delete-rest-spaces": ("note-odd", "down down f9 end left left c-q y"),
+    "note-trail-bksp-last-word": ("note-lines", "f9 end " + rep("bksp", 5)),
+    "note-trail-del-last-word": ("note-lines", "f9 c-f c-f " + rep("del", 5)),
+    "note-trail-del-last-word-enter": ("note-lines", "f9 c-f c-f " + rep("del", 5) + " enter"),
+    "note-trail-split-then-bksp": ("note-lines", "f9 c-f enter up end bksp"),
+    # to the note of another headline
+    "note-next": ("note-lines", "c-q z"),
+    "note-next-twice": ("note-lines", "c-q z c-q z"),
+    "note-next-thrice": ("note-lines", "c-q z c-q z c-q z"),
+    "note-next-on-last": ("note-lines", "c-pgdn c-q z"),
+    "note-next-from-note": ("note-lines", "f9 c-q z"),
+    "note-next-from-changed-note": ("note-lines", "down f9 text:a c-q z"),
+    "note-next-first": ("note-ends", "c-q z"),
+    "note-previous": ("note-lines", "c-pgdn c-q w"),
+    "note-previous-end": ("note-ends", "c-pgdn c-q w"),
+    # what the Notepad holds
+    "note-line-248": ("note-limit", "down f9 end"),
+    "note-line-249": ("note-limit2", "f9 end"),
+    "note-over-8192-bytes": ("note-limit2", "down f9 c-pgdn"),
 }
 
 here = Path(__file__).resolve().parent.parent / "target" / "skplus" / "in"
@@ -739,6 +1064,7 @@ print(f"tools/skplus-run.sh fixture-plain {fixture} f2 sleep:1    # marks not sh
 print(f"tools/skplus-run.sh fixture-shown {fixture} c-k h f2 sleep:1    # comes back identical")
 for name, content in OUTLINES.items():
     (here / f"{name}.OTL").write_bytes(content)
-for case, (name, keys) in RECORDED.items():
-    given = "new" if name == "new" else f"target/skplus/in/{name}.OTL"
-    print(f"tools/skplus-record.sh {case} {given} {keys}".rstrip())
+for cases, option in ((RECORDED, ""), (RECORDED_IN_NOTE, "-n ")):
+    for case, (name, keys) in cases.items():
+        given = "new" if name == "new" else f"target/skplus/in/{name}.OTL"
+        print(f"tools/skplus-record.sh {option}{case} {given} {keys}".rstrip())

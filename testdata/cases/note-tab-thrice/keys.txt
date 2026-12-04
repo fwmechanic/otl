@@ -1,0 +1,6 @@
+f9
+down
+tab
+tab
+tab
+text:Z

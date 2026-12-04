@@ -1,0 +1,3 @@
+c-pgdn
+c-q
+w

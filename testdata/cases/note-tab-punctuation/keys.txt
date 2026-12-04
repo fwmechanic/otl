@@ -1,0 +1,9 @@
+down
+f9
+text:ab-cd,ef
+space
+text:gh.ij
+enter
+tab
+tab
+text:Z

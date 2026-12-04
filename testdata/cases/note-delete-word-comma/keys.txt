@@ -1,0 +1,10 @@
+f9
+down
+down
+down
+c-f
+right
+right
+right
+right
+c-t

@@ -1,0 +1,5 @@
+f9
+ins
+c-pgdn
+enter
+text:Z
