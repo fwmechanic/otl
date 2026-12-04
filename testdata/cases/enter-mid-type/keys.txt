@@ -1,0 +1,4 @@
+right
+right
+enter
+text:new

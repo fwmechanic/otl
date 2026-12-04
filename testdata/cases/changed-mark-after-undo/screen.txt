@@ -1,0 +1,57 @@
+╔ C:\OUTLINE.OTL ═════════════════════════════════════════ Line    1 Level  1  ╗
+║  ▌alpha beta, gamma (delta) [x] a+b-c/d$e f<g>h;i_j*k                        ║
+║     short                                                                    ║
+║       a much longer line here for columns                                    ║
+║     mid two                                                                  ║
+║   last                                                                       ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+╚ ○1 • Insert ════════════════════════════════════════════════════════ --:--xm ╝
+ F1 Help      F3 New File  F5 Zoom      F7 Begin Blk F9 Note       F11 Menu
+ F2 Save File F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
+ Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit
+cursor: row 1 col 5
+background: row 0 0000aa
+background: row 1 00aaaa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

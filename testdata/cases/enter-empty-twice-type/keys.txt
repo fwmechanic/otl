@@ -1,0 +1,4 @@
+enter
+text:a
+enter
+text:b

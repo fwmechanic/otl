@@ -1,0 +1,14 @@
+ins
+end
+c-a
+text:X
+left
+c-a
+text:X
+left
+c-a
+text:X
+left
+c-a
+text:X
+left

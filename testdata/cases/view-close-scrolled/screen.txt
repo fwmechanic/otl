@@ -1,0 +1,57 @@
+╔ C:\OUTLINE.OTL ═════════════════════════════════════════ Line    1 Level  1  ╗
+║  ▌top                                                                        ║
+║   ► mid 01                                                                   ║
+║   ► mid 02                                                                   ║
+║   ► mid 03                                                                   ║
+║   ► mid 04                                                                   ║
+║   ► mid 05                                                                   ║
+║   ► mid 06                                                                   ║
+║   ► mid 07                                                                   ║
+║   ► mid 08                                                                   ║
+║   ► mid 09                                                                   ║
+║   ► mid 10                                                                   ║
+║   ► mid 11                                                                   ║
+║   ► mid 12                                                                   ║
+║   ► mid 13                                                                   ║
+║   ► mid 14                                                                   ║
+║   ► mid 15                                                                   ║
+║   ► mid 16                                                                   ║
+║   ► mid 17                                                                   ║
+║   ► mid 18                                                                   ║
+║   ► mid 19                                                                   ║
+║   ► mid 20                                                                   ║
+║   ► mid 21                                                                   ║
+║   ► mid 22                                                                   ║
+║   ► mid 23                                                                   ║
+║   ► mid 24                                                                   ║
+║   ► mid 25                                                                   ║
+║   ► mid 26                                                                   ║
+║   ► mid 27                                                                   ║
+║   ► mid 28                                                                   ║
+║   ► mid 29                                                                   ║
+║   ► mid 30                                                                   ║
+║   last top                                                                   ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+╚ ○1   Insert ════════════════════════════════════════════════════════ --:--xm ╝
+ F1 Help      F3 New File  F5 Zoom      F7 Begin Blk F9 Note       F11 Menu
+ F2 Save File F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
+ Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit
+cursor: row 1 col 4
+background: row 0 0000aa
+background: row 1 00aaaa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

@@ -1,0 +1,5 @@
+text:abc
+f2
+sleep:1
+c-q
+l

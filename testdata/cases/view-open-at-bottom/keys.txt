@@ -1,0 +1,6 @@
+kp-
+kp-
+c-pgdn
+c-pgup
+c-kp+
+c-pgdn

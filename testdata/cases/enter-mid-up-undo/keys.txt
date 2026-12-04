@@ -1,0 +1,6 @@
+right
+right
+enter
+up
+c-q
+l

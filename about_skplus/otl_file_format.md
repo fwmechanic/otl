@@ -71,7 +71,10 @@ Reading, byte by byte:
 - SKPlus always ends the text with `FF`. Its reader also stops at any byte
   below 10h, keeps that byte with the headline, and writes it back in place
   of the `FF` (code, run). No file of its own making has one.
-- A headline holds at most 254 characters; the reader drops the rest (code).
+- A headline holds at most 254 characters; the reader drops the rest (code,
+  run). SKPlus's own editor can make one of 255, by a character typed before
+  the end of a headline of 254, and saves all 255; the next load loses the
+  last (cases `type-limit-insert`, `type-limit-full-insert`).
 
 Writing: a space is folded into the high bit of the byte before it, unless
 it is the first character of the headline or that byte already has its high
@@ -101,7 +104,7 @@ SKPlus reads all three correctly.
 |-----|---------|
 | 80h | A note follows the record. |
 | 40h | Shown at the left edge, whatever its level. SKPlus honors and keeps the bit (run). It has code that flips it, turning the indent into leading spaces and back, but no key or menu entry in `SKPOTL.EXE` leads there, and no file has the bit. |
-| 20h | The cursor was on this headline when the file was saved. Exactly one record has it. |
+| 20h | The cursor was on this headline when the file was saved. Exactly one record has it. SKPlus does not go back to it: after a load the cursor is on the first headline (run). |
 | 08h | A later headline is a sibling of this one. SKPlus ignores the stored value and works the bit out again from the deltas as it loads (code). |
 | 04h | The headline is in the marked block (*Block Mark Line*, *Start*, *End*). See below. |
 | 10h, 02h, 01h | Unused: never set in a file, and nothing in the outliner's code tests or sets them. |
@@ -261,3 +264,4 @@ What the runs showed:
 | the same file, `kp-` on A, save | only C closed |
 | a closed headline with nothing under it | no arrow on screen |
 | marks after `c-k-h` | the marked headlines drawn as bars |
+| a file with bit 20h on the fourth headline, and one with it on a hidden headline | the cursor starts on the first headline; the save puts the bit there |

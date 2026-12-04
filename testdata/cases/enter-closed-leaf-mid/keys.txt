@@ -1,0 +1,6 @@
+down
+down
+c-kp-
+right
+right
+enter

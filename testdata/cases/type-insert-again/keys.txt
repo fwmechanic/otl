@@ -1,0 +1,4 @@
+ins
+ins
+right
+text:X

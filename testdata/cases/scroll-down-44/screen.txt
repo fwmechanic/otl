@@ -1,0 +1,57 @@
+╔ C:\OUTLINE.OTL ═════════════════════════════════════════ Line   45 Level  1  ╗
+║   line 002                                                                   ║
+║   line 003                                                                   ║
+║   line 004                                                                   ║
+║   line 005                                                                   ║
+║   line 006                                                                   ║
+║   line 007                                                                   ║
+║   line 008                                                                   ║
+║   line 009                                                                   ║
+║   line 010                                                                   ║
+║   line 011                                                                   ║
+║   line 012                                                                   ║
+║   line 013                                                                   ║
+║   line 014                                                                   ║
+║   line 015                                                                   ║
+║   line 016                                                                   ║
+║   line 017                                                                   ║
+║   line 018                                                                   ║
+║   line 019                                                                   ║
+║   line 020                                                                   ║
+║   line 021                                                                   ║
+║   line 022                                                                   ║
+║   line 023                                                                   ║
+║   line 024                                                                   ║
+║   line 025                                                                   ║
+║   line 026                                                                   ║
+║   line 027                                                                   ║
+║   line 028                                                                   ║
+║   line 029                                                                   ║
+║   line 030                                                                   ║
+║   line 031                                                                   ║
+║   line 032                                                                   ║
+║   line 033                                                                   ║
+║   line 034                                                                   ║
+║   line 035                                                                   ║
+║   line 036                                                                   ║
+║   line 037                                                                   ║
+║   line 038                                                                   ║
+║   line 039                                                                   ║
+║   line 040                                                                   ║
+║   line 041                                                                   ║
+║   line 042                                                                   ║
+║   line 043                                                                   ║
+║   line 044                                                                   ║
+║  ▌line 045                                                                   ║
+║   line 046                                                                   ║
+╚ ○1   Insert ════════════════════════════════════════════════════════ --:--xm ╝
+ F1 Help      F3 New File  F5 Zoom      F7 Begin Blk F9 Note       F11 Menu
+ F2 Save File F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
+ Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit
+cursor: row 44 col 4
+background: row 0 0000aa
+background: row 44 00aaaa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

@@ -1,0 +1,3 @@
+text:a
+f2
+sleep:1

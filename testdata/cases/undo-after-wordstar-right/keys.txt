@@ -1,0 +1,4 @@
+text:abc
+c-d
+c-q
+l
