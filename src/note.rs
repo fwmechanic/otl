@@ -1,0 +1,960 @@
+//! A note while its window is open: what SKPlus's Notepad does with the note of
+//! one headline.
+//!
+//! Like the outline, this knows nothing of a terminal: keys come in by name and
+//! the window's rows go out as text. What each key does was taken from recordings
+//! of the real program (the `note-` cases under `testdata/cases/`, described in
+//! `about_skplus/outliner_behavior.md`); the outline's tests replay them.
+
+use crate::key::{Base, Key};
+use crate::outline::{cp437_byte, screen_char};
+
+/// SKPlus's window for a note: the size the recordings were made at.
+pub const SKPLUS_NOTE_ROWS: usize = 8;
+pub const SKPLUS_NOTE_COLS: usize = 48;
+
+/// The right margin (SKPlus's "Margin 65"): a character typed beyond it wraps a
+/// line that has more characters than this.
+pub const MARGIN: usize = 65;
+
+/// The most characters a line has. SKPlus's Notepad breaks a longer one in two
+/// when it opens the note ("Line too long - CR inserted").
+pub const MAX_LINE_CHARS: usize = 248;
+
+/// The most bytes a note has, CR LF between its lines counted. It is what
+/// SKPlus's Notepad holds: of a longer note it keeps the first 8192 bytes once
+/// the note's window has been opened. (The file could hold 65535.)
+pub const MAX_NOTE_BYTES: usize = 8192;
+
+const LINE_END: &[u8] = b"\r\n";
+
+/// What a key led to, for the outline that owns the note.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Step {
+    Done,
+    /// `c-k` or `c-q`: the next key completes the command.
+    Prefix,
+    /// `esc`: back to the outline.
+    Close,
+    /// `c-q w` and `c-q z`: to the note of another headline.
+    PreviousNote,
+    NextNote,
+    /// The key would have made a line, or the note, longer than it can be.
+    LineFull,
+    NoteFull,
+    NoSuchChar(char),
+    Unknown(Key),
+}
+
+/// A command of the Notepad, by the handbook's name for it where it has one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Command {
+    Up,
+    Down,
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
+    PageUp,
+    PageDown,
+    Start,
+    End,
+    InsertMode,
+    NewLine,
+    Tab,
+    DeleteBefore,
+    Delete,
+    DeleteWord,
+    DeleteLine,
+    DeleteRest,
+}
+
+/// The text of one note, cut into its lines, with the cursor and the window on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    /// The lines, as bytes of code page 437, without the CR LF that parts them in
+    /// the file. There is always at least one.
+    lines: Vec<Vec<u8>>,
+    /// The cursor's line and column, from 0. The column can be beyond the line's end.
+    row: usize,
+    col: usize,
+    /// The line on the window's first row and the column at its left edge.
+    top: usize,
+    left: usize,
+    /// The window's size in rows and columns.
+    rows: usize,
+    cols: usize,
+    overwrite: bool,
+    /// The text changed since the window was opened: SKPlus's dot on the window's
+    /// frame. Like the outline's, it is set here only by a key that left the text
+    /// other than it was.
+    changed: bool,
+    /// The text changed by the last key.
+    edited: bool,
+}
+
+impl Note {
+    /// Open a headline's note, or a new one for a headline without: the cursor at
+    /// the start of its first line.
+    pub(crate) fn open(text: Option<&[u8]>, rows: usize, cols: usize, overwrite: bool) -> Note {
+        let text = text.unwrap_or(b"");
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while let Some(at) = find(&text[start..], LINE_END) {
+            lines.push(text[start..start + at].to_vec());
+            start += at + LINE_END.len();
+        }
+        lines.push(text[start..].to_vec());
+        let mut note = Note {
+            lines,
+            row: 0,
+            col: 0,
+            top: 0,
+            left: 0,
+            rows: 1,
+            cols: 1,
+            overwrite,
+            changed: false,
+            edited: false,
+        };
+        note.set_size(rows, cols);
+        note
+    }
+
+    /// The note as the file holds it, the lines parted by CR LF. A note without
+    /// any text is no note: SKPlus takes the headline's mark away when its window
+    /// closes.
+    pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
+        let text = self.lines.join(LINE_END);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn size(&self) -> usize {
+        self.lines.iter().map(Vec::len).sum::<usize>() + LINE_END.len() * (self.lines.len() - 1)
+    }
+
+    pub(crate) fn set_size(&mut self, rows: usize, cols: usize) {
+        self.rows = rows.max(2);
+        self.cols = cols.max(2);
+        self.follow();
+    }
+
+    /// The text changed since the window was opened.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// The text changed by the last key.
+    pub(crate) fn edited(&self) -> bool {
+        self.edited
+    }
+
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    /// The cursor's line and column, from 1: SKPlus's "Line n Col n".
+    pub fn line_and_col(&self) -> (usize, usize) {
+        (self.row + 1, self.col + 1)
+    }
+
+    /// The window row and column the cursor is on.
+    pub fn cursor_row(&self) -> usize {
+        self.row - self.top
+    }
+
+    pub fn cursor_col(&self) -> usize {
+        self.col - self.left
+    }
+
+    /// The window's rows from the top, without trailing spaces; fewer than its
+    /// height where the note ends.
+    pub fn window(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .skip(self.top)
+            .take(self.rows)
+            .map(|line| {
+                let shown: String = line
+                    .iter()
+                    .skip(self.left)
+                    .take(self.cols)
+                    .map(|&b| screen_char(b))
+                    .collect();
+                shown.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    // ---- keys ----
+
+    /// Give the note a key; `first` is the `c-k` or `c-q` it completes, if any.
+    pub(crate) fn key(&mut self, first: Option<Key>, key: Key) -> Step {
+        use Command::*;
+        self.edited = false;
+        let none = !key.ctrl && !key.alt && !key.shift;
+        let ctrl = key.ctrl && !key.alt && !key.shift;
+        let command = match first {
+            // The second key counts the same with or without Ctrl.
+            Some(first) => {
+                let letter = match key.base {
+                    Base::Char(c) if !key.alt => c.to_ascii_lowercase(),
+                    _ => return Step::Unknown(key),
+                };
+                match (first.base, letter) {
+                    (Base::Char('q'), 's') => LineStart,
+                    (Base::Char('q'), 'd') => LineEnd,
+                    (Base::Char('q'), 'r') => Start,
+                    (Base::Char('q'), 'c') => End,
+                    (Base::Char('q'), 'y') => DeleteRest,
+                    (Base::Char('q'), 'w') => return Step::PreviousNote,
+                    (Base::Char('q'), 'z') => return Step::NextNote,
+                    _ => return Step::Unknown(key),
+                }
+            }
+            None => match key.base {
+                Base::Up if none => Up,
+                Base::Char('e') if ctrl => Up,
+                Base::Down if none => Down,
+                Base::Char('x') if ctrl => Down,
+                Base::Left if none => Left,
+                Base::Char('s') if ctrl => Left,
+                Base::Right if none => Right,
+                Base::Char('d') if ctrl => Right,
+                Base::Char('a') if ctrl => WordLeft,
+                Base::Char('f') if ctrl => WordRight,
+                Base::Home if none => LineStart,
+                Base::End if none => LineEnd,
+                Base::PageUp if none => PageUp,
+                Base::Char('r') if ctrl => PageUp,
+                Base::PageDown if none => PageDown,
+                Base::Char('c') if ctrl => PageDown,
+                Base::PageUp if ctrl => Start,
+                Base::PageDown if ctrl => End,
+                Base::Insert if none => InsertMode,
+                Base::Char('v') if ctrl => InsertMode,
+                Base::Enter | Base::KeypadEnter if none => NewLine,
+                Base::Char('m') if ctrl => NewLine,
+                Base::Tab if none => Tab,
+                Base::Char('i') if ctrl => Tab,
+                Base::Backspace if none => DeleteBefore,
+                Base::Char('h') if ctrl => DeleteBefore,
+                Base::Delete if none => Delete,
+                Base::Char('g') if ctrl => Delete,
+                Base::Char('t') if ctrl => DeleteWord,
+                Base::Char('y') if ctrl => DeleteLine,
+                Base::Esc if none => return Step::Close,
+                Base::Char('k' | 'q') if ctrl => return Step::Prefix,
+                // The key that opened the window does nothing in it.
+                Base::F(9) if none => return Step::Done,
+                // Any other character goes into the note, the keypad's `*` too.
+                Base::Char(c) | Base::Keypad(c) if none => {
+                    let Some(byte) = cp437_byte(c) else {
+                        return Step::NoSuchChar(c);
+                    };
+                    return self.change(|note| note.put(byte));
+                }
+                _ => return Step::Unknown(key),
+            },
+        };
+        self.change(|note| note.run(command))
+    }
+
+    /// Do what a key says. If the text comes out other than it was, the note has
+    /// changed; if a line or the note comes out longer than it can be, the key
+    /// is refused and nothing has happened.
+    fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
+        let before = self.clone();
+        change(self);
+        if self.lines != before.lines {
+            // Lines that were too long when the note was opened stay as they are.
+            let longest = |lines: &[Vec<u8>]| lines.iter().map(Vec::len).max().unwrap_or(0);
+            let full = if longest(&self.lines) > MAX_LINE_CHARS.max(longest(&before.lines)) {
+                Some(Step::LineFull)
+            } else if self.size() > MAX_NOTE_BYTES.max(before.size()) {
+                Some(Step::NoteFull)
+            } else {
+                None
+            };
+            if let Some(full) = full {
+                *self = before;
+                return full;
+            }
+            self.changed = true;
+            self.edited = true;
+        }
+        // The cursor's farthest place, also behind a longer line from a file.
+        self.col = self.col.min(MAX_LINE_CHARS);
+        self.follow();
+        Step::Done
+    }
+
+    fn run(&mut self, command: Command) {
+        let last = self.lines.len() - 1;
+        let len = self.lines[self.row].len();
+        // A page is the window less one row.
+        let page = self.rows - 1;
+        match command {
+            Command::Up => self.row = self.row.saturating_sub(1),
+            Command::Down => self.row = (self.row + 1).min(last),
+            Command::Left => self.col = self.col.saturating_sub(1),
+            Command::Right => self.col += 1,
+            Command::WordLeft => self.word_left(),
+            Command::WordRight => self.word_right(),
+            Command::LineStart => self.col = 0,
+            Command::LineEnd => self.col = len,
+            // The window and the cursor both go a page; the cursor keeps its row.
+            Command::PageUp => {
+                self.top = self.top.saturating_sub(page);
+                self.row = self.row.saturating_sub(page);
+            }
+            // Going down the window may end up with the note's last line alone
+            // on its first row.
+            Command::PageDown => {
+                self.top = (self.top + page).min(last);
+                self.row = (self.row + page).min(last);
+            }
+            Command::Start => (self.row, self.col) = (0, 0),
+            Command::End => (self.row, self.col) = (last, self.lines[last].len()),
+            Command::InsertMode => self.overwrite = !self.overwrite,
+            Command::NewLine => self.new_line(),
+            Command::Tab => self.tab(),
+            Command::DeleteBefore => self.delete_before(),
+            Command::Delete => self.delete(),
+            Command::DeleteWord => self.delete_word(),
+            // The line goes, and the cursor to the start of the one that takes
+            // its place. The note's last line is only emptied.
+            Command::DeleteLine => {
+                if self.row < last {
+                    self.lines.remove(self.row);
+                } else {
+                    self.lines[self.row].clear();
+                }
+                self.col = 0;
+            }
+            Command::DeleteRest => {
+                if self.col < len {
+                    self.delete_from(self.col, len);
+                }
+            }
+        }
+    }
+
+    /// Move the window, as little as it takes, to where it shows the cursor. Down
+    /// the cursor keeps off the window's last row, as in the outline; sideways it
+    /// goes to the last column.
+    fn follow(&mut self) {
+        let last_row = self.rows - 2;
+        if self.row < self.top {
+            self.top = self.row;
+        } else if self.row > self.top + last_row {
+            self.top = self.row - last_row;
+        }
+        let last_col = self.cols - 1;
+        if self.col < self.left {
+            self.left = self.col;
+        } else if self.col > self.left + last_col {
+            self.left = self.col - last_col;
+        }
+    }
+
+    // ---- moving by words ----
+
+    /// The start of the word the cursor is in or after. With no word before the
+    /// cursor on its line: the end of the line above.
+    fn word_left(&mut self) {
+        let line = &self.lines[self.row];
+        let mut pos = self.col.min(line.len());
+        while pos > 0 && !in_word(line[pos - 1]) {
+            pos -= 1;
+        }
+        if pos == 0 {
+            if self.row > 0 {
+                self.row -= 1;
+                self.col = self.lines[self.row].len();
+            } else {
+                self.col = 0;
+            }
+            return;
+        }
+        while pos > 0 && in_word(line[pos - 1]) {
+            pos -= 1;
+        }
+        self.col = pos;
+    }
+
+    /// The start of the next word on the line, or the line's end after its last
+    /// word. From the end of a line or beyond it: the first word of the lines
+    /// below, or the end of the note if they have none.
+    fn word_right(&mut self) {
+        let line = &self.lines[self.row];
+        if self.col < line.len() {
+            let mut pos = self.col;
+            while pos < line.len() && in_word(line[pos]) {
+                pos += 1;
+            }
+            while pos < line.len() && !in_word(line[pos]) {
+                pos += 1;
+            }
+            self.col = pos;
+            return;
+        }
+        for row in self.row + 1..self.lines.len() {
+            if let Some(pos) = self.lines[row].iter().position(|&b| in_word(b)) {
+                (self.row, self.col) = (row, pos);
+                return;
+            }
+        }
+        self.row = self.lines.len() - 1;
+        self.col = self.lines[self.row].len();
+    }
+
+    // ---- typing ----
+
+    /// A typed character. Beyond the end of the line the gap is filled with
+    /// spaces; a space typed at the end or beyond it is not kept, and only moves
+    /// the cursor. A character typed beyond the margin wraps the line if it is
+    /// longer than the margin.
+    ///
+    /// Not as SKPlus: there the space that is not kept wraps the line too, and
+    /// the cursor then comes back to the end of the text, so that the next word
+    /// joins the last one. After a word longer than the margin, a web address,
+    /// that happens every time.
+    fn put(&mut self, byte: u8) {
+        let col = self.col;
+        let line = &mut self.lines[self.row];
+        if byte == b' ' && col >= line.len() {
+            self.col += 1;
+            return;
+        }
+        if col > line.len() {
+            line.resize(col, b' ');
+        }
+        if self.overwrite && col < line.len() {
+            let over = std::mem::replace(&mut line[col], byte);
+            // A space over the line's last character takes it away.
+            if byte == b' ' && col + 1 == line.len() {
+                line.pop();
+                end_after_delete(line, &[over]);
+            }
+        } else {
+            line.insert(col, byte);
+        }
+        self.col += 1;
+        if self.col > MARGIN && self.lines[self.row].len() > MARGIN {
+            self.wrap();
+        }
+    }
+
+    /// Fill the paragraph again from the cursor's line on: that line and the
+    /// lines after it, up to one that is empty or all spaces, become one text,
+    /// each joined to the one before with a space in place of the spaces it
+    /// starts with. The text is then cut into lines at the margin: at the last
+    /// space that leaves a line no longer than the margin, or, where a word is
+    /// longer than that, at the first space after it. The space goes, with any
+    /// that follow it; those before it stay at the end of the line. Each new
+    /// line starts with as many spaces as the cursor's line does. The cursor
+    /// stays with the character it was at, and the window goes back to the left
+    /// edge.
+    fn wrap(&mut self) {
+        let first = self.row;
+        let mut end = first + 1;
+        while end < self.lines.len() && !is_blank(&self.lines[end]) {
+            end += 1;
+        }
+        let mut text = self.lines[first].clone();
+        let indent = text.iter().take_while(|&&b| b == b' ').count();
+        // The cursor's place in the text; beyond the end of its line it comes
+        // back to the end.
+        let mut cursor = Some(self.col.min(text.len()));
+        for line in &self.lines[first + 1..end] {
+            text.push(b' ');
+            text.extend(line.iter().skip_while(|&&b| b == b' '));
+        }
+        let mut out = Vec::new();
+        while text.len() > MARGIN {
+            // Only a space after the line's first word parts it: what is cut off
+            // is then shorter than the text was, however far the line is
+            // indented, and the cutting comes to an end.
+            let parts = |i: &usize| *i > indent && text[*i] == b' ';
+            let within = (0..=MARGIN).rev().find(parts);
+            let Some(at) = within.or_else(|| (MARGIN + 1..text.len()).find(parts)) else {
+                break;
+            };
+            let after = text[at..]
+                .iter()
+                .position(|&b| b != b' ')
+                .map_or(text.len(), |n| at + n);
+            let mut rest = vec![b' '; indent];
+            rest.extend_from_slice(&text[after..]);
+            if let Some(pos) = cursor {
+                if pos > at {
+                    cursor = Some(indent + pos.saturating_sub(after));
+                } else {
+                    (self.row, self.col) = (first + out.len(), pos);
+                    cursor = None;
+                }
+            }
+            text.truncate(at);
+            out.push(text);
+            text = rest;
+        }
+        if let Some(pos) = cursor {
+            (self.row, self.col) = (first + out.len(), pos);
+        }
+        out.push(text);
+        self.lines.splice(first..end, out);
+        self.left = 0;
+    }
+
+    /// `enter`. Typing inserts: the line is cut in two at the cursor, and the
+    /// lower part starts with as many spaces as the upper one does, the cursor
+    /// after them. At the line's end the new line has no spaces yet. Typing overwrites: the cursor goes to the start of the next
+    /// line, and only after the note's last line is there a new one.
+    fn new_line(&mut self) {
+        if self.overwrite {
+            if self.row + 1 == self.lines.len() {
+                self.lines.push(Vec::new());
+            }
+            (self.row, self.col) = (self.row + 1, 0);
+            return;
+        }
+        let line = &mut self.lines[self.row];
+        let at = self.col.min(line.len());
+        let indent = line[..at].iter().take_while(|&&b| b == b' ').count();
+        // With nothing to take down, the new line is empty: the cursor stands
+        // where the spaces would end, and they come with the first character.
+        let mut lower = Vec::new();
+        if at < line.len() {
+            lower.resize(indent, b' ');
+            lower.extend(line.drain(at..));
+        }
+        self.lines.insert(self.row + 1, lower);
+        (self.row, self.col) = (self.row + 1, indent);
+        self.left = 0;
+    }
+
+    /// `tab` goes by the nearest line above that is not empty: to the column
+    /// where that line's next word starts, or to its end after its last word.
+    /// With the cursor at that line's end or beyond it, it goes to the first
+    /// character that is not a space, in the cursor's own line or, if that has
+    /// none, in the lines below; to the first column if there is none. Typing
+    /// inserts: where that is to the right, spaces are put in at the cursor up to
+    /// there. On the note's first line `tab` does nothing.
+    fn tab(&mut self) {
+        if self.row == 0 {
+            return;
+        }
+        let mut above = self.row - 1;
+        while above > 0 && self.lines[above].is_empty() {
+            above -= 1;
+        }
+        let above = &self.lines[above];
+        let stop = if self.col < above.len() {
+            let mut stop = self.col;
+            while stop < above.len() && above[stop] != b' ' {
+                stop += 1;
+            }
+            while stop < above.len() && above[stop] == b' ' {
+                stop += 1;
+            }
+            stop
+        } else {
+            self.lines[self.row..]
+                .iter()
+                .find_map(|line| line.iter().position(|&b| b != b' '))
+                .unwrap_or(0)
+        };
+        let line = &mut self.lines[self.row];
+        if !self.overwrite && self.col < line.len() && stop > self.col {
+            let spaces = vec![b' '; stop - self.col];
+            line.splice(self.col..self.col, spaces);
+        }
+        self.col = stop;
+    }
+
+    // ---- deleting ----
+
+    /// `bksp`. At the start of a line the line joins the one above; beyond the
+    /// end of a line the cursor only steps back.
+    fn delete_before(&mut self) {
+        let len = self.lines[self.row].len();
+        if self.col > len {
+            self.col -= 1;
+        } else if self.col > 0 {
+            self.col -= 1;
+            self.delete_from(self.col, self.col + 1);
+        } else if self.row > 0 {
+            let line = self.lines.remove(self.row);
+            self.row -= 1;
+            self.col = self.lines[self.row].len();
+            self.lines[self.row].extend(line);
+        }
+    }
+
+    /// `del`. At the end of a line or beyond it the next line joins this one at
+    /// the cursor, the gap filled with spaces.
+    fn delete(&mut self) {
+        if self.col < self.lines[self.row].len() {
+            self.delete_from(self.col, self.col + 1);
+        } else {
+            self.join_next();
+        }
+    }
+
+    /// Take characters out of the cursor's line.
+    fn delete_from(&mut self, from: usize, to: usize) {
+        let line = &mut self.lines[self.row];
+        let gone: Vec<u8> = line.drain(from..to).collect();
+        if from == line.len() {
+            end_after_delete(line, &gone);
+        }
+    }
+
+    fn join_next(&mut self) {
+        if self.row + 1 == self.lines.len() {
+            return;
+        }
+        let next = self.lines.remove(self.row + 1);
+        let line = &mut self.lines[self.row];
+        if !next.is_empty() {
+            line.resize(self.col, b' ');
+        }
+        line.extend(next);
+    }
+
+    /// `c-t`. On a space: the spaces from the cursor on. On anything else: that
+    /// character, the letters and digits right after it, and the spaces that
+    /// follow (in a headline only one of them goes). At the end of a line or
+    /// beyond it the next line joins this one.
+    fn delete_word(&mut self) {
+        let pos = self.col;
+        let line = &self.lines[self.row];
+        if pos >= line.len() {
+            self.join_next();
+            return;
+        }
+        let mut end = pos + 1;
+        if line[pos] != b' ' {
+            while end < line.len() && in_word(line[end]) {
+                end += 1;
+            }
+        }
+        while end < line.len() && line[end] == b' ' {
+            end += 1;
+        }
+        self.delete_from(pos, end);
+    }
+}
+
+/// Where `what` starts in `text`, if it is there.
+fn find(text: &[u8], what: &[u8]) -> Option<usize> {
+    text.windows(what.len()).position(|w| w == what)
+}
+
+/// A letter or a digit: what the commands that go by words take for part of one.
+fn in_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// A line without text ends a paragraph.
+fn is_blank(line: &[u8]) -> bool {
+    line.iter().all(|&b| b == b' ')
+}
+
+/// A line has lost its last characters, `gone`. If there was anything but spaces
+/// among them, the spaces the line now ends in go as well; if only spaces were
+/// deleted, those before them stay.
+fn end_after_delete(line: &mut Vec<u8>, gone: &[u8]) {
+    if gone.iter().any(|&b| b != b' ') {
+        while line.last() == Some(&b' ') {
+            line.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(text: &[u8]) -> Note {
+        let text = Some(text).filter(|t| !t.is_empty());
+        Note::open(text, SKPLUS_NOTE_ROWS, SKPLUS_NOTE_COLS, false)
+    }
+
+    /// Give the note keys by name, and `text:...` to type; what each led to.
+    fn keys(note: &mut Note, keys: &str) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let mut first = None;
+        for token in keys.split_whitespace() {
+            let typed: Vec<Key> = match token.strip_prefix("text:") {
+                Some(text) => text
+                    .chars()
+                    .map(|c| Key::new(Base::Char(c), false, false, false))
+                    .collect(),
+                None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
+            };
+            for key in typed {
+                let step = note.key(first.take(), key);
+                if step == Step::Prefix {
+                    first = Some(key);
+                }
+                steps.push(step);
+            }
+        }
+        steps
+    }
+
+    fn text(note: &Note) -> String {
+        String::from_utf8(note.bytes().unwrap_or_default()).unwrap()
+    }
+
+    /// Lines part at CR LF and nowhere else, and come back as they were.
+    #[test]
+    fn a_note_is_its_lines() {
+        for given in [
+            "one",
+            "a\r\n\r\nb\r\n",
+            "\r\n",
+            "lone \r and \n stay\r\nend",
+            "  \r\n  ",
+        ] {
+            let note = note(given.as_bytes());
+            assert_eq!(text(&note), given);
+            assert!(!note.changed());
+        }
+        assert_eq!(note(b"a\r\n\r\nb\r\n").lines.len(), 4);
+        assert_eq!(note(b"lone \r and \n stay").lines.len(), 1);
+        // Without text it is no note.
+        assert_eq!(note(b"").bytes(), None);
+        let mut gone = note(b"word");
+        keys(&mut gone, "c-y");
+        assert_eq!(gone.bytes(), None);
+        assert!(gone.changed());
+    }
+
+    /// A line indented beyond the margin has no place to be cut before its first
+    /// word, and is cut after its words only. (Cutting it inside the indentation
+    /// never came to an end: each piece cut off was as long as the line had
+    /// been, and the note grew until the machine had no memory left.)
+    #[test]
+    fn a_line_indented_beyond_the_margin_wraps_and_stops() {
+        // What ran away: a character typed far right on an empty line.
+        let mut far = note(b"");
+        for _ in 0..70 {
+            keys(&mut far, "right");
+        }
+        keys(&mut far, "text:a");
+        assert_eq!(far.lines, [[&[b' '; 70][..], b"a"].concat()]);
+        // The next word is cut off, and is indented as far.
+        keys(&mut far, "space text:b");
+        let indented = |word: &[u8]| [&[b' '; 70][..], word].concat();
+        assert_eq!(far.lines, [indented(b"a"), indented(b"b")]);
+        assert_eq!(far.line_and_col(), (2, 72));
+
+        // With words to cut after, each goes on a line of its own, indented alike.
+        let mut words = note(&[&[b' '; 70][..], b"one two three"].concat());
+        keys(&mut words, "end text:x");
+        let lines: Vec<String> = text(&words).split("\r\n").map(String::from).collect();
+        let indented = |word: &str| format!("{}{word}", " ".repeat(70));
+        assert_eq!(
+            lines,
+            [indented("one"), indented("two"), indented("threex")]
+        );
+        assert_eq!(words.line_and_col(), (3, 77));
+
+        // The same at the margin itself, and for a line of nothing but spaces.
+        let mut at_margin = note(&[&[b' '; MARGIN][..], b"ab cd"].concat());
+        keys(&mut at_margin, "end text:x");
+        assert_eq!(at_margin.lines.len(), 2);
+        assert_eq!(at_margin.lines[1], [&[b' '; MARGIN][..], b"cdx"].concat());
+        let mut spaces = note(&[b' '; 100]);
+        keys(&mut spaces, "end text:a space text:b home text:c");
+        let far = |word: &[u8]| [&[b' '; 100][..], word].concat();
+        assert_eq!(spaces.lines, [far(b"a"), [&b"c"[..], &far(b"b")].concat()]);
+    }
+
+    /// A space at the end of a line changes nothing, and so wraps nothing: the
+    /// word after a word longer than the margin starts a line of its own.
+    /// (SKPlus loses the space, and makes one word of the two.)
+    #[test]
+    fn a_space_after_a_long_word_parts_it_from_the_next() {
+        let address = "x".repeat(70);
+        let mut typed = note(b"");
+        keys(&mut typed, &format!("text:{address} space"));
+        assert_eq!(text(&typed), address);
+        assert_eq!(typed.line_and_col(), (1, 72));
+        keys(&mut typed, "text:after");
+        assert_eq!(text(&typed), format!("{address}\r\nafter"));
+        assert_eq!(typed.line_and_col(), (2, 6));
+
+        // A line from a file that is longer than the margin is cut by the word
+        // typed after it, not by the space before that word.
+        let words = ["word"; 14].join(" ");
+        let mut long = note(words.as_bytes());
+        keys(&mut long, "end space");
+        assert_eq!(text(&long), words);
+        assert!(!long.changed());
+        assert_eq!(long.line_and_col(), (1, 71));
+        keys(&mut long, "text:X");
+        assert_eq!(text(&long), format!("{}\r\nword X", ["word"; 13].join(" ")));
+        assert_eq!(long.line_and_col(), (2, 7));
+
+        // In the middle of a paragraph the word goes before the next line's.
+        let mut para = note(format!("{address}\r\nnext line").as_bytes());
+        keys(&mut para, "end space text:mid");
+        assert_eq!(text(&para), format!("{address}\r\nmid next line"));
+    }
+
+    /// A line takes 248 characters and a note 8192 bytes, as in SKPlus's
+    /// Notepad; a key that would go beyond is refused and changes nothing.
+    #[test]
+    fn what_a_note_holds() {
+        let mut line = note(b"");
+        let typed = keys(
+            &mut line,
+            &format!("text:{}", "x".repeat(MAX_LINE_CHARS + 1)),
+        );
+        assert!(typed[..MAX_LINE_CHARS].iter().all(|s| *s == Step::Done));
+        assert_eq!(typed[MAX_LINE_CHARS], Step::LineFull);
+        assert_eq!(text(&line).len(), MAX_LINE_CHARS);
+        assert_eq!(line.line_and_col(), (1, MAX_LINE_CHARS + 1));
+        // A space typed at the cursor's farthest place leaves it there.
+        let mut wide = note(b"");
+        keys(&mut wide, &"right ".repeat(MAX_LINE_CHARS + 2));
+        assert_eq!(wide.line_and_col(), (1, MAX_LINE_CHARS + 1));
+        assert_eq!(keys(&mut wide, "space"), [Step::Done]);
+        assert_eq!(wide.line_and_col(), (1, MAX_LINE_CHARS + 1));
+        assert_eq!(keys(&mut wide, "text:x"), [Step::LineFull]);
+        assert_eq!(wide.bytes(), None);
+        // Two lines too long together do not join.
+        let mut two = note(&[&[b'x'; 200][..], b"\r\n", &[b'y'; 49]].concat());
+        assert_eq!(keys(&mut two, "end del"), [Step::Done, Step::LineFull]);
+        assert_eq!(two.lines.len(), 2);
+        assert_eq!(
+            keys(&mut two, "c-y end del"),
+            [Step::Done, Step::Done, Step::Done]
+        );
+        assert_eq!(two.lines.len(), 1);
+
+        // 128 lines of 62 characters are 8190 bytes with the CR LF between them.
+        let full = [&[b'z'; 62][..]; 128].join(&b"\r\n"[..]);
+        let mut big = note(&full);
+        assert_eq!(keys(&mut big, "text:ab"), [Step::Done, Step::Done]);
+        assert_eq!(
+            keys(&mut big, "text:c enter"),
+            [Step::NoteFull, Step::NoteFull]
+        );
+        assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
+        assert_eq!(big.line_and_col(), (1, 3));
+        // Two characters fewer, and the two bytes of a new line fit.
+        assert_eq!(
+            keys(&mut big, "bksp bksp enter"),
+            [Step::Done, Step::Done, Step::Done]
+        );
+        assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
+
+        // A note that is longer already, from a file SKPlus did not write, can
+        // lose text but not gain any.
+        let mut longer = note(&[&b"line\r\n"[..]; 2000].concat());
+        assert_eq!(keys(&mut longer, "text:x"), [Step::NoteFull]);
+        assert_eq!(
+            keys(&mut longer, "del text:x"),
+            [Step::Done, Step::NoteFull]
+        );
+        assert!(text(&longer).starts_with("ine\r\nline"));
+    }
+
+    /// No run of random keys leaves a note that is not sound, or one that grew
+    /// beyond what the keys can have typed.
+    #[test]
+    fn no_keys_break_a_note() {
+        const KEYS: [&str; 34] = [
+            "up",
+            "down",
+            "left",
+            "right",
+            "right",
+            "home",
+            "end",
+            "pgup",
+            "pgdn",
+            "c-pgup",
+            "c-pgdn",
+            "enter",
+            "tab",
+            "c-y",
+            "bksp",
+            "bksp",
+            "del",
+            "c-t",
+            "c-q",
+            "y",
+            "d",
+            "s",
+            "c-a",
+            "c-f",
+            "ins",
+            "a",
+            "b",
+            "space",
+            "space",
+            "x",
+            ",",
+            "text:word",
+            "c",
+            "r",
+        ];
+        let mut seed: u32 = 1988;
+        for round in 0..200 {
+            let given: &[u8] = match round % 4 {
+                0 => b"",
+                1 => {
+                    b"alpha beta gamma\r\n  indented line here\r\n\r\nfourth line, with more\r\nend"
+                }
+                2 => &[b' '; 90],
+                _ => {
+                    b"one two three four five six seven eight nine ten eleven twelve thirteen\r\nx"
+                }
+            };
+            let mut note = note(given);
+            if round % 2 == 1 {
+                note.set_size(3, 9);
+            }
+            let mut typed = Vec::new();
+            for n in 0..300 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = KEYS[(seed >> 16) as usize % KEYS.len()];
+                typed.push(key);
+                keys(&mut note, key);
+                let said = typed.join(" ");
+                assert!(
+                    note.row < note.lines.len(),
+                    "the cursor is below the note after {said}"
+                );
+                assert!(
+                    note.col <= MAX_LINE_CHARS,
+                    "the cursor is too far right after {said}"
+                );
+                assert!(
+                    note.cursor_row() < note.rows,
+                    "below the window after {said}"
+                );
+                assert!(
+                    note.cursor_col() < note.cols,
+                    "beside the window after {said}"
+                );
+                assert!(note.top <= note.row && note.left <= note.col, "{said}");
+                let longest = note.lines.iter().map(Vec::len).max().unwrap();
+                assert!(longest <= MAX_LINE_CHARS, "a line too long after {said}");
+                // Each key adds a few characters at most (a tab the most).
+                assert!(
+                    note.size() <= given.len() + 100 * (n + 1),
+                    "it grew too fast after {said}"
+                );
+            }
+        }
+    }
+}

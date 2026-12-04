@@ -47,7 +47,7 @@ The first four are for a keyboard without a numeric keypad.
 - A character that is refused is not shown. SKPlus draws it at the cursor's
   farthest place although the headline does not have it (`type-limit-append`,
   `char-right-260-type`).
-- A refused character is named on the bottom line, with the reason: the
+- A refused character is named on the status line, with the reason: the
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
   taken as the plain ones.
@@ -68,7 +68,12 @@ counts these as changes too, though they change nothing:
 - `bksp` at the start of a headline that is too long to join the one above
   (`join-before-254`, `join-before-255`, `join-before-256`,
   `join-before-too-long`);
-- N at "Delete hidden headlines (Y/N)?" (`delete-headline-closed-no`).
+- N at "Delete hidden headlines (Y/N)?" (`delete-headline-closed-no`);
+- in a note, a space at the end of a line or beyond it, which is not kept
+  (`note-space-at-end`, `note-close-spaces`, `note-wrap-free-cursor-space`),
+  `bksp` at the note's start and beyond the end of a line
+  (`note-bksp-note-start`, `note-bksp-past-end`), and `del` at the note's end
+  (`note-del-note-end`).
 
 ## The outline's shape
 
@@ -79,14 +84,47 @@ counts these as changes too, though they change nothing:
   `enter` are marked, and a headline joined from a marked one is marked. In
   SKPlus the marks of a loaded file are gone by then (see "The file").
 
+## Notes
+
+- A note is shown in the outline's place, below the status line and as large
+  as the terminal. SKPlus opens a window of 8 rows and 48 columns over the
+  outline's corner. As there, the cursor keeps off the last row.
+- While a note is open the status line holds `≡` and the headline's text
+  where the file's name was, and "Line n Col n" at the right. SKPlus has those
+  on the note window's frame, with "Indent" and "Margin 65", which otled does
+  not show: neither can be changed yet.
+- The dot on the status line is the outline's, also while a note is open: the
+  outline, this note included, has changed since it was saved. SKPlus's note
+  window has a dot of its own, for what was changed since the window opened
+  (`note-reopen-changed`).
+- A space typed at the end of a line, which is not kept, wraps nothing. In
+  SKPlus it wraps the line when the line is longer than the margin, and the
+  cursor then comes back to the end of the text: the space is lost, and the
+  word typed next joins the last one. After a word longer than the margin
+  that happens every time, so that a word typed after a web address becomes
+  part of the address (`note-wrap-long-word-space`,
+  `note-wrap-long-word-space-text`, `note-wrap-word-66-space-text`,
+  `note-wrap-short-then-long-word`, `note-wrap-wide-end-space`,
+  `note-wrap-wide-end-space-text`). In otled the cursor stays behind the
+  space, and the next word is cut off to a line of its own.
+- A note from a file is shown and kept as it is, whatever its length. SKPlus
+  cuts a note of more than 8192 bytes to that when it opens the note's window,
+  and saves it so (`note-over-8192-bytes`); a line of 250 characters or more
+  it breaks in two, saying "Line too long - CR inserted". In otled such a
+  note or line can lose text but not gain any.
+- A character that a line or the note has no room for is refused, and the
+  status line says why.
+
 ## The screen
 
-- No frame at the sides, no key legend, no clock and no outline number: a top
-  line (file, "Line n Level n"), the outline, a bottom line (SKPlus's dot for
-  a changed outline, Insert unless typing overwrites, and what otled has to
-  say or ask).
+- No frame, no key legend, no clock and no outline number: one status line
+  at the top, and the outline below it down to the screen's last row. The
+  status line holds what SKPlus has on its frame's top and bottom lines: the
+  file's name, the dot for a changed outline, Insert unless typing overwrites,
+  and at the right "Line n Level n". Between them is what otled has to say or
+  ask. In a narrow window the name gives way to that, then the line and level.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
-  its question before it deletes hidden headlines) is on the bottom line, with
+  its question before it deletes hidden headlines) is on the status line, with
   the cursor after it. As in SKPlus, the next key only takes a "Cannot"
   message away.
 - The window is as large as the terminal, not 45 rows of 78 columns.
@@ -104,18 +142,22 @@ counts these as changes too, though they change nothing:
 
 otled does what the outliner does with headlines: it moves through them,
 opens and closes them, edits their text, and makes, cuts, joins, deletes,
-promotes, demotes and moves them.
+promotes, demotes and moves them. It opens a headline's note, where the keys
+that move, type and delete in a headline do the same across the note's lines,
+and goes from note to note.
 
-Version 1 leaves out: notes (kept and marked, but not opened), blocks, search,
-Insert File, Write, Print, numbering, line drawing, date and time, several
-outlines at once, Browse mode, `c-w`/`c-z`, `c-home`/`c-end`, `c-q-p`, the
-menus and the help. A key for one of these says so on the bottom line.
+Still left out: blocks, search, Insert File, Write, Print, numbering, line
+drawing, date and time, several outlines at once, Browse mode, `c-w`/`c-z`,
+`c-home`/`c-end`, `c-q-p`, the menus and the help. In a note also the
+Notepad's other commands: its blocks and search, reformatting a paragraph,
+and its margin, indent and tab settings (the margin is 65 and "Indent" is on,
+as SKPlus is installed). A key for one of these says so on the status line.
 
 ## Copied for now, though it looks wrong
 
 The real program is the spec, so otled does all of this as SKPlus does. But
 each looks like a mistake, or is not what the handbook says, or is not what
-one expects of an outliner. When a recording shows another such thing, it is
+one expects. When a recording shows another such thing, it is
 copied and added here. When otled departs from one, the entry moves up into
 the lists above and its recordings into `DIFFERENT_ON_PURPOSE`.
 
@@ -153,9 +195,22 @@ Looks like a mistake:
 - After "Cannot promote here" and the like, the next key only takes the
   message away, whatever key it is (`box-then-key`, `box-then-type`). In
   SKPlus the message is in a box over the outline; in otled it is on the
-  bottom line and covers nothing.
+  status line and covers nothing.
 
-Not what one expects of an outliner:
+- On the outline's last headline `c-q z` opens that headline's own note,
+  though the command is to go to the next one; `c-q w` on the first headline
+  does nothing (`note-next-on-last`, `note-previous-first`).
+- In a note, `tab` with the cursor at the end of the line above or beyond it
+  goes to the first character of the cursor's own line, or of a line below,
+  and that can be to the left. Pressed again and again in insert mode, it
+  moves an indented line right by its indentation each time
+  (`note-tab-beyond-line-above`, `note-tab-past-line-above`,
+  `note-tab-past-line-above-twice`, `note-tab-beyond-empty-then-indent`).
+- From inside a note, `c-q z` and `c-q w` close the note's window even when
+  there is no other note to go to (`note-next-from-note-none`,
+  `note-previous-from-note-none`).
+
+Not what one expects:
 
 - A new headline takes over the headlines under the cursor's: after `enter`
   at the end of an open headline they are under the new one, and after
@@ -164,6 +219,22 @@ Not what one expects of an outliner:
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it
   (`promote-kids`, `promote-closed`, `demote-kids`).
+- `f2` does nothing while a note is open: there is no saving from inside a
+  note. otled says that the key is not a command there.
+- In a note, typing before the margin never wraps the line, however long it
+  gets; only a character typed beyond the margin does
+  (`note-wrap-not-before-margin`, `note-wrap-wide-start`).
+- In a note `c-t` takes a word with all the spaces after it, in a headline
+  with one (`note-delete-word-two-spaces`).
+- In a note the cursor keeps off the window's last row going down, as in the
+  outline, and `pgdn` can leave the note's last line alone at the top
+  (`note-scroll-down-7`, `note-page-down-thrice`).
+- A note has its own insert and overwrite mode: `ins` in the outline does not
+  reach it, and `ins` in a note stays for the next note
+  (`note-open-own-insert-mode`, `note-reopen-overwrite`).
+- A line of a note takes 248 characters and a note 8192 bytes, which are
+  SKPlus's limits (`note-line-248`, `note-over-8192-bytes`). otled keeps to
+  them so that SKPlus can open what it saves.
 - `pgdn` and `pgup` are not each other's opposite. A window that cannot go
   down by a whole page stays and the cursor goes to the last headline; going
   up it moves as far as it can and the cursor keeps its row

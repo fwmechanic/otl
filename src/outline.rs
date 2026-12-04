@@ -11,6 +11,7 @@ use crate::format::{
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
 use crate::key::{Base, Key};
+use crate::note::{Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use std::io;
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
@@ -87,6 +88,10 @@ pub enum Outcome {
     Abandon,
     /// A character was typed and the headline has no room for it.
     Full,
+    /// A key in a note would have made a line longer than a line can be, or the
+    /// note longer than a note can be.
+    NoteLineFull,
+    NoteFull,
     /// A character was typed that code page 437, and so an .OTL file, does not have.
     NoSuchChar(char),
     /// Not a command of this version.
@@ -142,6 +147,9 @@ enum Command {
     Demote,
     MoveUp,
     MoveDown,
+    Note,
+    PreviousNote,
+    NextNote,
 }
 
 pub struct Editor {
@@ -175,6 +183,15 @@ pub struct Editor {
     prefix: Option<Key>,
     /// SKPlus's box, waiting for a key.
     notice: Option<Notice>,
+    /// The note of the cursor's headline while its window is open: the keys go
+    /// to it. What it changes is in the headline at once.
+    note: Option<Note>,
+    /// The size of a note's window (SKPlus's own is 8 by 48, over the outline's
+    /// corner), and whether typing overwrites in it: the Notepad has its own
+    /// mode, which a note's window takes over from the one before it.
+    note_rows: usize,
+    note_cols: usize,
+    note_overwrite: bool,
 }
 
 /// SKPlus's window on DOSBox's 80x50 screen: the size the recordings were made at.
@@ -238,6 +255,10 @@ impl Editor {
             changed: false,
             prefix: None,
             notice: None,
+            note: None,
+            note_rows: SKPLUS_NOTE_ROWS,
+            note_cols: SKPLUS_NOTE_COLS,
+            note_overwrite: false,
         };
         // SKPlus starts on the first headline, whichever one has the cursor's bit.
         // In an outline without headlines its cursor is in the window's corner.
@@ -297,10 +318,16 @@ impl Editor {
         &self.lines
     }
 
-    /// The window's size in rows and columns, at least 3 by 10.
+    /// The window's size in rows and columns, at least 3 by 10. A note's window
+    /// is then as large: it takes the outline's place, where SKPlus's is a small
+    /// one over the outline's corner.
     pub fn set_size(&mut self, rows: usize, cols: usize) {
         self.rows = rows.max(3);
         self.cols = cols.max(10);
+        (self.note_rows, self.note_cols) = (self.rows, self.cols);
+        if let Some(note) = &mut self.note {
+            note.set_size(self.rows, self.cols);
+        }
         if !self.lines.is_empty() {
             self.keep_last_row_clear();
             self.keep_last_column_clear();
@@ -324,9 +351,24 @@ impl Editor {
         self.changed = changed;
     }
 
-    /// Typing replaces characters (`ins` or `c-v` turns it on and off).
+    /// Typing replaces characters (`ins` or `c-v` turns it on and off). The
+    /// outline and the notes each have their own mode; this is the one of the
+    /// window that is open.
     pub fn overwrite(&self) -> bool {
-        self.overwrite
+        match &self.note {
+            Some(note) => note.overwrite(),
+            None => self.overwrite,
+        }
+    }
+
+    /// The note whose window is open, if one is.
+    pub fn note(&self) -> Option<&Note> {
+        self.note.as_ref()
+    }
+
+    /// The cursor's headline; an outline without headlines has none.
+    pub fn current(&self) -> Option<&Headline> {
+        self.lines.get(self.cur)
     }
 
     /// A two-key command is half typed.
@@ -526,6 +568,9 @@ impl Editor {
         if let Some(first) = self.prefix.take() {
             return self.second_key(first, key);
         }
+        if self.note.is_some() {
+            return self.note_key(None, key);
+        }
         let none = !key.ctrl && !key.alt && !key.shift;
         let shift = !key.ctrl && !key.alt && key.shift;
         let ctrl = key.ctrl && !key.alt && !key.shift;
@@ -578,6 +623,7 @@ impl Editor {
             Base::Tab if none => Demote,
             Base::Up if ctrl => MoveUp,
             Base::Down if ctrl => MoveDown,
+            Base::F(9) | Base::Keypad('*') if none => Note,
             Base::F(2) if none => {
                 self.make_final();
                 return Outcome::Save;
@@ -608,6 +654,9 @@ impl Editor {
 
     /// The second key of `c-k` or `c-q`. It counts the same with or without Ctrl.
     fn second_key(&mut self, first: Key, key: Key) -> Outcome {
+        if self.note.is_some() {
+            return self.note_key(Some(first), key);
+        }
         let letter = match key.base {
             Base::Char(c) if !key.alt => c.to_ascii_lowercase(),
             _ => return Outcome::Unknown(key),
@@ -624,6 +673,8 @@ impl Editor {
             (Base::Char('q'), 'd') => Command::EndOfLine,
             (Base::Char('q'), 'y') => Command::DeleteRest,
             (Base::Char('q'), 'l') => Command::UndoHeadline,
+            (Base::Char('q'), 'w') => Command::PreviousNote,
+            (Base::Char('q'), 'z') => Command::NextNote,
             _ => return Outcome::Unknown(key),
         };
         if command != Command::UndoHeadline {
@@ -672,8 +723,83 @@ impl Editor {
             Command::Demote => self.demote(),
             Command::MoveUp => self.move_up(),
             Command::MoveDown => self.move_down(),
+            Command::Note => self.open_note(),
+            Command::PreviousNote => self.other_note(false),
+            Command::NextNote => self.other_note(true),
         }
         self.keep_last_column_clear();
+    }
+
+    // ---- notes ----
+
+    /// *Note*: open the window on the note of the cursor's headline, or on a new
+    /// one if it has none.
+    fn open_note(&mut self) {
+        let text = self.lines[self.cur].note.as_deref();
+        let (rows, cols) = (self.note_rows, self.note_cols);
+        self.note = Some(Note::open(text, rows, cols, self.note_overwrite));
+    }
+
+    /// *Go to Previous Attached Note* and *Next*: the cursor goes to the nearest
+    /// headline that shows and has a note, keeping its column as it does going
+    /// up or down, and that note's window opens. With no such headline nothing
+    /// happens. SKPlus has one exception, copied here: on the outline's last
+    /// headline, *Next* opens that headline's own note if it has one.
+    fn other_note(&mut self, forward: bool) {
+        let mut at = self.cur;
+        loop {
+            let next = if forward {
+                self.next_showing(at)
+            } else {
+                self.prev_showing(at)
+            };
+            match next {
+                Some(i) if self.lines[i].note.is_some() => {
+                    at = i;
+                    break;
+                }
+                Some(i) => at = i,
+                None if forward && at == self.cur && self.lines[at].note.is_some() => break,
+                None => return,
+            }
+        }
+        self.go_to(at);
+        self.keep_last_row_clear();
+        self.open_note();
+    }
+
+    /// A key while a note's window is open; `first` is the `c-k` or `c-q` it
+    /// completes. What the key changed in the note is in the headline at once,
+    /// and a note left without text is no note. `esc` closes the window; from
+    /// inside it `c-q w` and `c-q z` close it and then go on to another note.
+    fn note_key(&mut self, first: Option<Key>, key: Key) -> Outcome {
+        let note = self.note.as_mut().expect("a note's window is open");
+        let step = note.key(first, key);
+        self.note_overwrite = note.overwrite();
+        if note.edited() {
+            self.lines[self.cur].note = note.bytes();
+            self.changed = true;
+        }
+        match step {
+            Step::Done => Outcome::Done,
+            Step::Prefix => {
+                self.prefix = Some(key);
+                Outcome::Prefix
+            }
+            Step::Close => {
+                self.note = None;
+                Outcome::Done
+            }
+            Step::PreviousNote | Step::NextNote => {
+                self.note = None;
+                self.other_note(step == Step::NextNote);
+                Outcome::Done
+            }
+            Step::LineFull => Outcome::NoteLineFull,
+            Step::NoteFull => Outcome::NoteFull,
+            Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
+            Step::Unknown(key) => Outcome::Unknown(key),
+        }
     }
 
     /// A key while SKPlus's box is up.
@@ -1340,6 +1466,7 @@ const CP437_LOW: [char; 16] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::note::{MAX_NOTE_BYTES, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
     use std::fs;
     use std::path::Path;
 
@@ -1410,10 +1537,100 @@ mod tests {
         }
     }
 
+    /// What a recording shows of SKPlus's window for a note, when that is the
+    /// window that is open: its rows, "Line n Col n" from its frame, the cursor's
+    /// cell, and from the frame's bottom line the dot of a changed note and
+    /// "Insert".
+    struct NoteScreen {
+        rows: Vec<String>,
+        line_and_col: (usize, usize),
+        cursor: Option<(usize, usize)>,
+        changed: bool,
+        insert: bool,
+    }
+
+    fn read_note_screen(text: &str) -> Option<NoteScreen> {
+        // The last line of SKPlus's key legend says which window the keys go to.
+        if !text.contains("Esc-Outline") {
+            return None;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        // The window is in the screen's corner, its frame around it.
+        let framed = |l: &str| l.chars().take(SKPLUS_NOTE_COLS + 2).collect::<String>();
+        let top = framed(lines[0]);
+        let title: Vec<&str> = top.split_whitespace().collect();
+        // The headline's own text comes first on that line and may hold the words.
+        let after = |word: &str| -> usize {
+            let at = title.iter().rposition(|w| *w == word).expect(word);
+            title[at + 1].parse().expect(word)
+        };
+        let bottom = framed(lines[SKPLUS_NOTE_ROWS + 1]);
+        let numbers = |l: &str| -> Vec<usize> {
+            l.split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect()
+        };
+        Some(NoteScreen {
+            rows: lines[1..=SKPLUS_NOTE_ROWS]
+                .iter()
+                .map(|l| {
+                    let inside: String = l.chars().skip(1).take(SKPLUS_NOTE_COLS).collect();
+                    inside.trim_end().to_string()
+                })
+                .collect(),
+            line_and_col: (after("Line"), after("Col")),
+            cursor: lines
+                .iter()
+                .find(|l| l.starts_with("cursor: row"))
+                .map(|l| (numbers(l)[0] - 1, numbers(l)[1] - 1)),
+            changed: bottom.contains('•'),
+            insert: bottom.contains("Insert"),
+        })
+    }
+
+    /// The differences between SKPlus's window for a note and the editor's, and
+    /// then between the file SKPlus saved once `esc` had closed that window and
+    /// the editor's after the same.
+    fn compare_note(ed: &mut Editor, screen: &NoteScreen, saved: &[u8]) -> Vec<String> {
+        let Some(note) = ed.note() else {
+            return vec!["window: SKPlus has a note's window open, here it is the outline".into()];
+        };
+        let mut wrong = Vec::new();
+        if note.line_and_col() != screen.line_and_col {
+            let (want, got) = (screen.line_and_col, note.line_and_col());
+            wrong.push(format!("line and col: SKPlus {want:?}, here {got:?}"));
+        }
+        let mut rows = note.window();
+        rows.resize(SKPLUS_NOTE_ROWS, String::new());
+        if let Some(n) = (0..rows.len()).find(|&n| rows[n] != screen.rows[n]) {
+            let (want, got) = (&screen.rows[n], &rows[n]);
+            wrong.push(format!("rows: row {n}: SKPlus {want:?}, here {got:?}"));
+        }
+        if note.changed() != screen.changed {
+            let (want, got) = (screen.changed, note.changed());
+            wrong.push(format!("changed: SKPlus {want}, here {got}"));
+        }
+        if note.overwrite() == screen.insert {
+            wrong.push(format!("insert mode: SKPlus {}", screen.insert));
+        }
+        if let Some(want) = screen.cursor {
+            let got = (note.cursor_row(), note.cursor_col());
+            if want != got {
+                wrong.push(format!("cursor: SKPlus at {want:?}, here at {got:?}"));
+            }
+        }
+        ed.key(Key::parse("esc").unwrap());
+        if ed.note().is_some() || ed.to_otl() != saved {
+            wrong.insert(0, "file: not as SKPlus saved it".to_string());
+        }
+        wrong
+    }
+
     /// Replay one recorded case; say what differs from SKPlus, if anything. Each
-    /// difference starts with what it is in, then a colon: `key`, `box`, `file`,
-    /// `line and level`, `rows`, `bar`, `changed`, `insert mode`, `cursor`, in
-    /// this order.
+    /// difference starts with what it is in, then a colon: `key`, `window` (the
+    /// outline's or a note's), `box`, `file`, `line and level` (for a note `line
+    /// and col`), `rows`, `bar`, `changed`, `insert mode`, `cursor`, in this
+    /// order.
     fn replay(dir: &Path) -> Vec<String> {
         let read = |name: &str| fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         // A case without in.OTL is SKPlus started with no file: a new outline.
@@ -1445,7 +1662,16 @@ mod tests {
                 }
             }
         }
-        let screen = read_screen(&String::from_utf8(read("screen.txt")).unwrap());
+        let screen = String::from_utf8(read("screen.txt")).unwrap();
+        if let Some(screen) = read_note_screen(&screen) {
+            wrong.extend(compare_note(&mut ed, &screen, &read("out.OTL")));
+            return wrong;
+        }
+        if ed.note().is_some() {
+            wrong.push("window: SKPlus shows the outline, here a note's window is open".into());
+            return wrong;
+        }
+        let screen = read_screen(&screen);
         let notice = ed.notice();
         if notice.map(|n| n.text()) != screen.notice.as_deref() {
             let (want, got) = (&screen.notice, notice.map(|n| n.text()));
@@ -1530,20 +1756,28 @@ mod tests {
 
     /// The outline stays sound whatever is typed: levels that follow from each
     /// other, the cursor on a headline that shows, inside the window, at a place
-    /// in its text, and a file that reads back as the same outline.
+    /// in its text, and a file that reads back as the same outline. The same for
+    /// a note whose window is open: its cursor inside the window, and its text
+    /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 40] = [
+        const KEYS: [&str; 46] = [
             "up", "down", "left", "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn",
             "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab",
             "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-",
-            "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc",
+            "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z",
+            "c-q",
         ];
         let mut seed: u32 = 1988;
         for round in 0..300 {
             let mut ed = editor(["deeper-at-end", "enter-noted", "enter-no-indent"][round % 3]);
             if round % 2 == 1 {
                 ed.set_size(5, 14);
+            }
+            if round % 4 >= 2 {
+                // A long note with long lines, to wrap and to scroll in.
+                let line = [&b"word "[..]; 15].concat();
+                ed.lines[0].note = Some([&line[..]; 30].join(&b"\r\n"[..]));
             }
             let mut typed = Vec::new();
             for _ in 0..200 {
@@ -1603,6 +1837,18 @@ mod tests {
             ed.col >= ed.left && ed.cursor_col() < ed.cols,
             "the cursor is beside the window",
         )?;
+        if let Some(note) = ed.note() {
+            check(
+                note.cursor_row() < ed.note_rows && note.cursor_col() < ed.note_cols,
+                "the cursor is outside the note's window",
+            )?;
+            check(
+                note.bytes() == lines[ed.cur].note,
+                "the headline does not have what the note's window shows",
+            )?;
+        }
+        let fits = |h: &Headline| h.note.as_ref().is_none_or(|n| n.len() <= MAX_NOTE_BYTES);
+        check(lines.iter().all(fits), "a note too long")?;
         // Read back, the open word has what `open` says in its bit 0.
         let back = Editor::from_otl(&ed.to_otl()).map_err(|e| format!("the file: {e}"))?;
         let plain = |h: &Headline| (h.text.clone(), h.note.clone(), h.level, h.open, h.marked);
@@ -1762,13 +2008,14 @@ mod tests {
         }
     }
 
-    /// Keys beyond the recordings: the keypad's characters are typed, and the
-    /// two-key commands take their second key with or without Ctrl.
+    /// Keys beyond the recordings: the keypad's characters are typed (but for
+    /// `*`, which opens the note), and the two-key commands take their second
+    /// key with or without Ctrl.
     #[test]
     fn keys_that_no_recording_has() {
         let mut ed = editor("type-insert");
-        keys(&mut ed, "kp7 kp* kp.");
-        assert!(ed.headlines()[0].text.starts_with(b"7*.alpha"));
+        keys(&mut ed, "kp7 kp/ kp.");
+        assert!(ed.headlines()[0].text.starts_with(b"7/.alpha"));
         let mut ed = editor("tab-mid");
         keys(&mut ed, "down right right right c-i c-q c-s");
         assert_eq!(ed.headlines()[1].text, b"sho   rt");
@@ -1810,7 +2057,7 @@ mod tests {
     /// that and nothing else (named as `replay` names it, in its order). They are
     /// kept as the record of what SKPlus does; `at_the_limit` and
     /// `the_window_comes_back` say what otled does instead.
-    const DIFFERENT_ON_PURPOSE: [(&str, &[&str]); 24] = [
+    const DIFFERENT_ON_PURPOSE: &[(&str, &[&str])] = &[
         // SKPlus takes a 255th character, which its own loader then drops.
         ("type-limit-insert", &["file", "rows", "cursor"]),
         (
@@ -1848,6 +2095,45 @@ mod tests {
         ("join-before-too-long", &["changed"]),
         // and a No at "Delete hidden headlines (Y/N)?".
         ("delete-headline-closed-no", &["changed"]),
+        // The same in a note. Spaces typed at a line's end, which are not kept:
+        ("note-close-spaces", &["changed"]),
+        ("note-space-at-end", &["changed"]),
+        ("note-wrap-free-cursor-space", &["changed"]),
+        // `bksp` at the note's start and beyond a line's end, `del` at the
+        // note's end:
+        ("note-bksp-note-start", &["changed"]),
+        ("note-bksp-past-end", &["changed"]),
+        ("note-del-note-end", &["changed"]),
+        // A space at the end of a line that is longer than the margin: SKPlus
+        // wraps the line, and brings the cursor back to the end of the text, so
+        // that the next word joins the last. In otled the space wraps nothing.
+        ("note-wrap-long-word-space", &["line and col", "rows"]),
+        (
+            "note-wrap-long-word-space-text",
+            &["file", "line and col", "rows", "cursor"],
+        ),
+        (
+            "note-wrap-word-66-space-text",
+            &["file", "line and col", "rows", "cursor"],
+        ),
+        (
+            "note-wrap-short-then-long-word",
+            &["file", "line and col", "rows", "cursor"],
+        ),
+        (
+            "note-wrap-wide-end-space",
+            &["file", "line and col", "rows", "changed", "cursor"],
+        ),
+        (
+            "note-wrap-wide-end-space-text",
+            &["file", "line and col", "rows", "cursor"],
+        ),
+        // SKPlus cuts a note of more than 8192 bytes to that when it opens the
+        // note's window; otled shows and keeps all of it.
+        (
+            "note-over-8192-bytes",
+            &["file", "line and col", "rows", "cursor"],
+        ),
         // SKPlus's window, once it has moved sideways, stays a column or more
         // away from the outline's left edge; otled's comes back.
         ("wide-end-home", &["rows", "cursor"]),

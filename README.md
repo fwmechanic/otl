@@ -11,7 +11,7 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 - Watch: `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` (default `~/SKPLUS`; needs `inotifywait`, `diff`, `awk`).
 - Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
 - Hygiene: `make check` (fmt + clippy + test). All targets: `make help`.
-- Editor: `cargo run --release --bin otled -- FILE.OTL`. So far it moves through the outline, opens and closes headlines (`kp+`, `kp-`, `c-kp+`, `c-kp-`, or `a-=`, `a--`, `ca-=`, `ca--` without a keypad), edits the text inside a headline, and makes, cuts, joins, deletes, promotes, demotes and moves headlines, all with SKPlus's keys; it saves on `f2` and leaves on `esc`. Notes, blocks and search are not built yet. It needs a terminal with the kitty keyboard protocol (WezTerm with `enable_kitty_keyboard = true`); `otled --keytest` asks for the SKPlus outliner's keys one at a time and says how each arrived.
+- Editor: `cargo run --release --bin otled -- FILE.OTL`. So far it moves through the outline, opens and closes headlines (`kp+`, `kp-`, `c-kp+`, `c-kp-`, or `a-=`, `a--`, `ca-=`, `ca--` without a keypad), edits the text inside a headline, makes, cuts, joins, deletes, promotes, demotes and moves headlines, and opens a headline's note (`f9` or `kp*`; `esc` closes it), all with SKPlus's keys; it saves on `f2` and leaves on `esc`. Blocks, the clipboard and search are not built yet. It needs a terminal with the kitty keyboard protocol (WezTerm with `enable_kitty_keyboard = true`); `otled --keytest` asks for the SKPlus outliner's keys one at a time and says how each arrived.
 
 # File format
 
