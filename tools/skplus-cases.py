@@ -56,27 +56,27 @@ CASES = {
         rec(b"  lead and  double   triple", 0),
         rec(b"noted", 0, note=b"line1\r\nline2"),
         rec(b"gamma marked", 0, MARKED),
-    ), [("features", "ctrl+k h F2 sleep:1", "marks shown first, so kept: the result is the fixture")]),
+    ), [("features", "c-k h f2 sleep:1", "marks shown first, so kept: the result is the fixture")]),
     "plain": (outline(
         rec(b"alpha one", 1, CURSOR),
         rec(b"kid a", 1),
         rec(b"kid b", 0),
         rec(b"beta", -1),
-    ), [("mark-line", "ctrl+k l F2 sleep:1", "marks the headline and the two under it"),
-        ("mark-range", "F7 Down Down F8 F2 sleep:1", "marks the three headlines spanned"),
-        ("insert-tab", "Down ctrl+i F2 sleep:1", "leading spaces; bit 40h not set")]),
+    ), [("mark-line", "c-k l f2 sleep:1", "marks the headline and the two under it"),
+        ("mark-range", "f7 down down f8 f2 sleep:1", "marks the three headlines spanned"),
+        ("insert-tab", "down c-i f2 sleep:1", "leading spaces; bit 40h not set")]),
     "deltas": (outline(
         rec(b"A", 1, CURSOR),
         rec(b"B plus3", 3),
         rec(b"C", 0),
         rec(b"D plus2", 2),
         rec(b"E after", -2),
-    ), [("deltas", "F2 sleep:1", "B is a child, saved as +1; D and E are gone")]),
+    ), [("deltas", "f2 sleep:1", "B is a child, saved as +1; D and E are gone")]),
     "first-section": (outline(
         rec(b"real one", 1, CURSOR),
         rec(b"real two", 0),
         first_section=rec(b"", -1) + rec(b"ghost in the first section", 1),
-    ), [("first-section", "F2 sleep:1", "the ghost never shows and is not saved")]),
+    ), [("first-section", "f2 sleep:1", "the ghost never shows and is not saved")]),
     "open-close": (outline(
         rec(b"A top", 1, CURSOR),
         rec(b"B mid", 1),
@@ -85,9 +85,16 @@ CASES = {
         rec(b"B2 mid leaf", -2),
         rec(b"E closed leaf", -1, word=CLOSED),
         rec(b"F open leaf", 0),
-    ), [("open-one", "ctrl+KP_Subtract KP_Add F2 sleep:1", "close all, open one level: B and B2 closed"),
-        ("open-two", "ctrl+KP_Subtract KP_Add KP_Add F2 sleep:1", "and another: C closed"),
-        ("close-one", "KP_Subtract F2 sleep:1", "close one level: only C closed")]),
+    ), [("open-one", "c-kp- kp+ f2 sleep:1", "close all, open one level: B and B2 closed"),
+        ("open-two", "c-kp- kp+ kp+ f2 sleep:1", "and another: C closed"),
+        ("close-one", "kp- f2 sleep:1", "close one level: only C closed")]),
+    # The characters 10h to FFh, for tools/skplus-screen.py learn: after a first headline
+    # that takes the cursor's bar, 15 headlines of 16 characters with a space between
+    # them. (SKPlus does not show 00h-0Fh in a headline as the characters they are.)
+    "font": (outline(
+        rec(b"top", 1, CURSOR),
+        *[rec(b" ".join(bytes([r * 16 + i]) for i in range(16)), 0) for r in range(1, 16)],
+    ), []),
 }
 
 here = Path(__file__).resolve().parent.parent / "target" / "skplus" / "in"
@@ -97,5 +104,5 @@ for name, (content, runs) in CASES.items():
     for run, keys, expect in runs:
         print(f"tools/skplus-run.sh {run} target/skplus/in/{name}.OTL {keys}    # {expect}")
 fixture = "testdata/skplus_features.OTL"
-print(f"tools/skplus-run.sh fixture-plain {fixture} F2 sleep:1    # marks not shown: the two marks are dropped")
-print(f"tools/skplus-run.sh fixture-shown {fixture} ctrl+k h F2 sleep:1    # comes back identical")
+print(f"tools/skplus-run.sh fixture-plain {fixture} f2 sleep:1    # marks not shown: the two marks are dropped")
+print(f"tools/skplus-run.sh fixture-shown {fixture} c-k h f2 sleep:1    # comes back identical")

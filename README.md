@@ -11,6 +11,7 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 - Watch: `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` (default `~/SKPLUS`; needs `inotifywait`, `diff`, `awk`).
 - Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
 - Hygiene: `make check` (fmt + clippy + test). All targets: `make help`.
+- Key test: `cargo run --release --bin otled -- --keytest` asks for the SKPlus outliner's keys one at a time and says how each arrived. `otled` is the editor to come; it needs a terminal with the kitty keyboard protocol (WezTerm with `enable_kitty_keyboard = true`).
 
 # File format
 
@@ -24,6 +25,9 @@ To ask SideKick Plus itself, after `tools/skplus-setup.sh` (once):
 - `tools/skplus-run.sh NAME INPUT.OTL [KEY...]` runs the real outliner off
   screen on a copy of a file, sends it the keys, and keeps what it saves and
   shows under `target/skplus/out/`.
+- `tools/skplus-record.sh CASE INPUT.OTL KEY...` records such a run under
+  `testdata/cases/` as a test case the editor must replay: the saved file,
+  and the screen as text.
 - `tools/skplus-cases.py` lists the runs the format document rests on.
 - `tools/skdis.py` disassembles the outliner's code.
 

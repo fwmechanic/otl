@@ -1,18 +1,24 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `Cargo.toml`: Rust crate metadata and dependencies (`serde`, `serde_json`).
-- `src/main.rs`: Single-binary CLI (`otl`) that parses Sidekick Plus `.OTL` files and prints JSON, text, or canonical dumps; also an `.OTL` writer (`serialize_tree_to_otl`), so far used by the tests.
+- `Cargo.toml`: Rust crate metadata and dependencies (`serde`, `serde_json`, `crossterm`). One library and two programs; `cargo run` runs `otl`.
+- `src/lib.rs`: the library both programs share. Nothing in it knows about a terminal.
+  - `src/format.rs`: the `.OTL` reader (`parse_otl`, `build_tree`) and writer (`serialize_tree_to_otl`).
+  - `src/key.rs`: a key press, named as the handbook names it (`kp+`, `c-i`, `a-enter`); two modifiers held at once are written `ca-=`.
+- `src/main.rs`: the `otl` CLI, which parses Sidekick Plus `.OTL` files and prints JSON, text, or canonical dumps.
+- `src/bin/otled/`: `otled`, the editor that is to work as the SKPlus outliner does. So far only `otled --keytest`, which asks for SKPlus's keys and says how each arrived. `term.rs` takes the terminal (raw mode, kitty keyboard protocol with every key reported as a code) and turns crossterm's events into the library's keys.
 - `about_skplus/cmds_key_mappings.md`: the Outliner's commands and keys, transcribed from the 1988 handbook; `make skpdoc` renders it to PDF.
 - `about_skplus/otl_file_format.md`: the `.OTL` format in full, with the evidence for each part (SKPlus's load/save code, the real files, runs of the real program). Change the parser or writer only in step with it.
 - `testdata/skplus_features.OTL`: a small outline that SideKick Plus 1.00A loaded and saved back byte for byte; the tests read and re-write it.
-- `tools/`: for questions about SideKick Plus itself; all need `tools/skplus-setup.sh` run once, read `~/SKPLUS` (or `$SKPLUS_DIR`) without changing it, and write only under `target/skplus/`.
+- `tools/`: for questions about SideKick Plus itself; all need `tools/skplus-setup.sh` run once, read `~/SKPLUS` (or `$SKPLUS_DIR`) without changing it, and write only under `target/skplus/` (the recorder also under `testdata/cases/`). Keys are named as the handbook names them, one key to a token: `down kp+ c-k l text:hello`.
   - `skplus-run.sh NAME INPUT.OTL [KEY...]`: runs the real outliner off screen (DOSBox on a private Xvfb) on a file, sends it keys, keeps the file it saves and two screenshots. `skplus-keys.py` is its key sender.
+  - `skplus-record.sh CASE INPUT.OTL KEY...`: records such a run as a test case in `testdata/cases/CASE/` (see Testing Guidelines).
+  - `skplus-screen.py read SHOT.png...`: SKPlus's screen as text, from screenshots; `skplus-font.txt` holds the character shapes it matches (`learn` rebuilds it).
   - `skplus-cases.py`: writes the test outlines behind the format document's "Run" table and prints the run for each.
   - `skdis.py dis|refs|xref`: disassembles the outliner's code segment in `SKPOTL.EXE`, `SKPLUS.EXE` or `SKMAIN.BIN`.
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs of `--canon`, and archive snapshots to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
-- `README.md`: Background and roadmap. No separate library modules yet.
+- `README.md`: Background and roadmap.
 
 ## Build, Test, and Development Commands
 - Makefile (preferred):
@@ -30,11 +36,14 @@
 - Format with `rustfmt` before pushing; keep warnings at zero with `clippy`.
 - Naming: types `CamelCase`, functions/vars `snake_case`, modules `lowercase`.
 - Keep `main.rs` focused on CLI/IO; prefer small pure helpers for parsing/rendering.
+- Write American English (color, behavior) in code, docs and commit messages.
+- What the editor does is taken from the real program, not from memory or the handbook alone: record SKPlus with `tools/skplus-run.sh` first.
 
 ## Testing Guidelines
-- Unit tests live under `#[cfg(test)]` at the end of `src/main.rs`: text packing, parsing, tree building, a golden `--canon` test, what is rejected, and byte-for-byte `.OTL` → tree → `.OTL` round trips, one of them on `testdata/skplus_features.OTL`. Run with `cargo test` (or `make check`).
+- Unit tests live under `#[cfg(test)]` at the end of each source file. `src/format.rs`: text packing, parsing, tree building, what is rejected, and byte-for-byte `.OTL` → tree → `.OTL` round trips, one of them on `testdata/skplus_features.OTL`. `src/main.rs`: a golden `--canon` test. `src/key.rs` and `src/bin/otled/term.rs`: key names. Run with `cargo test` (or `make check`).
 - Two tests are `#[ignore]`d: `roundtrip_real_dir` (run by `make roundtrip`), which must reproduce every complete file byte for byte or differ only by spaces SKPlus left unfolded, and `generate_sample_tree_otl`, which writes a sample `.OTL` under `target/` to open in SKPLUS.
 - Keep tests deterministic (normalize CRLF to LF as the app does).
+- `testdata/cases/CASE/` is one recording of the real SKPlus, made by `tools/skplus-record.sh`: `in.OTL` (the outline it was given), `keys.txt` (the keys, one to a line), `out.OTL` (what it saved on `f2` after the last key) and `screen.txt` (its screen after the last key, with the cursor's cell and the rows that have a colored background). The editor's commands must replay each case to the same file; record the case before writing the command.
 
 ## Commit & Pull Request Guidelines
 - Commits: concise, imperative present. Examples: "improve --canon output", "recognize A_HASKIDS", "add --text option". Limit subject to ~72 chars; add a body if rationale is non-obvious.

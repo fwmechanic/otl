@@ -10,9 +10,10 @@
 #   NAME.OTL     the outline file as SKPlus left it
 #   NAME_0.png   the screen once the outline is open
 #   NAME_1.png   the screen after the last KEY
-# SKPlus writes the file only on F2 (it does so even when nothing changed), so
-# to see what it saves, end the KEYs with:  F2 sleep:1
-# KEYs are the tokens of tools/skplus-keys.py, e.g.  Down KP_Add ctrl+k l text:hello
+# SKPlus writes the file on f2 (even when nothing changed) and on esc, so to see
+# what it saves, end the KEYs with:  f2 sleep:1
+# KEYs are named as the handbook names them (see tools/skplus-keys.py), one key to a
+# token, e.g.  down kp+ c-k l text:hello
 #
 # Run tools/skplus-setup.sh once first. SKPOTL.EXE comes from $SKPLUS_DIR
 # (default ~/SKPLUS), which is only read. The X display is $SKPLUS_DISPLAY
@@ -97,9 +98,9 @@ DPID=$!
 sleep 4
 kill -0 "$DPID" 2>/dev/null || die "DOSBox did not start (see $W/dosbox.log)"
 
-# First Return picks Outlook from the opening menu, the second opens outline 1.
+# The first enter picks Outlook from the opening menu, the second opens outline 1.
 SKPLUS_OUT="$W/out" "$W/venv/bin/python" "$REPO/tools/skplus-keys.py" \
-  Return sleep:1.5 Return sleep:1.5 "shot:${NAME}_0" "$@" sleep:0.6 "shot:${NAME}_1" || die "sending keys failed"
+  enter sleep:1.5 enter sleep:1.5 "shot:${NAME}_0" "$@" sleep:0.6 "shot:${NAME}_1" || die "sending keys failed"
 sleep 0.5
 cleanup
 trap - EXIT
