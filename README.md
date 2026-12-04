@@ -19,6 +19,14 @@ evidence for each part: SideKick Plus's own load and save code, the files
 under `~/SKPLUS`, and test files run through the real program.
 `testdata/skplus_features.OTL` is one of those test files.
 
+To ask SideKick Plus itself, after `tools/skplus-setup.sh` (once):
+
+- `tools/skplus-run.sh NAME INPUT.OTL [KEY...]` runs the real outliner off
+  screen on a copy of a file, sends it the keys, and keeps what it saves and
+  shows under `target/skplus/out/`.
+- `tools/skplus-cases.py` lists the runs the format document rests on.
+- `tools/skdis.py` disassembles the outliner's code.
+
 # Storytime
 
 As someone who *actually used* DOS-era outliners (and found them VERY

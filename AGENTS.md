@@ -6,6 +6,10 @@
 - `about_skplus/cmds_key_mappings.md`: the Outliner's commands and keys, transcribed from the 1988 handbook; `make skpdoc` renders it to PDF.
 - `about_skplus/otl_file_format.md`: the `.OTL` format in full, with the evidence for each part (SKPlus's load/save code, the real files, runs of the real program). Change the parser or writer only in step with it.
 - `testdata/skplus_features.OTL`: a small outline that SideKick Plus 1.00A loaded and saved back byte for byte; the tests read and re-write it.
+- `tools/`: for questions about SideKick Plus itself; all need `tools/skplus-setup.sh` run once, read `~/SKPLUS` (or `$SKPLUS_DIR`) without changing it, and write only under `target/skplus/`.
+  - `skplus-run.sh NAME INPUT.OTL [KEY...]`: runs the real outliner off screen (DOSBox on a private Xvfb) on a file, sends it keys, keeps the file it saves and two screenshots. `skplus-keys.py` is its key sender.
+  - `skplus-cases.py`: writes the test outlines behind the format document's "Run" table and prints the run for each.
+  - `skdis.py dis|refs|xref`: disassembles the outliner's code segment in `SKPOTL.EXE`, `SKPLUS.EXE` or `SKMAIN.BIN`.
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs of `--canon`, and archive snapshots to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
 - `README.md`: Background and roadmap. No separate library modules yet.

@@ -188,7 +188,8 @@ below hold for any build that includes Outlook. To find the segment in
 another build, search for `41 1A 93 1A 1A 93`; it is at offset 54F3.
 
 Only these routines were read, about a fifth of the segment. There is no
-full listing.
+full listing. `tools/skdis.py` disassembles any stretch of the segment, and
+finds what refers to a routine or to a field of a headline.
 
 | Offset | Routine |
 |--------|---------|
@@ -237,6 +238,11 @@ byte for byte. It holds: an open word of FFFD on an open headline; a
 headline with bit 40h; one whose text ends with 05h; a closed headline with
 two children, one marked; line-drawing characters; leading, double and
 triple spaces; a note; a marked last headline.
+
+`tools/skplus-run.sh` does such a run: it gives SKPlus a file and some
+keys, and keeps the file it saves and two pictures of its screen.
+`tools/skplus-cases.py` writes the test files used here and prints the run
+for each row below that ends in a save.
 
 What the runs showed:
 
