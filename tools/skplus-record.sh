@@ -4,6 +4,7 @@
 #
 #   tools/skplus-record.sh CASE INPUT.OTL KEY...
 #   tools/skplus-record.sh CASE new KEY...        SKPlus starts with no file
+#   tools/skplus-record.sh -n CASE INPUT.OTL KEY...   the KEYs end in a note's window
 #
 # Writes testdata/cases/CASE/:
 #   in.OTL      the outline SKPlus was given (none: it started a new outline)
@@ -12,12 +13,16 @@
 #   screen.txt  its screen after the last KEY as text, with the cursor's place and
 #               the rows that have a colored background (tools/skplus-screen.py);
 #               the clock is blanked
+# With -n the screen is the note's window, and the file is what SKPlus saved after
+# esc had closed it: F2 does nothing in that window.
 # To pin down the cursor's column in the saved file too, end the KEYs by typing a
 # character that is not in the outline, such as text:~
 #
 # Needs what tools/skplus-run.sh needs (tools/skplus-setup.sh once).
 set -euo pipefail
-[ $# -ge 2 ] || { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+CLOSE=()
+if [ "${1:-}" = -n ]; then CLOSE=(esc sleep:0.4); shift; fi
+[ $# -ge 2 ] || { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 CASE=$1; IN=$2; shift 2
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -30,7 +35,7 @@ DEST=$REPO/testdata/cases/$CASE
 # Only the window is watched (rows 1 to 45 of the screen, 16 pixels each in the
 # picture), not the clock on the frame below it.
 rm -f "$OUT/${CASE}"_[ab].png
-"$REPO/tools/skplus-run.sh" "$CASE" "$IN" "$@" sleep:0.4 "blink:${CASE}:1280x720+0+16" f2 sleep:0.6 f2 sleep:1 >/dev/null
+"$REPO/tools/skplus-run.sh" "$CASE" "$IN" "$@" sleep:0.4 "blink:${CASE}:1280x720+0+16" "${CLOSE[@]}" f2 sleep:0.6 f2 sleep:1 >/dev/null
 
 mkdir -p "$DEST"
 if [ "$IN" = new ]; then rm -f "$DEST/in.OTL"; else [ "$IN" -ef "$DEST/in.OTL" ] || cp "$IN" "$DEST/in.OTL"; fi

@@ -19,7 +19,7 @@
 - `testdata/skplus_features.OTL`: a small outline that SideKick Plus 1.00A loaded and saved back byte for byte; the tests read and re-write it.
 - `tools/`: for questions about SideKick Plus itself; all need `tools/skplus-setup.sh` run once, read `~/SKPLUS` (or `$SKPLUS_DIR`) without changing it, and write only under `target/skplus/` (the recorder also under `testdata/cases/`). Keys are named as the handbook names them, one key to a token: `down kp+ c-k l text:hello`.
   - `skplus-run.sh NAME INPUT.OTL [KEY...]`: runs the real outliner off screen (DOSBox on a private Xvfb) on a file, sends it keys, keeps the file it saves and two screenshots; `new` in place of `INPUT.OTL` starts it without a file. DOSBox gets a key map without its own keys, so that `a-enter` reaches SKPlus. `skplus-keys.py` is its key sender.
-  - `skplus-record.sh CASE INPUT.OTL KEY...`: records such a run as a test case in `testdata/cases/CASE/` (see Testing Guidelines).
+  - `skplus-record.sh [-n] CASE INPUT.OTL KEY...`: records such a run as a test case in `testdata/cases/CASE/` (see Testing Guidelines). With `-n` the case ends in a note's window: the screen is that window's, and the file is saved after `esc` has closed it, since `f2` does nothing there.
   - `skplus-screen.py read SHOT.png...`: SKPlus's screen as text, from screenshots; `skplus-font.txt` holds the character shapes it matches (`learn` rebuilds it).
   - `skplus-cases.py`: writes the test outlines behind the format document's "Run" table and behind the recorded cases, and prints the run for each; `tools/skplus-cases.py | grep skplus-record | sh` records every case again (about 15 s each).
   - `skdis.py dis|refs|xref`: disassembles the outliner's code segment in `SKPOTL.EXE`, `SKPLUS.EXE` or `SKMAIN.BIN`.
