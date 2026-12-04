@@ -34,6 +34,9 @@ pub const WORD_CLOSED: u16 = 0xfffe;
 #[derive(Debug, Clone)]
 pub struct Rec {
     pub text: String,
+    /// The text as its characters stand in the file, one byte each (code page 437
+    /// in SKPlus's own files), unpacked.
+    pub chars: Vec<u8>,
     pub delta: i16, // level change from the record before: >0 child, 0 sibling, <0 that many levels up
     pub attr: u8,   // raw attribute bits
     pub open_word: u16, // raw open word (FFFF open, FFFE closed)
@@ -237,6 +240,7 @@ pub fn read_section(buf: &[u8], mut i: usize, enc: &str) -> io::Result<(Vec<Rec>
 
         recs.push(Rec {
             text: decode_bytes(&t.bytes, enc),
+            chars: t.bytes,
             delta,
             attr,
             open_word,

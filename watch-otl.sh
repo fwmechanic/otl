@@ -200,8 +200,12 @@ elif [ -f "$TARGET" ]; then
   echo "Archive base: $(ARCH_DIR "$FILE")"
   echo
 
-  inotifywait -m -q -e close_write --format '%w%f' -- "$FILE" \
+  # Watch the file's directory, not the file: a save that writes a new file and
+  # moves it over the old one (as otled's does) leaves a watch on the old file
+  # watching nothing.
+  inotifywait -m -q -e close_write -e moved_to --format '%w%f' -- "$(dirname "$FILE")" \
   | while read -r path; do
+      [ "$path" = "$FILE" ] || continue
       handle_file_event "$path"
     done
 else

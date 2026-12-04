@@ -1,0 +1,1896 @@
+//! The outline as the editor holds it, and SKPlus's commands on it.
+//!
+//! Nothing here knows about a terminal: keys come in by name ([`Key`]) and what to
+//! draw goes out as rows of characters. What each command does was taken from
+//! recordings of the real program, kept under `testdata/cases/` and described in
+//! `about_skplus/outliner_behavior.md`; the tests at the end replay every one of
+//! them and must arrive at the same file and the same screen.
+
+use crate::format::{
+    depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
+    CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
+};
+use crate::key::{Base, Key};
+use std::io;
+
+/// One headline. Its characters are bytes of code page 437, as in the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Headline {
+    pub text: Vec<u8>,
+    pub note: Option<Vec<u8>>,
+    /// 0 for the top level.
+    pub level: usize,
+    /// Open: the headlines under it show.
+    pub open: bool,
+    /// The open word as read. Only bit 0 is this window's; the rest is written back.
+    open_word: u16,
+    /// The byte that ended the text in the file (FF in all that SKPlus writes).
+    term: u8,
+    pub no_indent: bool,
+    pub marked: bool,
+}
+
+impl Headline {
+    /// A new headline: no text, open.
+    fn empty(level: usize, no_indent: bool) -> Headline {
+        Headline {
+            text: Vec::new(),
+            note: None,
+            level,
+            open: true,
+            open_word: WORD_OPEN,
+            term: TEXT_END,
+            no_indent,
+            marked: false,
+        }
+    }
+}
+
+/// What SKPlus says in a box over the window's corner; the editor then waits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Notice {
+    /// A command that cannot be done where the cursor is. The next key, whichever
+    /// it is, takes the box away and does nothing else.
+    Cannot(&'static str),
+    /// *Delete Headline* on a closed headline with headlines under it. Y deletes
+    /// them with it, N deletes nothing; no other key does anything.
+    DeleteHidden,
+}
+
+impl Notice {
+    /// The words in SKPlus's box.
+    pub fn text(self) -> &'static str {
+        match self {
+            Notice::Cannot(what) => what,
+            Notice::DeleteHidden => "Delete hidden headlines (Y/N)?",
+        }
+    }
+
+    /// Whether it waits for Y or N.
+    pub fn is_question(self) -> bool {
+        self == Notice::DeleteHidden
+    }
+}
+
+/// What a key led to, for the program that owns the terminal and the file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Done; draw the window again.
+    Done,
+    /// The first key of a two-key command (`c-k`, `c-q`); the next key completes it.
+    Prefix,
+    /// *Save*: write the file and go on.
+    Save,
+    /// `esc`: leave, saving first if the outline changed.
+    Leave,
+    /// `c-k q`: leave without saving (the program asks first if there are changes).
+    Abandon,
+    /// A character was typed and the headline has no room for it.
+    Full,
+    /// A character was typed that code page 437, and so an .OTL file, does not have.
+    NoSuchChar(char),
+    /// Not a command of this version.
+    Unknown(Key),
+}
+
+/// The marks SKPlus draws before a headline's text.
+pub const MARK_CLOSED: char = '►';
+pub const MARK_NOTE: char = '≡';
+pub const MARK_CURRENT: char = '▌';
+
+/// One row of the window, laid out as SKPlus lays it out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    /// The row's characters, from the window's first column, without trailing spaces.
+    pub text: String,
+    /// The cursor's headline. SKPlus draws a bar across this row, from the column
+    /// before its text (`bar_from`) to the window's edge.
+    pub current: bool,
+    pub bar_from: usize,
+}
+
+/// A command of the outliner, by the handbook's name for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Command {
+    PreviousHeadline,
+    NextHeadline,
+    PreviousScreen,
+    NextScreen,
+    StartOfFile,
+    EndOfFile,
+    PreviousChar,
+    NextChar,
+    PreviousWord,
+    NextWord,
+    StartOfLine,
+    EndOfLine,
+    InsertMode,
+    InsertTab,
+    DeletePreviousChar,
+    DeleteChar,
+    DeleteWord,
+    DeleteRest,
+    UndoHeadline,
+    OpenOneLevel,
+    CloseOneLevel,
+    OpenAllLevels,
+    CloseAllLevels,
+    InsertHeadline,
+    InsertHeadlineDeeper,
+    DeleteHeadline,
+    Promote,
+    Demote,
+    MoveUp,
+    MoveDown,
+}
+
+pub struct Editor {
+    /// The headlines in the file's order. An outline can have none.
+    lines: Vec<Headline>,
+    /// The headline the cursor is on. It is always one that shows.
+    cur: usize,
+    /// The headline on the window's first row.
+    top: usize,
+    /// The cursor's column, counted from the outline's left edge whatever part of
+    /// it the window shows; never left of its headline's text.
+    col: usize,
+    /// The column at the window's left edge: more than 0 once the cursor has gone
+    /// beyond the window's width.
+    left: usize,
+    /// Typing replaces the characters under the cursor instead of pushing them on.
+    overwrite: bool,
+    /// What *Delete Undo Headline* brings back: the text of the cursor's headline
+    /// before the changes that are not final yet. `None` when there are none.
+    undo: Option<Vec<u8>>,
+    /// The window's size in rows and columns of text (SKPlus's own is 45 by 78).
+    rows: usize,
+    cols: usize,
+    /// Columns each level is indented by (*Headline Indentation*; SKPlus starts at 2).
+    indent: usize,
+    /// The outline's text or shape changed since the load or the last save. Moving
+    /// the cursor and opening or closing headlines do not count: SKPlus leaves on
+    /// `esc` without writing those, and only *Save* puts them in the file.
+    changed: bool,
+    /// `c-k` or `c-q`, waiting for its second key.
+    prefix: Option<Key>,
+    /// SKPlus's box, waiting for a key.
+    notice: Option<Notice>,
+}
+
+/// SKPlus's window on DOSBox's 80x50 screen: the size the recordings were made at.
+pub const SKPLUS_ROWS: usize = 45;
+pub const SKPLUS_COLS: usize = 78;
+
+/// The column of a top-level headline's text.
+const TEXT_COL: usize = 3;
+
+/// Tab stops are this far apart, counted from `TEXT_COL`.
+const TAB: usize = 8;
+
+/// The most characters two headlines may have together to be joined.
+const MAX_JOINED: usize = MAX_TEXT_CHARS - 1;
+
+impl Default for Editor {
+    fn default() -> Editor {
+        Editor::new()
+    }
+}
+
+impl Editor {
+    /// Read an outline from the bytes of an .OTL file.
+    pub fn from_otl(buf: &[u8]) -> io::Result<Editor> {
+        let parsed = parse_otl(buf, "cp437")?;
+        let mut lines = Vec::with_capacity(parsed.recs.len());
+        for (r, level) in parsed.recs.iter().zip(depths(&parsed.recs)) {
+            lines.push(Headline {
+                text: r.chars.clone(),
+                note: r.off_note.map(|at| buf[at..at + r.note_len].to_vec()),
+                level,
+                open: r.open_word & OPEN_BIT != 0,
+                open_word: r.open_word,
+                term: r.term,
+                no_indent: r.flags.no_indent,
+                marked: r.flags.marked,
+            });
+        }
+        Ok(Editor::with(lines))
+    }
+
+    /// A new outline, as SKPlus starts one when there is no file: one headline,
+    /// without text. (A file can hold an outline with no headline at all; see
+    /// `run`.)
+    pub fn new() -> Editor {
+        Editor::with(vec![Headline::empty(0, false)])
+    }
+
+    fn with(lines: Vec<Headline>) -> Editor {
+        let mut ed = Editor {
+            lines,
+            cur: 0,
+            top: 0,
+            col: 0,
+            left: 0,
+            overwrite: false,
+            undo: None,
+            rows: SKPLUS_ROWS,
+            cols: SKPLUS_COLS,
+            indent: 2,
+            changed: false,
+            prefix: None,
+            notice: None,
+        };
+        // SKPlus starts on the first headline, whichever one has the cursor's bit.
+        // In an outline without headlines its cursor is in the window's corner.
+        if !ed.lines.is_empty() {
+            ed.col = ed.text_col(0);
+        }
+        ed
+    }
+
+    /// The outline as an .OTL file, as SKPlus would save it: the cursor's bit on the
+    /// cursor's headline, the note and sibling bits from what the outline holds.
+    pub fn to_otl(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC);
+        buf.push(SECTION_END);
+        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
+        let mut prev: i64 = -1;
+        for (i, h) in self.lines.iter().enumerate() {
+            let mut attr = 0u8;
+            if h.note.is_some() {
+                attr |= A_NOTE;
+            }
+            if h.no_indent {
+                attr |= A_NOINDENT;
+            }
+            if i == self.cur {
+                attr |= A_CURSOR;
+            }
+            if self.has_next_sibling(i) {
+                attr |= A_SIBFOLLOWS;
+            }
+            if h.marked {
+                attr |= A_MARKED;
+            }
+            let open_word = if h.open {
+                h.open_word | OPEN_BIT
+            } else {
+                h.open_word & !OPEN_BIT
+            };
+            let level = h.level as i64;
+            push_record(
+                &mut buf,
+                &h.text,
+                h.term,
+                attr,
+                open_word,
+                (level - prev) as i16,
+                h.note.as_deref(),
+            );
+            prev = level;
+        }
+        buf.push(SECTION_END);
+        buf
+    }
+
+    pub fn headlines(&self) -> &[Headline] {
+        &self.lines
+    }
+
+    /// The window's size in rows and columns, at least 3 by 10.
+    pub fn set_size(&mut self, rows: usize, cols: usize) {
+        self.rows = rows.max(3);
+        self.cols = cols.max(10);
+        if !self.lines.is_empty() {
+            self.keep_last_row_clear();
+            self.keep_last_column_clear();
+        }
+    }
+
+    pub fn set_indent(&mut self, indent: usize) {
+        self.indent = indent.min(8);
+        if !self.lines.is_empty() {
+            self.col = self.col.max(self.text_col(self.cur));
+        }
+    }
+
+    /// Whether there is a change that `esc` would save (see the field).
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// For the program that owns the file: after a save there is no change.
+    pub fn set_changed(&mut self, changed: bool) {
+        self.changed = changed;
+    }
+
+    /// Typing replaces characters (`ins` or `c-v` turns it on and off).
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    /// A two-key command is half typed.
+    pub fn prefix(&self) -> Option<Key> {
+        self.prefix
+    }
+
+    /// SKPlus's box is up, and the next key goes to it.
+    pub fn notice(&self) -> Option<Notice> {
+        self.notice
+    }
+
+    // ---- reading the outline's shape ----
+
+    /// The first headline after `i` that is not under it.
+    fn subtree_end(&self, i: usize) -> usize {
+        let level = self.lines[i].level;
+        (i + 1..self.lines.len())
+            .find(|&j| self.lines[j].level <= level)
+            .unwrap_or(self.lines.len())
+    }
+
+    fn has_children(&self, i: usize) -> bool {
+        self.subtree_end(i) > i + 1
+    }
+
+    fn has_next_sibling(&self, i: usize) -> bool {
+        let end = self.subtree_end(i);
+        end < self.lines.len() && self.lines[end].level == self.lines[i].level
+    }
+
+    fn parent(&self, i: usize) -> Option<usize> {
+        let level = self.lines[i].level;
+        (0..i).rev().find(|&j| self.lines[j].level < level)
+    }
+
+    /// The next headline that shows, if any.
+    fn next_showing(&self, i: usize) -> Option<usize> {
+        let next = if self.lines[i].open {
+            i + 1
+        } else {
+            self.subtree_end(i)
+        };
+        (next < self.lines.len()).then_some(next)
+    }
+
+    /// The headline that shows before `i`, if any.
+    fn prev_showing(&self, i: usize) -> Option<usize> {
+        let mut shown = i.checked_sub(1)?;
+        // Of the headline before and those it is under, the outermost closed one
+        // hides the rest. (Those that `i` is under too are open, as `i` shows.)
+        let mut up = self.parent(shown);
+        while let Some(p) = up {
+            if !self.lines[p].open {
+                shown = p;
+            }
+            up = self.parent(p);
+        }
+        Some(shown)
+    }
+
+    fn last_showing(&self) -> usize {
+        let mut i = 0;
+        while let Some(next) = self.next_showing(i) {
+            i = next;
+        }
+        i
+    }
+
+    /// How many showing headlines lie between two that show, `from` before `to`.
+    fn rows_between(&self, from: usize, to: usize) -> usize {
+        let (mut i, mut n) = (from, 0);
+        while i < to {
+            match self.next_showing(i) {
+                Some(next) => i = next,
+                None => break,
+            }
+            n += 1;
+        }
+        n
+    }
+
+    fn forward(&self, from: usize, n: usize) -> usize {
+        let mut i = from;
+        for _ in 0..n {
+            match self.next_showing(i) {
+                Some(next) => i = next,
+                None => break,
+            }
+        }
+        i
+    }
+
+    fn backward(&self, from: usize, n: usize) -> usize {
+        let mut i = from;
+        for _ in 0..n {
+            match self.prev_showing(i) {
+                Some(prev) => i = prev,
+                None => break,
+            }
+        }
+        i
+    }
+
+    /// The cursor's headline and those under it that show, each with how many
+    /// levels below the cursor's headline it is.
+    fn showing_under_cursor(&self) -> Vec<(usize, usize)> {
+        let (base, end) = (self.lines[self.cur].level, self.subtree_end(self.cur));
+        let mut out = vec![(self.cur, 0)];
+        let mut at = self.cur;
+        while let Some(next) = self.next_showing(at).filter(|&next| next < end) {
+            out.push((next, self.lines[next].level - base));
+            at = next;
+        }
+        out
+    }
+
+    // ---- where things are in the window ----
+
+    /// The column a headline's text starts at.
+    fn text_col(&self, i: usize) -> usize {
+        let h = &self.lines[i];
+        TEXT_COL
+            + if h.no_indent {
+                0
+            } else {
+                h.level * self.indent
+            }
+    }
+
+    /// The window row the cursor is on.
+    pub fn cursor_row(&self) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        self.rows_between(self.top, self.cur)
+    }
+
+    /// The cursor's column in the window.
+    pub fn cursor_col(&self) -> usize {
+        self.col - self.left
+    }
+
+    /// The cursor's line among those that show, from 1, and its level, from 1: what
+    /// SKPlus shows as "Line n Level n". An outline without headlines has neither.
+    pub fn line_and_level(&self) -> Option<(usize, usize)> {
+        let h = self.lines.get(self.cur)?;
+        Some((self.rows_between(0, self.cur) + 1, h.level + 1))
+    }
+
+    /// The window's rows from the top; fewer than its height where the outline ends.
+    pub fn window(&self) -> Vec<Row> {
+        let mut out = Vec::with_capacity(self.rows);
+        let mut at = (!self.lines.is_empty()).then_some(self.top);
+        while let Some(i) = at {
+            if out.len() == self.rows {
+                break;
+            }
+            out.push(self.row(i));
+            at = self.next_showing(i);
+        }
+        out
+    }
+
+    fn row(&self, i: usize) -> Row {
+        let h = &self.lines[i];
+        let start = self.text_col(i);
+        let mut cells = vec![' '; start];
+        // Two columns before the text: the mark of a closed headline with something
+        // under it. One column before: the mark of a note, or else of the cursor.
+        if !h.open && self.has_children(i) {
+            cells[start - 2] = MARK_CLOSED;
+        }
+        if h.note.is_some() {
+            cells[start - 1] = MARK_NOTE;
+        } else if i == self.cur {
+            cells[start - 1] = MARK_CURRENT;
+        }
+        cells.extend(h.text.iter().map(|&b| screen_char(b)));
+        let text: String = cells.into_iter().skip(self.left).take(self.cols).collect();
+        Row {
+            text: text.trim_end().to_string(),
+            current: i == self.cur,
+            bar_from: (start - 1).saturating_sub(self.left),
+        }
+    }
+
+    // ---- keys ----
+
+    /// Give the editor a key.
+    pub fn key(&mut self, key: Key) -> Outcome {
+        use Command::*;
+        if let Some(notice) = self.notice.take() {
+            self.answer(notice, key);
+            return Outcome::Done;
+        }
+        if let Some(first) = self.prefix.take() {
+            return self.second_key(first, key);
+        }
+        let none = !key.ctrl && !key.alt && !key.shift;
+        let shift = !key.ctrl && !key.alt && key.shift;
+        let ctrl = key.ctrl && !key.alt && !key.shift;
+        let alt = !key.ctrl && key.alt && !key.shift;
+        let ctrl_alt = key.ctrl && key.alt && !key.shift;
+        let command = match key.base {
+            Base::Up if none => PreviousHeadline,
+            Base::Char('e') if ctrl => PreviousHeadline,
+            Base::Down if none => NextHeadline,
+            Base::Char('x') if ctrl => NextHeadline,
+            Base::PageUp if none => PreviousScreen,
+            Base::Char('r') if ctrl => PreviousScreen,
+            Base::PageDown if none => NextScreen,
+            Base::Char('c') if ctrl => NextScreen,
+            Base::PageUp if ctrl => StartOfFile,
+            Base::PageDown if ctrl => EndOfFile,
+            Base::Left if none => PreviousChar,
+            Base::Char('s') if ctrl => PreviousChar,
+            Base::Right if none => NextChar,
+            Base::Char('d') if ctrl => NextChar,
+            Base::Char('a') if ctrl => PreviousWord,
+            Base::Char('f') if ctrl => NextWord,
+            Base::Home if none => StartOfLine,
+            Base::End if none => EndOfLine,
+            Base::Insert if none => InsertMode,
+            Base::Char('v') if ctrl => InsertMode,
+            // Not the tab key, which is Headline Demote.
+            Base::Char('i') if ctrl => InsertTab,
+            Base::Backspace if none => DeletePreviousChar,
+            Base::Char('h') if ctrl => DeletePreviousChar,
+            Base::Delete if none => DeleteChar,
+            Base::Char('g') if ctrl => DeleteChar,
+            Base::Char('t') if ctrl => DeleteWord,
+            Base::Keypad('+') if none => OpenOneLevel,
+            Base::Keypad('-') if none => CloseOneLevel,
+            Base::Keypad('+') if ctrl => OpenAllLevels,
+            Base::Keypad('-') if ctrl => CloseAllLevels,
+            // For a keyboard without a keypad; SKPlus has no such keys.
+            Base::Char('=') if alt => OpenOneLevel,
+            Base::Char('-') if alt => CloseOneLevel,
+            Base::Char('=') if ctrl_alt => OpenAllLevels,
+            Base::Char('-') if ctrl_alt => CloseAllLevels,
+            Base::Enter | Base::KeypadEnter if none => InsertHeadline,
+            Base::Char('m') if ctrl => InsertHeadline,
+            Base::Enter if alt => InsertHeadlineDeeper,
+            Base::Char('y') if ctrl => DeleteHeadline,
+            Base::Left if ctrl => Promote,
+            Base::Tab if shift => Promote,
+            Base::Right if ctrl => Demote,
+            Base::Tab if none => Demote,
+            Base::Up if ctrl => MoveUp,
+            Base::Down if ctrl => MoveDown,
+            Base::F(2) if none => {
+                self.make_final();
+                return Outcome::Save;
+            }
+            Base::Esc if none => return Outcome::Leave,
+            Base::Char('k' | 'q') if ctrl => {
+                self.prefix = Some(key);
+                return Outcome::Prefix;
+            }
+            // Any other character goes into the headline.
+            Base::Char(c) | Base::Keypad(c) if none => return self.type_char(c),
+            _ => return Outcome::Unknown(key),
+        };
+        // Characters and these six keys leave the changes to a headline open to
+        // *Delete Undo Headline*. Every other command makes them final before it
+        // does anything, also `c-s`, `c-d` and `c-g`, which otherwise do what
+        // `left`, `right` and `del` do.
+        let plain = matches!(
+            key.base,
+            Base::Left | Base::Right | Base::Home | Base::End | Base::Insert | Base::Delete
+        );
+        if !plain {
+            self.make_final();
+        }
+        self.run(command);
+        Outcome::Done
+    }
+
+    /// The second key of `c-k` or `c-q`. It counts the same with or without Ctrl.
+    fn second_key(&mut self, first: Key, key: Key) -> Outcome {
+        let letter = match key.base {
+            Base::Char(c) if !key.alt => c.to_ascii_lowercase(),
+            _ => return Outcome::Unknown(key),
+        };
+        let command = match (first.base, letter) {
+            (Base::Char('k'), 'd') => {
+                self.make_final();
+                return Outcome::Save;
+            }
+            (Base::Char('k'), 'q') => return Outcome::Abandon,
+            (Base::Char('q'), 'r') => Command::StartOfFile,
+            (Base::Char('q'), 'c') => Command::EndOfFile,
+            (Base::Char('q'), 's') => Command::StartOfLine,
+            (Base::Char('q'), 'd') => Command::EndOfLine,
+            (Base::Char('q'), 'y') => Command::DeleteRest,
+            (Base::Char('q'), 'l') => Command::UndoHeadline,
+            _ => return Outcome::Unknown(key),
+        };
+        if command != Command::UndoHeadline {
+            self.make_final();
+        }
+        self.run(command);
+        Outcome::Done
+    }
+
+    fn run(&mut self, command: Command) {
+        if command == Command::InsertMode {
+            self.overwrite = !self.overwrite;
+            return;
+        }
+        if self.lines.is_empty() {
+            return; // nothing to move over, open, close or change
+        }
+        match command {
+            Command::InsertMode => {}
+            Command::PreviousChar => self.previous_char(),
+            Command::NextChar => self.next_char(),
+            Command::PreviousWord => self.previous_word(),
+            Command::NextWord => self.next_word(),
+            Command::StartOfLine => self.set_pos(0),
+            Command::EndOfLine => self.set_pos(self.text().len()),
+            Command::InsertTab => self.insert_tab(),
+            Command::DeletePreviousChar => self.delete_previous_char(),
+            Command::DeleteChar => self.delete_char(),
+            Command::DeleteWord => self.delete_word(),
+            Command::DeleteRest => self.delete_rest(),
+            Command::UndoHeadline => self.undo_headline(),
+            Command::PreviousHeadline => self.previous_headline(),
+            Command::NextHeadline => self.next_headline(),
+            Command::PreviousScreen => self.previous_screen(),
+            Command::NextScreen => self.next_screen(),
+            Command::StartOfFile => self.start_of_file(),
+            Command::EndOfFile => self.end_of_file(),
+            Command::OpenOneLevel => self.open_one_level(),
+            Command::CloseOneLevel => self.close_one_level(),
+            Command::OpenAllLevels => self.open_all_levels(),
+            Command::CloseAllLevels => self.lines[self.cur].open = false,
+            Command::InsertHeadline => self.insert_headline(),
+            Command::InsertHeadlineDeeper => self.insert_headline_deeper(),
+            Command::DeleteHeadline => self.delete_headline(),
+            Command::Promote => self.promote(),
+            Command::Demote => self.demote(),
+            Command::MoveUp => self.move_up(),
+            Command::MoveDown => self.move_down(),
+        }
+        self.keep_last_column_clear();
+    }
+
+    /// A key while SKPlus's box is up.
+    fn answer(&mut self, notice: Notice, key: Key) {
+        match (notice, key.base) {
+            (Notice::Cannot(_), _) => {}
+            (Notice::DeleteHidden, Base::Char('y' | 'Y')) => {
+                self.remove(self.cur, self.subtree_end(self.cur));
+                self.keep_last_column_clear();
+            }
+            // Nothing is deleted. SKPlus shows its dot after a No all the same.
+            (Notice::DeleteHidden, Base::Char('n' | 'N') | Base::Esc) => {}
+            (Notice::DeleteHidden, _) => self.notice = Some(notice),
+        }
+    }
+
+    // ---- moving ----
+
+    /// Put the cursor on a headline that shows. It keeps its column, but is never
+    /// left of the start of the headline's text; it may be right of its end.
+    fn go_to(&mut self, i: usize) {
+        if i != self.cur {
+            self.make_final(); // once the cursor leaves the headline
+        }
+        self.cur = i;
+        self.col = self.col.max(self.text_col(i));
+    }
+
+    fn previous_headline(&mut self) {
+        let Some(prev) = self.prev_showing(self.cur) else {
+            return;
+        };
+        // On the window's first two rows the window moves instead, by one
+        // headline, as long as there is one above it: the cursor keeps its row.
+        if self.cursor_row() <= 1 {
+            self.top = self.prev_showing(self.top).unwrap_or(self.top);
+        }
+        self.go_to(prev);
+    }
+
+    fn next_headline(&mut self) {
+        let Some(next) = self.next_showing(self.cur) else {
+            return;
+        };
+        self.go_to(next);
+        self.keep_last_row_clear();
+    }
+
+    /// A page is the window less one row. Going up, the window moves by a page,
+    /// or as far as there are headlines above it, and the cursor keeps its row.
+    /// Only a window that is at the outline's start already stays, and the
+    /// cursor goes up by a page in it, at most to the first headline.
+    fn previous_screen(&mut self) {
+        let page = self.rows - 1;
+        if self.top == 0 {
+            self.go_to(self.backward(self.cur, page));
+        } else {
+            let row = self.cursor_row();
+            self.top = self.backward(self.top, page);
+            self.go_to(self.forward(self.top, row));
+        }
+    }
+
+    /// Going down, the window and the cursor both move by a page. A window that
+    /// cannot move by all of it stays where it is, and the cursor stops at the
+    /// outline's end.
+    fn next_screen(&mut self) {
+        let page = self.rows - 1;
+        let top = self.forward(self.top, page);
+        // The window does not move onto the outline's last headline alone.
+        if self.rows_between(self.top, top) == page && self.next_showing(top).is_some() {
+            self.top = top;
+        }
+        self.go_to(self.forward(self.cur, page));
+        self.keep_last_row_clear();
+    }
+
+    /// The first headline, at the start of its text.
+    fn start_of_file(&mut self) {
+        self.go_to(0);
+        self.top = 0;
+        self.col = self.text_col(0);
+    }
+
+    /// The last headline that shows, at the end of its text.
+    fn end_of_file(&mut self) {
+        self.go_to(self.last_showing());
+        self.keep_last_row_clear();
+        self.col = self.text_col(self.cur) + self.lines[self.cur].text.len();
+    }
+
+    /// SKPlus keeps the cursor off the window's last row: move the window, as
+    /// little as it takes, until the cursor is on the row before at most.
+    fn keep_last_row_clear(&mut self) {
+        let last = self.rows - 2;
+        if self.cur < self.top {
+            self.top = self.cur;
+        } else if self.rows_between(self.top, self.cur) > last {
+            self.top = self.backward(self.cur, last);
+        }
+    }
+
+    /// Sideways the window is away from the outline's left edge only while the
+    /// cursor is too far right to show otherwise. Then it follows the cursor as
+    /// little as it must, as SKPlus does: the cursor keeps off the window's last
+    /// column, and two columns from its left edge. SKPlus goes by that alone, so
+    /// its window never comes all the way back (about_skplus/otled_differences.md).
+    fn keep_last_column_clear(&mut self) {
+        let last = self.cols - 2;
+        if self.col <= last {
+            self.left = 0;
+        } else if self.col > self.left + last {
+            self.left = self.col - last;
+        } else if self.col < self.left + 2 {
+            self.left = self.col - 2;
+        }
+    }
+
+    // ---- the text of the cursor's headline ----
+
+    fn text(&self) -> &[u8] {
+        &self.lines[self.cur].text
+    }
+
+    /// The cursor's place in its headline's text, from 0. It can be past the end.
+    fn pos(&self) -> usize {
+        self.col - self.text_col(self.cur)
+    }
+
+    fn set_pos(&mut self, pos: usize) {
+        self.col = self.text_col(self.cur) + pos;
+    }
+
+    /// Change the text of the cursor's headline. What it was before the first
+    /// change is kept for *Delete Undo Headline*, and spaces at the end of what
+    /// comes out are dropped: a headline that was changed never ends in one. If
+    /// the text comes out as it was (a space typed at its end), nothing has
+    /// changed; SKPlus shows its dot all the same.
+    fn change(&mut self, change: impl FnOnce(&mut Vec<u8>)) {
+        let text = &mut self.lines[self.cur].text;
+        let before = text.clone();
+        change(text);
+        while text.last() == Some(&b' ') {
+            text.pop();
+        }
+        if *text != before {
+            self.undo.get_or_insert(before);
+            self.changed = true;
+        }
+    }
+
+    /// The changes made to the cursor's headline so far are final: *Delete Undo
+    /// Headline* no longer takes them back.
+    fn make_final(&mut self) {
+        self.undo = None;
+    }
+
+    fn previous_char(&mut self) {
+        if self.pos() > 0 {
+            self.col -= 1;
+        }
+    }
+
+    fn next_char(&mut self) {
+        if self.pos() < MAX_TEXT_CHARS {
+            self.col += 1;
+        }
+    }
+
+    /// The start of the word the cursor is in or after.
+    fn previous_word(&mut self) {
+        let text = self.text();
+        let mut pos = self.pos().min(text.len());
+        while pos > 0 && !in_word(text[pos - 1]) {
+            pos -= 1;
+        }
+        while pos > 0 && in_word(text[pos - 1]) {
+            pos -= 1;
+        }
+        self.set_pos(pos);
+    }
+
+    /// The start of the next word, or the end of the text after the last one.
+    fn next_word(&mut self) {
+        let text = self.text();
+        // From beyond the end of the text the cursor comes back to its end.
+        let mut pos = self.pos().min(text.len());
+        while pos < text.len() && in_word(text[pos]) {
+            pos += 1;
+        }
+        while pos < text.len() && !in_word(text[pos]) {
+            pos += 1;
+        }
+        self.set_pos(pos);
+    }
+
+    /// A typed character. Past the end of the text, the gap is filled with spaces.
+    fn type_char(&mut self, c: char) -> Outcome {
+        let Some(byte) = cp437_byte(c) else {
+            return Outcome::NoSuchChar(c);
+        };
+        if self.lines.is_empty() {
+            return Outcome::Done;
+        }
+        let outcome = self.put(byte);
+        self.keep_last_column_clear();
+        outcome
+    }
+
+    fn put(&mut self, byte: u8) -> Outcome {
+        let (pos, len) = (self.pos(), self.text().len());
+        let replaces = self.overwrite && pos < len;
+        // The cursor cannot go beyond the place after the last character a headline
+        // can hold, so nothing can be typed there.
+        if pos >= MAX_TEXT_CHARS || (!replaces && len >= MAX_TEXT_CHARS) {
+            return Outcome::Full;
+        }
+        self.change(|text| {
+            if pos > len {
+                text.resize(pos, b' ');
+            }
+            if replaces {
+                text[pos] = byte;
+            } else {
+                text.insert(pos, byte);
+            }
+        });
+        self.col += 1;
+        Outcome::Done
+    }
+
+    /// *Insert Tab*: spaces up to the next tab stop; in overwrite mode only the
+    /// cursor goes there. The stops are eight columns apart.
+    fn insert_tab(&mut self) {
+        let stop = TEXT_COL + ((self.col - TEXT_COL) / TAB + 1) * TAB;
+        if self.overwrite {
+            self.col = stop.min(self.text_col(self.cur) + MAX_TEXT_CHARS);
+            return;
+        }
+        while self.col < stop && self.put(b' ') == Outcome::Done {}
+    }
+
+    /// *Delete Previous Character*. Beyond the end of the text there is none, and
+    /// the cursor only steps back. At the start of the text the headline joins
+    /// the one before it.
+    fn delete_previous_char(&mut self) {
+        let (pos, len) = (self.pos(), self.text().len());
+        if pos == 0 {
+            self.join_previous();
+            return;
+        }
+        if pos <= len {
+            self.change(|text| {
+                text.remove(pos - 1);
+            });
+        }
+        self.col -= 1;
+    }
+
+    /// *Delete Character*. At the end of the text it deletes nothing, and does not
+    /// join the next headline to this one either, though the handbook says so.
+    fn delete_char(&mut self) {
+        let (pos, len) = (self.pos(), self.text().len());
+        if pos < len {
+            self.change(|text| {
+                text.remove(pos);
+            });
+        }
+    }
+
+    /// *Delete Word*. On a space: the spaces from the cursor on. On anything
+    /// else: that character, the letters and digits right after it, and one space
+    /// if one follows. So a word goes with the space after it, and a mark such as
+    /// `(` goes with the word it stands before. At the end of the text or beyond
+    /// it, the next headline joins this one.
+    fn delete_word(&mut self) {
+        let (pos, text) = (self.pos(), self.text());
+        if pos >= text.len() {
+            if self.joins_next(self.cur) && pos + self.lines[self.cur + 1].text.len() <= MAX_JOINED
+            {
+                self.join_next(pos);
+            }
+            return;
+        }
+        let mut end = pos + 1;
+        if text[pos] == b' ' {
+            while end < text.len() && text[end] == b' ' {
+                end += 1;
+            }
+        } else {
+            while end < text.len() && in_word(text[end]) {
+                end += 1;
+            }
+            if end < text.len() && text[end] == b' ' {
+                end += 1;
+            }
+        }
+        self.change(|text| {
+            text.drain(pos..end);
+        });
+    }
+
+    /// Whether the headline after `first` can join it: it has to show right
+    /// below it on the same level, so `first` has nothing under it, hidden or not.
+    /// What is under the second headline does not matter. Two notes cannot become
+    /// one, so at most one of the two may have a note.
+    fn joins_next(&self, first: usize) -> bool {
+        let (a, b) = match (self.lines.get(first), self.lines.get(first + 1)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        a.level == b.level && !(a.note.is_some() && b.note.is_some())
+    }
+
+    /// Join the next headline to the cursor's, its text starting at `at` (the
+    /// cursor's place: beyond the end of the text the gap is filled with spaces).
+    /// The joined headline is the first of the two with the second one's text
+    /// after its own: it keeps its place and whether it is open, has the note of
+    /// whichever had one, and all that was under the second is under it.
+    fn join_next(&mut self, at: usize) {
+        self.make_final();
+        let second = self.lines.remove(self.cur + 1);
+        let first = &mut self.lines[self.cur];
+        first.text.resize(at, b' ');
+        first.text.extend(second.text);
+        while first.text.last() == Some(&b' ') {
+            first.text.pop();
+        }
+        first.note = first.note.take().or(second.note);
+        first.marked |= second.marked;
+        self.changed = true;
+    }
+
+    /// *Delete Previous Character* at the start of the text: the headline joins
+    /// the one that shows before it, if that one is on the same level and has
+    /// nothing under it. The cursor goes to the end of that headline's text, and
+    /// stays there also when the two then do not join.
+    fn join_previous(&mut self) {
+        let cur = self.cur;
+        let Some(before) = self.prev_showing(cur) else {
+            return;
+        };
+        if self.lines[before].level != self.lines[cur].level || self.has_children(before) {
+            return;
+        }
+        let at = self.lines[before].text.len();
+        self.cur = before;
+        self.top = self.top.min(before);
+        self.set_pos(at);
+        if !self.joins_next(before) {
+            return;
+        }
+        if at + self.lines[cur].text.len() <= MAX_JOINED {
+            self.join_next(at);
+        }
+    }
+
+    fn delete_rest(&mut self) {
+        let pos = self.pos();
+        if pos < self.text().len() {
+            self.change(|text| text.truncate(pos));
+        }
+    }
+
+    /// *Delete Undo Headline*: the text as it was before the changes that are not
+    /// final. The cursor stays where it is. With nothing to take back it changes
+    /// nothing; SKPlus shows its dot then too.
+    fn undo_headline(&mut self) {
+        if let Some(text) = self.undo.take() {
+            self.lines[self.cur].text = text;
+            self.changed = true;
+        }
+    }
+
+    // ---- the outline's shape ----
+
+    /// Put the cursor at the start of a headline's text, with the headline in
+    /// the window.
+    fn land_on(&mut self, i: usize) {
+        self.cur = i;
+        self.col = self.text_col(i);
+        self.keep_last_row_clear();
+    }
+
+    /// *Insert Headline Current Level*. With the cursor at the end of the text or
+    /// beyond it: a new, empty headline below this one and below what is hidden
+    /// under it; what shows under this one is then under the new one. With the
+    /// cursor inside the text the headline is cut in two there: the part before
+    /// the cursor becomes a headline of its own above, with nothing under it,
+    /// and the part from the cursor on keeps the note and all that was under
+    /// the headline. Either way the cursor goes to the start of the lower one.
+    fn insert_headline(&mut self) {
+        let (cur, pos) = (self.cur, self.pos());
+        let h = &self.lines[cur];
+        let lower = if pos >= h.text.len() {
+            let at = self.next_showing(cur).unwrap_or(self.lines.len());
+            let new = Headline::empty(h.level, h.no_indent);
+            self.lines.insert(at, new);
+            at
+        } else {
+            let mut head = h.clone();
+            head.note = None;
+            head.text.truncate(pos);
+            while head.text.last() == Some(&b' ') {
+                head.text.pop();
+            }
+            // The lower part stays open only if it has something to show.
+            let shows = h.open && self.has_children(cur);
+            let tail = &mut self.lines[cur];
+            tail.text.drain(..pos);
+            tail.open = shows;
+            self.lines.insert(cur, head);
+            cur + 1
+        };
+        self.changed = true;
+        self.land_on(lower);
+    }
+
+    /// *Insert Headline Deeper Level*: a new, empty headline right under this
+    /// one, a level deeper, wherever the cursor is in the text. All that was
+    /// under this headline goes a level deeper with it, under the new one, and
+    /// this headline is opened.
+    fn insert_headline_deeper(&mut self) {
+        let cur = self.cur;
+        let end = self.subtree_end(cur);
+        for h in &mut self.lines[cur + 1..end] {
+            h.level += 1;
+        }
+        let h = &mut self.lines[cur];
+        h.open = true;
+        let new = Headline::empty(h.level + 1, h.no_indent);
+        self.lines.insert(cur + 1, new);
+        self.changed = true;
+        self.land_on(cur + 1);
+    }
+
+    /// *Delete Headline*. The headlines under an open one stay, each a level up.
+    /// Under a closed one they are out of sight, and SKPlus asks before it
+    /// deletes them with it; the cursor is at the start of the text by then.
+    fn delete_headline(&mut self) {
+        let cur = self.cur;
+        self.col = self.text_col(cur);
+        if !self.lines[cur].open && self.has_children(cur) {
+            self.notice = Some(Notice::DeleteHidden);
+            return;
+        }
+        let end = self.subtree_end(cur);
+        for h in &mut self.lines[cur + 1..end] {
+            h.level -= 1;
+        }
+        self.remove(cur, cur + 1);
+    }
+
+    /// Take headlines out of the outline; the cursor goes to the start of the
+    /// one that follows them. After the outline's last headline none does, and
+    /// SKPlus puts an empty one there, on the top level.
+    fn remove(&mut self, from: usize, to: usize) {
+        self.lines.drain(from..to);
+        if from == self.lines.len() {
+            self.lines.push(Headline::empty(0, false));
+        }
+        self.changed = true;
+        self.land_on(from);
+    }
+
+    /// The cursor's headline and what goes with it when its level changes: the
+    /// headlines hidden under a closed one. Those that show under an open one
+    /// keep their level.
+    fn with_hidden(&self) -> std::ops::Range<usize> {
+        let end = if self.lines[self.cur].open {
+            self.cur + 1
+        } else {
+            self.subtree_end(self.cur)
+        };
+        self.cur..end
+    }
+
+    /// *Headline Promote*: one level up. The headlines after it on the level it
+    /// leaves are then under it. An open headline with headlines under it cannot
+    /// go: they would be two levels below it. (A closed one takes them along.)
+    fn promote(&mut self) {
+        let cur = self.cur;
+        let h = &self.lines[cur];
+        if h.level == 0 || (h.open && self.has_children(cur)) {
+            self.notice = Some(Notice::Cannot("Cannot promote here"));
+            return;
+        }
+        let (pos, moved) = (self.pos(), self.with_hidden());
+        let after = moved.end;
+        for h in &mut self.lines[moved] {
+            h.level -= 1;
+        }
+        // What it takes under it shows: a closed headline is opened for it.
+        if self.subtree_end(cur) > after {
+            self.lines[cur].open = true;
+        }
+        self.set_pos(pos);
+        self.changed = true;
+    }
+
+    /// *Headline Demote*: one level down, under the headline before it on its
+    /// level. There has to be one, and not a closed one with headlines under it:
+    /// the cursor's headline does not go out of sight.
+    fn demote(&mut self) {
+        let level = self.lines[self.cur].level;
+        // The headline that shows before it: deeper, on its level, or the one it
+        // is under.
+        let before = self.prev_showing(self.cur).filter(|&before| {
+            let h = &self.lines[before];
+            h.level > level || (h.level == level && !self.has_children(before))
+        });
+        let Some(before) = before else {
+            self.notice = Some(Notice::Cannot("Cannot demote here"));
+            return;
+        };
+        // The one it goes under may be marked closed, with nothing under it yet.
+        if self.lines[before].level == level {
+            self.lines[before].open = true;
+        }
+        let (pos, moved) = (self.pos(), self.with_hidden());
+        for h in &mut self.lines[moved] {
+            h.level += 1;
+        }
+        self.set_pos(pos);
+        self.changed = true;
+    }
+
+    /// *Headline Move Down*: the headline and all that is under it change places
+    /// with the next headline on its level and all that is under that one.
+    fn move_down(&mut self) {
+        let cur = self.cur;
+        let next = self.subtree_end(cur);
+        if !self.has_next_sibling(cur) {
+            self.notice = Some(Notice::Cannot("Cannot move headline here"));
+            return;
+        }
+        let end = self.subtree_end(next);
+        self.exchange(cur, next, end);
+        self.cur = cur + (end - next);
+        self.keep_last_row_clear();
+    }
+
+    /// *Headline Move Up*: the same with the headline before it on its level.
+    fn move_up(&mut self) {
+        let cur = self.cur;
+        let level = self.lines[cur].level;
+        let before = (0..cur)
+            .rev()
+            .find(|&i| self.lines[i].level <= level)
+            .filter(|&i| self.lines[i].level == level);
+        let Some(before) = before else {
+            self.notice = Some(Notice::Cannot("Cannot move headline here"));
+            return;
+        };
+        self.exchange(before, cur, self.subtree_end(cur));
+        self.cur = before;
+        self.keep_last_row_clear();
+    }
+
+    /// Two runs of headlines that follow each other, `from..mid` and `mid..to`,
+    /// change places. The window stays on the same line of the outline.
+    fn exchange(&mut self, from: usize, mid: usize, to: usize) {
+        let top_line = self.rows_between(0, self.top);
+        self.lines[from..to].rotate_left(mid - from);
+        self.top = self.forward(0, top_line);
+        self.changed = true;
+    }
+
+    // ---- opening and closing ----
+
+    /// *Headline Open One Level*. Of the closed headlines that show under the
+    /// cursor's (or the cursor's own) and have something under them, take the
+    /// deepest level. Every headline showing on that level is opened, and every
+    /// headline right under one of those is closed, so that exactly one more level
+    /// comes into sight there. With no such closed headline, nothing changes.
+    fn open_one_level(&mut self) {
+        let showing = self.showing_under_cursor();
+        let Some(level) = showing
+            .iter()
+            .filter(|&&(i, _)| !self.lines[i].open && self.has_children(i))
+            .map(|&(_, depth)| depth)
+            .max()
+        else {
+            return;
+        };
+        for (i, _) in showing.into_iter().filter(|&(_, depth)| depth == level) {
+            self.lines[i].open = true;
+            let (under, end) = (self.lines[i].level + 1, self.subtree_end(i));
+            for h in &mut self.lines[i + 1..end] {
+                if h.level == under {
+                    h.open = false;
+                }
+            }
+        }
+    }
+
+    /// *Headline Close One Level*: the deepest level showing under the cursor's
+    /// headline goes out of sight, by closing every headline that shows one level
+    /// above it. With nothing showing under the cursor's headline, nothing changes.
+    fn close_one_level(&mut self) {
+        let showing = self.showing_under_cursor();
+        let deepest = showing.iter().map(|&(_, depth)| depth).max().unwrap_or(0);
+        if deepest == 0 {
+            return;
+        }
+        for (i, _) in showing
+            .into_iter()
+            .filter(|&(_, depth)| depth == deepest - 1)
+        {
+            self.lines[i].open = false;
+        }
+    }
+
+    /// *Headline Open All Levels*: the cursor's headline and every one under it.
+    /// (*Headline Close All Levels* closes only the cursor's headline; those under
+    /// it keep their state, out of sight.)
+    fn open_all_levels(&mut self) {
+        let end = self.subtree_end(self.cur);
+        for h in &mut self.lines[self.cur..end] {
+            h.open = true;
+        }
+    }
+}
+
+/// Whether a character is part of a word, for the commands that go by words:
+/// a letter or a digit. Every other character parts two words.
+fn in_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// The byte of code page 437 for a typed character, if it has one. The curly
+/// quotes and long dashes that a paste brings become the plain ones.
+pub fn cp437_byte(c: char) -> Option<u8> {
+    match c {
+        ' '..='~' => Some(c as u8),
+        '‘' | '’' => Some(b'\''),
+        '“' | '”' => Some(b'"'),
+        '–' | '—' => Some(b'-'),
+        '⌂' => Some(0x7f),
+        _ => {
+            let low = CP437_LOW.iter().position(|&l| l == c).map(|i| 0x10 + i);
+            let high = CP437_HIGH.iter().position(|&h| h == c).map(|i| 0x80 + i);
+            low.or(high).map(|b| b as u8)
+        }
+    }
+}
+
+/// The character SKPlus's screen shows for a byte of a headline.
+pub fn screen_char(b: u8) -> char {
+    match b {
+        // SKPlus shows nothing for the low control characters in a headline.
+        0x00..=0x0f => ' ',
+        0x10..=0x1f => CP437_LOW[usize::from(b - 0x10)],
+        0x7f => '⌂',
+        0x80..=0xff => CP437_HIGH[usize::from(b - 0x80)],
+        _ => b as char,
+    }
+}
+
+const CP437_LOW: [char; 16] = [
+    '►', '◄', '↕', '‼', '¶', '§', '▬', '↨', '↑', '↓', '→', '←', '∟', '↔', '▲', '▼',
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    /// What a recording of SKPlus shows of its window: the rows inside the frame,
+    /// "Line n Level n", the row with the bar, and the cursor's cell if it was seen.
+    struct Screen {
+        rows: Vec<String>,
+        line_and_level: Option<(usize, usize)>,
+        bar_row: Option<usize>,
+        cursor: Option<(usize, usize)>,
+        /// On the frame's bottom line: the dot that says the outline has changed
+        /// since the last save, and "Insert" unless typing overwrites.
+        changed: bool,
+        insert: bool,
+        /// The words in the box SKPlus has up, if it has one, and how many columns
+        /// of the window's first two rows the box covers.
+        notice: Option<String>,
+        covered: usize,
+    }
+
+    fn read_screen(text: &str) -> Screen {
+        let lines: Vec<&str> = text.lines().collect();
+        // "Line n Level n" on the frame's top line; an empty outline shows neither.
+        let title: Vec<&str> = lines[0].split_whitespace().collect();
+        let after = |word: &str| -> Option<usize> {
+            let at = title.iter().position(|w| *w == word)?;
+            title[at + 1].parse().ok()
+        };
+        let rows = lines[1..=SKPLUS_ROWS]
+            .iter()
+            .map(|l| {
+                let inside: String = l.chars().skip(1).take(SKPLUS_COLS).collect();
+                inside.trim_end().to_string()
+            })
+            .collect();
+        // A box sits in the screen's corner, over the frame: ╔═══╗ where the
+        // file's name is otherwise. The cells without a letter in it read as █.
+        let frame: Vec<char> = lines[0].chars().collect();
+        let box_end = frame
+            .iter()
+            .position(|&c| c == '╗')
+            .filter(|_| frame[1] == '═');
+        let notice = box_end.map(|end| {
+            let words: String = lines[1].chars().skip(1).take(end - 1).collect();
+            words.replace('█', " ").trim().to_string()
+        });
+        let numbers = |l: &str| -> Vec<usize> {
+            l.split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect()
+        };
+        Screen {
+            rows,
+            line_and_level: after("Line").zip(after("Level")),
+            // The bar is the row with SKPlus's cyan background; row 0 is the frame.
+            bar_row: lines
+                .iter()
+                .find(|l| l.starts_with("background: row") && l.ends_with("00aaaa"))
+                .map(|l| numbers(l)[0] - 1),
+            cursor: lines
+                .iter()
+                .find(|l| l.starts_with("cursor: row"))
+                .map(|l| (numbers(l)[0] - 1, numbers(l)[1] - 1)),
+            changed: lines[SKPLUS_ROWS + 1].contains('•'),
+            insert: lines[SKPLUS_ROWS + 1].contains("Insert"),
+            notice,
+            covered: box_end.unwrap_or(0),
+        }
+    }
+
+    /// Replay one recorded case; say what differs from SKPlus, if anything. Each
+    /// difference starts with what it is in, then a colon: `key`, `box`, `file`,
+    /// `line and level`, `rows`, `bar`, `changed`, `insert mode`, `cursor`, in
+    /// this order.
+    fn replay(dir: &Path) -> Vec<String> {
+        let read = |name: &str| fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // A case without in.OTL is SKPlus started with no file: a new outline.
+        let mut ed = match fs::read(dir.join("in.OTL")) {
+            Ok(bytes) => Editor::from_otl(&bytes).expect("in.OTL"),
+            Err(_) => Editor::new(),
+        };
+        let mut wrong = Vec::new();
+        for token in String::from_utf8(read("keys.txt")).unwrap().lines() {
+            if token.starts_with("sleep:") {
+                continue; // a pause the recorder needed, after a save
+            }
+            // text:abc types the characters; anything else is one key by name.
+            let keys: Vec<Key> = match token.strip_prefix("text:") {
+                Some(text) => text
+                    .chars()
+                    .map(|c| Key::new(Base::Char(c), false, false, false))
+                    .collect(),
+                None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
+            };
+            for key in keys {
+                match ed.key(key) {
+                    Outcome::Unknown(key) => {
+                        wrong.push(format!("key: the editor does not know {key}"))
+                    }
+                    // What the program does once the file is written.
+                    Outcome::Save => ed.set_changed(false),
+                    _ => {}
+                }
+            }
+        }
+        let screen = read_screen(&String::from_utf8(read("screen.txt")).unwrap());
+        let notice = ed.notice();
+        if notice.map(|n| n.text()) != screen.notice.as_deref() {
+            let (want, got) = (&screen.notice, notice.map(|n| n.text()));
+            wrong.push(format!("box: SKPlus {want:?}, here {got:?}"));
+        }
+        // While SKPlus asks a question, the recorder's f2 saves nothing.
+        if !notice.is_some_and(|n| n.is_question()) && ed.to_otl() != read("out.OTL") {
+            wrong.push("file: not as SKPlus saved it".to_string());
+        }
+        if ed.line_and_level() != screen.line_and_level {
+            let (want, got) = (screen.line_and_level, ed.line_and_level());
+            wrong.push(format!("line and level: SKPlus {want:?}, here {got:?}"));
+        }
+        let mut rows: Vec<String> = ed.window().into_iter().map(|r| r.text).collect();
+        rows.resize(SKPLUS_ROWS, String::new());
+        for (n, (want, got)) in screen.rows.iter().zip(&rows).enumerate() {
+            // The box covers the start of the window's first two rows.
+            let under_box = if n < 2 { screen.covered } else { 0 };
+            let seen = |row: &str| row.chars().skip(under_box).collect::<String>();
+            if seen(want) != seen(got) {
+                wrong.push(format!("rows: row {n}: SKPlus {want:?}, here {got:?}"));
+                break;
+            }
+        }
+        // An outline without headlines has no bar.
+        let bar_row = ed.line_and_level().map(|_| ed.cursor_row());
+        if screen.bar_row != bar_row {
+            let want = screen.bar_row;
+            wrong.push(format!(
+                "bar: SKPlus on row {want:?}, here on row {bar_row:?}"
+            ));
+        }
+        if ed.changed() != screen.changed {
+            let (want, got) = (screen.changed, ed.changed());
+            wrong.push(format!("changed: SKPlus {want}, here {got}"));
+        }
+        if ed.overwrite() == screen.insert {
+            wrong.push(format!("insert mode: SKPlus {}", screen.insert));
+        }
+        // With a box up the cursor is in the box.
+        if let Some(want) = screen.cursor.filter(|_| screen.notice.is_none()) {
+            let got = (ed.cursor_row(), ed.cursor_col());
+            if want != got {
+                wrong.push(format!("cursor: SKPlus at {want:?}, here at {got:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// A new outline is one empty headline, as SKPlus starts without a file.
+    #[test]
+    fn a_new_outline() {
+        let mut ed = Editor::new();
+        assert_eq!(ed.line_and_level(), Some((1, 1)));
+        assert_eq!(ed.window()[0].text, "  ▌");
+        assert!(!ed.changed());
+        keys(&mut ed, "a enter b");
+        let texts: Vec<&[u8]> = ed.headlines().iter().map(|h| &h.text[..]).collect();
+        assert_eq!(texts, [b"a", b"b"]);
+    }
+
+    /// The marks SKPlus loses on a load stay with the text here: both halves of a
+    /// marked headline cut in two are marked, and so is a headline joined from a
+    /// marked one.
+    #[test]
+    fn marks_go_with_the_text() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/skplus_features.OTL");
+        let mut ed = Editor::from_otl(&fs::read(fixture).unwrap()).unwrap();
+        keys(&mut ed, "c-pgdn home right right enter");
+        let last: Vec<_> = ed.headlines().iter().rev().take(3).rev().collect();
+        assert_eq!(last[1].text, b"ga");
+        assert_eq!(last[2].text, b"mma marked");
+        assert!(last[1].marked && last[2].marked && !last[0].marked);
+        // "noted" above them has a note and no mark; joined, it has both.
+        keys(&mut ed, "up home bksp");
+        let joined = ed.headlines().last().unwrap();
+        assert_eq!(joined.text, b"mma marked");
+        let before = &ed.headlines()[ed.headlines().len() - 2];
+        assert_eq!(before.text, b"notedga");
+        assert!(before.marked && before.note.is_some());
+    }
+
+    /// The outline stays sound whatever is typed: levels that follow from each
+    /// other, the cursor on a headline that shows, inside the window, at a place
+    /// in its text, and a file that reads back as the same outline.
+    #[test]
+    fn no_keys_break_the_outline() {
+        const KEYS: [&str; 40] = [
+            "up", "down", "left", "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn",
+            "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab",
+            "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-",
+            "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc",
+        ];
+        let mut seed: u32 = 1988;
+        for round in 0..300 {
+            let mut ed = editor(["deeper-at-end", "enter-noted", "enter-no-indent"][round % 3]);
+            if round % 2 == 1 {
+                ed.set_size(5, 14);
+            }
+            let mut typed = Vec::new();
+            for _ in 0..200 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = KEYS[(seed >> 16) as usize % KEYS.len()];
+                typed.push(key);
+                ed.key(Key::parse(key).unwrap());
+                if let Err(what) = sound(&ed) {
+                    panic!("{what} after {}", typed.join(" "));
+                }
+            }
+        }
+    }
+
+    fn sound(ed: &Editor) -> Result<(), String> {
+        let lines = ed.headlines();
+        let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_string()) };
+        check(!lines.is_empty(), "no headline")?;
+        check(
+            lines[0].level == 0,
+            "the first headline is not on the top level",
+        )?;
+        let steps = lines.windows(2).all(|w| w[1].level <= w[0].level + 1);
+        check(steps, "a headline two levels below the one before it")?;
+        check(
+            lines.iter().all(|h| h.text.len() <= MAX_TEXT_CHARS),
+            "a text too long",
+        )?;
+        let shows = |i: usize| {
+            let mut up = ed.parent(i);
+            while let Some(p) = up {
+                if !lines[p].open {
+                    return false;
+                }
+                up = ed.parent(p);
+            }
+            true
+        };
+        check(
+            ed.cur < lines.len() && shows(ed.cur),
+            "the cursor's headline does not show",
+        )?;
+        check(
+            ed.top <= ed.cur && shows(ed.top),
+            "the window starts after the cursor",
+        )?;
+        check(ed.cursor_row() < ed.rows, "the cursor is below the window")?;
+        check(
+            ed.col >= ed.text_col(ed.cur),
+            "the cursor is left of the text",
+        )?;
+        check(
+            ed.pos() <= MAX_TEXT_CHARS,
+            "the cursor is beyond a headline's end",
+        )?;
+        check(
+            ed.col >= ed.left && ed.cursor_col() < ed.cols,
+            "the cursor is beside the window",
+        )?;
+        // Read back, the open word has what `open` says in its bit 0.
+        let back = Editor::from_otl(&ed.to_otl()).map_err(|e| format!("the file: {e}"))?;
+        let plain = |h: &Headline| (h.text.clone(), h.note.clone(), h.level, h.open, h.marked);
+        let same = back
+            .headlines()
+            .iter()
+            .map(plain)
+            .eq(lines.iter().map(plain));
+        check(same, "the file reads back as another outline")
+    }
+
+    /// SKPlus drops the marks of a file it loads unless they are showing at the
+    /// save; otled writes them back as read (about_skplus/otled_differences.md).
+    #[test]
+    fn marks_survive_a_save() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/skplus_features.OTL");
+        let bytes = fs::read(fixture).unwrap();
+        let ed = Editor::from_otl(&bytes).unwrap();
+        assert_eq!(ed.headlines().iter().filter(|h| h.marked).count(), 2);
+        // The cursor's bit is on the first headline in the fixture, as after a load,
+        // so the file comes back whole: marks, the note, bit 40h, the open word FFFD
+        // and the text ended by 05h.
+        assert_eq!(ed.to_otl(), bytes);
+    }
+
+    /// An outline without headlines: nothing to draw, and every command is idle.
+    #[test]
+    fn an_outline_without_headlines() {
+        let file = [0x1a, 0x93, 0x1a, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x1a];
+        let mut ed = Editor::from_otl(&file).unwrap();
+        for key in [
+            "down", "up", "pgdn", "pgup", "c-pgdn", "c-pgup", "kp+", "kp-", "c-kp+",
+        ] {
+            assert_eq!(ed.key(Key::parse(key).unwrap()), Outcome::Done, "{key}");
+        }
+        assert!(ed.window().is_empty());
+        assert_eq!(ed.line_and_level(), None);
+        assert_eq!((ed.cursor_row(), ed.cursor_col()), (0, 0));
+        assert_eq!(ed.to_otl(), file);
+        assert_eq!(ed.key(Key::parse("f2").unwrap()), Outcome::Save);
+    }
+
+    /// An editor on the outline of a recorded case.
+    fn editor(case: &str) -> Editor {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/cases")
+            .join(case)
+            .join("in.OTL");
+        Editor::from_otl(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Give the editor keys by name, and `text:...` to type; what each led to.
+    fn keys(ed: &mut Editor, keys: &str) -> Vec<Outcome> {
+        let mut outcomes = Vec::new();
+        for token in keys.split_whitespace() {
+            match token.strip_prefix("text:") {
+                Some(text) => {
+                    for c in text.chars() {
+                        outcomes.push(ed.key(Key::new(Base::Char(c), false, false, false)));
+                    }
+                }
+                None => outcomes.push(ed.key(Key::parse(token).unwrap())),
+            }
+        }
+        outcomes
+    }
+
+    /// Where otled departs from SKPlus at the most a headline can hold
+    /// (about_skplus/otled_differences.md); the cases are in DIFFERENT_ON_PURPOSE.
+    #[test]
+    fn at_the_limit() {
+        // A headline of 252 characters takes two more, at its start as at its end.
+        // SKPlus takes a third at the start, and drops the last x at its next load.
+        let mut ed = editor("type-limit-insert");
+        assert_eq!(
+            keys(&mut ed, "text:abc"),
+            [Outcome::Done, Outcome::Done, Outcome::Full]
+        );
+        assert_eq!(ed.headlines()[0].text.len(), MAX_TEXT_CHARS);
+        assert!(ed.headlines()[0].text.starts_with(b"abxxx"));
+        assert_eq!(ed.cursor_col(), TEXT_COL + 2);
+
+        // A full headline takes none.
+        let mut ed = editor("type-limit-full-insert");
+        assert_eq!(keys(&mut ed, "down text:a"), [Outcome::Done, Outcome::Full]);
+        assert_eq!(ed.headlines()[1].text, [b'y'; MAX_TEXT_CHARS]);
+
+        // At the end of a full headline nothing more is shown, where SKPlus shows
+        // the last character it refused.
+        let mut ed = editor("type-limit-append");
+        let outcomes = keys(&mut ed, "end text:abcdef");
+        assert!(outcomes[3..].iter().all(|o| *o == Outcome::Full));
+        assert_eq!(outcomes.len(), 7);
+        assert!(ed.window()[0].text.ends_with("xxab"));
+
+        // The same at the farthest place the cursor goes in a short headline.
+        let mut ed = editor("char-right-260-type");
+        keys(&mut ed, "down");
+        for _ in 0..260 {
+            keys(&mut ed, "right");
+        }
+        assert_eq!(keys(&mut ed, "text:Z"), [Outcome::Full]);
+        assert_eq!(ed.headlines()[1].text, b"short");
+        assert_eq!(ed.window()[1].text, "");
+        assert!(!ed.changed());
+    }
+
+    /// Sideways the window is back at the outline's left edge as soon as the
+    /// cursor's column shows there. SKPlus's stays away: after `home` here it
+    /// shows "p one" for "top one" (about_skplus/otled_differences.md).
+    #[test]
+    fn the_window_comes_back() {
+        let mut ed = editor("wide-end-home");
+        keys(&mut ed, "down down end");
+        assert_eq!(ed.window()[0].text, "");
+        keys(&mut ed, "home");
+        assert_eq!(ed.window()[0].text, "   top one");
+        assert_eq!((ed.cursor_row(), ed.cursor_col()), (2, TEXT_COL + 4));
+        // Going left a column at a time, it stays until the cursor's column shows
+        // in a window that has not moved: the last column but one.
+        keys(&mut ed, "end");
+        while ed.window()[0].text.is_empty() {
+            keys(&mut ed, "left");
+        }
+        assert_eq!(ed.window()[0].text, "   top one");
+        assert_eq!(ed.cursor_col(), SKPLUS_COLS - 2);
+        // And one column to the right moves it by one again.
+        keys(&mut ed, "right");
+        assert_eq!(ed.window()[0].text, "  top one");
+        assert_eq!(ed.cursor_col(), SKPLUS_COLS - 2);
+    }
+
+    #[test]
+    fn typed_characters_become_code_page_437() {
+        assert_eq!(cp437_byte('a'), Some(b'a'));
+        assert_eq!(cp437_byte('~'), Some(b'~'));
+        assert_eq!(cp437_byte('é'), Some(0x82));
+        assert_eq!(cp437_byte('█'), Some(0xdb));
+        assert_eq!(cp437_byte('►'), Some(0x10));
+        // What a paste brings in place of the plain marks.
+        assert_eq!(cp437_byte('’'), Some(b'\''));
+        assert_eq!(cp437_byte('“'), Some(b'"'));
+        assert_eq!(cp437_byte('—'), Some(b'-'));
+        // Not in the code page: refused, and the headline is as it was.
+        assert_eq!(cp437_byte('€'), None);
+        assert_eq!(cp437_byte('\t'), None);
+        let mut ed = editor("type-insert");
+        assert_eq!(
+            keys(&mut ed, "text:é€"),
+            [Outcome::Done, Outcome::NoSuchChar('€')]
+        );
+        assert!(ed.headlines()[0].text.starts_with(&[0x82, b'a', b'l']));
+        assert!(ed.window()[0].text.starts_with("  ▌éalpha"));
+        // Every character the screen can show can be typed, and comes back the same.
+        for b in 0x10..=0xffu8 {
+            assert_eq!(cp437_byte(screen_char(b)), Some(b), "{b:02x}");
+        }
+    }
+
+    /// Keys beyond the recordings: the keypad's characters are typed, and the
+    /// two-key commands take their second key with or without Ctrl.
+    #[test]
+    fn keys_that_no_recording_has() {
+        let mut ed = editor("type-insert");
+        keys(&mut ed, "kp7 kp* kp.");
+        assert!(ed.headlines()[0].text.starts_with(b"7*.alpha"));
+        let mut ed = editor("tab-mid");
+        keys(&mut ed, "down right right right c-i c-q c-s");
+        assert_eq!(ed.headlines()[1].text, b"sho   rt");
+        assert_eq!(ed.cursor_col(), 5);
+        assert_eq!(
+            keys(&mut ed, "c-q c-d c-v text:Z"),
+            [Outcome::Prefix, Outcome::Done, Outcome::Done, Outcome::Done]
+        );
+        assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
+        assert!(ed.overwrite());
+    }
+
+    /// The keys otled adds for a keyboard without a keypad do what the keypad's do.
+    #[test]
+    fn the_keys_without_a_keypad() {
+        let case =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases/view-close-all/in.OTL");
+        let bytes = fs::read(case).unwrap();
+        for (keypad, other) in [
+            ("kp-", "a--"),
+            ("c-kp-", "ca--"),
+            ("c-kp- kp+", "ca-- a-="),
+            ("c-kp- c-kp+", "ca-- ca-="),
+        ] {
+            let run = |keys: &str| {
+                let mut ed = Editor::from_otl(&bytes).unwrap();
+                for key in keys.split_whitespace() {
+                    assert_eq!(ed.key(Key::parse(key).unwrap()), Outcome::Done, "{key}");
+                }
+                ed.to_otl()
+            };
+            assert_eq!(run(keypad), run(other), "{keypad} and {other}");
+            assert_ne!(run(keypad), bytes, "{keypad} changes the outline");
+        }
+    }
+
+    /// Recordings that otled must NOT replay the same, each for a difference listed
+    /// in about_skplus/otled_differences.md, with what the replay is to differ in:
+    /// that and nothing else (named as `replay` names it, in its order). They are
+    /// kept as the record of what SKPlus does; `at_the_limit` and
+    /// `the_window_comes_back` say what otled does instead.
+    const DIFFERENT_ON_PURPOSE: [(&str, &[&str]); 24] = [
+        // SKPlus takes a 255th character, which its own loader then drops.
+        ("type-limit-insert", &["file", "rows", "cursor"]),
+        (
+            "type-limit-full-insert",
+            &["file", "rows", "changed", "cursor"],
+        ),
+        // SKPlus shows a character it has refused, where the cursor can go no further.
+        ("type-limit-append", &["rows"]),
+        ("char-right-260-type", &["rows"]),
+        // SKPlus's question takes only Y or N; here esc is a No, as at otled's own.
+        (
+            "delete-headline-closed-other-key",
+            &["file", "rows", "cursor"],
+        ),
+        // SKPlus shows its dot for a changed outline after commands that changed
+        // nothing; otled does not. del at the end of the text or beyond it:
+        ("delete-char-at-end", &["changed"]),
+        ("col-past-end-delete", &["changed"]),
+        ("no-join-on-del", &["changed"]),
+        ("no-join-on-del-wordstar", &["changed"]),
+        // bksp beyond the end, which only moves the cursor:
+        ("col-past-end-delete-before", &["changed"]),
+        // a space or a tab at the end, which is not kept:
+        ("trail-type", &["changed"]),
+        ("trail-type-home-end", &["changed"]),
+        ("trail-type-leave-and-back", &["changed"]),
+        ("tab-at-end", &["changed"]),
+        // c-q l with nothing to take back:
+        ("undo-nothing", &["changed"]),
+        ("undo-after-save", &["changed"]),
+        // bksp between two headlines that are too long to join:
+        ("join-before-254", &["changed"]),
+        ("join-before-255", &["changed"]),
+        ("join-before-256", &["changed"]),
+        ("join-before-too-long", &["changed"]),
+        // and a No at "Delete hidden headlines (Y/N)?".
+        ("delete-headline-closed-no", &["changed"]),
+        // SKPlus's window, once it has moved sideways, stays a column or more
+        // away from the outline's left edge; otled's comes back.
+        ("wide-end-home", &["rows", "cursor"]),
+        ("wide-end-up-home", &["rows", "cursor"]),
+        ("wide-end-file-start", &["rows", "cursor"]),
+    ];
+
+    /// Every recording of SKPlus under testdata/cases, replayed: the same keys must
+    /// leave the same file and the same window.
+    #[test]
+    fn recorded_cases_replay() {
+        let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases");
+        let mut dirs: Vec<_> = fs::read_dir(&cases)
+            .expect("testdata/cases")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        assert!(!dirs.is_empty());
+        let mut failed = Vec::new();
+        for dir in &dirs {
+            let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            let wrong = std::panic::catch_unwind(|| replay(dir))
+                .unwrap_or_else(|_| vec!["panicked".to_string()]);
+            let parts: Vec<&str> = wrong.iter().map(|w| w.split(':').next().unwrap()).collect();
+            let on_purpose = DIFFERENT_ON_PURPOSE.iter().find(|(case, _)| *case == name);
+            let want: &[&str] = on_purpose.map_or(&[], |(_, parts)| parts);
+            if parts != want {
+                failed.push(format!(
+                    "{name}: to differ in {want:?}: {}",
+                    wrong.join("; ")
+                ));
+            }
+        }
+        for (name, _) in DIFFERENT_ON_PURPOSE {
+            assert!(cases.join(name).is_dir(), "{name}: no such case");
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of {} cases differ from SKPlus:\n{}",
+            failed.len(),
+            dirs.len(),
+            failed.join("\n")
+        );
+    }
+}

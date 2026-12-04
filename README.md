@@ -11,7 +11,7 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 - Watch: `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` (default `~/SKPLUS`; needs `inotifywait`, `diff`, `awk`).
 - Round-trip: `make roundtrip` reads, re-writes and compares every `.OTL` under `~/SKPLUS` (or `$OTL_SRC_RO_DIR`); it writes only under `target/`.
 - Hygiene: `make check` (fmt + clippy + test). All targets: `make help`.
-- Key test: `cargo run --release --bin otled -- --keytest` asks for the SKPlus outliner's keys one at a time and says how each arrived. `otled` is the editor to come; it needs a terminal with the kitty keyboard protocol (WezTerm with `enable_kitty_keyboard = true`).
+- Editor: `cargo run --release --bin otled -- FILE.OTL`. So far it moves through the outline, opens and closes headlines (`kp+`, `kp-`, `c-kp+`, `c-kp-`, or `a-=`, `a--`, `ca-=`, `ca--` without a keypad), edits the text inside a headline, and makes, cuts, joins, deletes, promotes, demotes and moves headlines, all with SKPlus's keys; it saves on `f2` and leaves on `esc`. Notes, blocks and search are not built yet. It needs a terminal with the kitty keyboard protocol (WezTerm with `enable_kitty_keyboard = true`); `otled --keytest` asks for the SKPlus outliner's keys one at a time and says how each arrived.
 
 # File format
 
@@ -19,6 +19,10 @@ Provide comprehension of the file format (extension .OTL) used by the (circa 198
 evidence for each part: SideKick Plus's own load and save code, the files
 under `~/SKPLUS`, and test files run through the real program.
 `testdata/skplus_features.OTL` is one of those test files.
+
+`about_skplus/outliner_behavior.md` says what the outliner does where the
+handbook does not, and `about_skplus/otled_differences.md` where `otled`
+departs from it on purpose.
 
 To ask SideKick Plus itself, after `tools/skplus-setup.sh` (once):
 
@@ -28,7 +32,8 @@ To ask SideKick Plus itself, after `tools/skplus-setup.sh` (once):
 - `tools/skplus-record.sh CASE INPUT.OTL KEY...` records such a run under
   `testdata/cases/` as a test case the editor must replay: the saved file,
   and the screen as text.
-- `tools/skplus-cases.py` lists the runs the format document rests on.
+- `tools/skplus-cases.py` lists the runs the format document and the recorded
+  cases rest on.
 - `tools/skdis.py` disassembles the outliner's code.
 
 # Storytime

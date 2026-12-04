@@ -1,26 +1,39 @@
 //! otled: an editor for .OTL files that works as the SideKick Plus outliner does.
-//! So far only its key test exists.
+//! So far it shows an outline, moves through it, and opens and closes headlines.
 
+mod app;
+mod file;
 mod keytest;
 mod term;
 
+const USAGE: &str = "\
+Usage: otled [--indent N] FILE.OTL
+       otled --keytest
+
+  --indent N   columns each level is indented by (0 to 8; SKPlus starts at 2)
+  --keytest    ask for SKPlus's keys one at a time and say how each arrived";
+
+fn fail(why: &str) -> ! {
+    eprintln!("otled: {why}");
+    std::process::exit(1);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
         ["--keytest"] => match keytest::run() {
             Ok(true) => {}
             Ok(false) => std::process::exit(1),
-            Err(why) => {
-                eprintln!("otled: {why}");
-                std::process::exit(1);
-            }
+            Err(why) => fail(&why),
         },
-        [file] if !file.starts_with('-') => {
-            eprintln!("otled: the editor is not built yet; only --keytest works so far");
-            std::process::exit(2);
-        }
+        ["--indent", n, file] if !file.starts_with('-') => match n.parse::<usize>() {
+            Ok(indent) if indent <= 8 => app::run(file, indent).unwrap_or_else(|why| fail(&why)),
+            _ => fail("--indent takes a number from 0 to 8"),
+        },
+        [file] if !file.starts_with('-') => app::run(file, 2).unwrap_or_else(|why| fail(&why)),
         _ => {
-            eprintln!("Usage: otled FILE.OTL\n       otled --keytest");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     }

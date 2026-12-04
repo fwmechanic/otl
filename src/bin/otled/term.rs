@@ -10,15 +10,20 @@ use std::io;
 
 /// The terminal while the program has it. Dropping it gives the terminal back as it
 /// was, also when the program panics.
-pub struct Session;
+pub struct Session {
+    /// The program draws on the terminal's second screen, and what was on the first
+    /// comes back when it ends.
+    own_screen: bool,
+}
 
 impl Session {
     /// Take the terminal: raw mode, and every key reported as a code. SKPlus's keys
     /// need that much of the protocol; at its mildest setting the keypad's + is
     /// still a plain "+". An error says why the terminal will not do.
-    pub fn start() -> Result<Session, String> {
+    pub fn start(own_screen: bool) -> Result<Session, String> {
         terminal::enable_raw_mode().map_err(|e| format!("cannot take the terminal: {e}"))?;
-        let session = Session; // from here on a failure gives the terminal back
+        // From here on a failure gives the terminal back.
+        let mut session = Session { own_screen: false };
         match terminal::supports_keyboard_enhancement() {
             Ok(true) => {}
             _ => {
@@ -31,8 +36,17 @@ impl Session {
                 );
             }
         }
+        // The second screen first: a terminal keeps the keyboard's setting per screen.
+        if own_screen {
+            execute!(io::stdout(), terminal::EnterAlternateScreen)
+                .map_err(|e| format!("cannot take the screen: {e}"))?;
+            session.own_screen = true;
+        }
+        // With every key a code, a shifted key arrives as the key and Shift; the
+        // alternate keys add the character the two make ("1" and Shift: "!").
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
         execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))
             .map_err(|e| format!("cannot set up the keyboard: {e}"))?;
         Ok(session)
@@ -42,6 +56,13 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        if self.own_screen {
+            let _ = execute!(
+                io::stdout(),
+                terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -55,7 +76,7 @@ pub fn key_of(ev: &KeyEvent) -> Option<Key> {
     let keypad = ev.state.contains(KeyEventState::KEYPAD);
     let base = match ev.code {
         KeyCode::Char(c) if keypad => Base::Keypad(c),
-        KeyCode::Char(c) => Base::Char(c),
+        KeyCode::Char(c) => Base::Char(typed(c, ev)),
         KeyCode::Enter if keypad => Base::KeypadEnter,
         KeyCode::Enter => Base::Enter,
         KeyCode::Tab | KeyCode::BackTab => Base::Tab,
@@ -81,6 +102,20 @@ pub fn key_of(ev: &KeyEvent) -> Option<Key> {
         ev.modifiers.contains(KeyModifiers::ALT),
         shift,
     ))
+}
+
+/// The character a key types. The terminal reports a letter key as its small
+/// letter and says apart whether Shift is held or Caps Lock is on. (Where it also
+/// sends the shifted character, crossterm has put that in and taken Shift out.)
+fn typed(c: char, ev: &KeyEvent) -> char {
+    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+    let caps = ev.state.contains(KeyEventState::CAPS_LOCK);
+    match (shift, caps) {
+        (true, false) if c.is_lowercase() => c.to_uppercase().next().unwrap_or(c),
+        (false, true) if c.is_lowercase() => c.to_uppercase().next().unwrap_or(c),
+        (false, true) if c.is_uppercase() => c.to_lowercase().next().unwrap_or(c),
+        _ => c,
+    }
 }
 
 #[cfg(test)]

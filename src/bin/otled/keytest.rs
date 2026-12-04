@@ -60,7 +60,7 @@ fn say(text: &str) -> io::Result<()> {
 
 /// Run the test. `Ok(true)` if every key arrived as expected.
 pub fn run() -> Result<bool, String> {
-    let session = Session::start()?;
+    let session = Session::start(false)?;
     let result = ask_all().map_err(|e| e.to_string());
     drop(session);
     let (wrong, skipped) = result?;
