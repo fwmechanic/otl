@@ -11,11 +11,26 @@ use crate::format::{
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
 use crate::key::{Base, Key, KeyGroup};
+use crate::lost::Lost;
 use crate::note::{self, History, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use crate::search;
 use crate::url::{self, is_url, urls_in_note};
 use std::io;
 use std::ops::Range;
+
+/// Where a headline went that was brought back (`Editor::bring_back`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Back {
+    /// After the headline with this text, which was before it under the same
+    /// headline.
+    After(Vec<u8>),
+    /// As the first under the headline with this text, which it was under.
+    Under(Vec<u8>),
+    /// At the outline's start, where it was.
+    AtStart,
+    /// After the cursor's headline: the outline no longer has its place.
+    AfterCursor,
+}
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +317,9 @@ pub enum Outcome {
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
     /// `Editor::urls`.
     Url,
+    /// `a-h`: list what the saves took away; `Editor::bring_back` puts one of
+    /// them back.
+    Lost,
     /// `c-d` or `c-q t`: type the time and date at the cursor: give
     /// `Editor::date` the text, which the host's clock has.
     Date,
@@ -442,6 +460,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "File",
         commands: &[
             ("F2, c-k d", "Save Outline to File"),
+            ("a-h", "Bring back what a save took away"),
             ("esc", "Leave, saving a changed outline"),
             ("c-k q", "Leave without saving"),
             ("F1", "This list of keys"),
@@ -1057,6 +1076,72 @@ impl Editor {
         Outcome::Done
     }
 
+    /// Bring back a headline that a save took away, with those below it that
+    /// went with it and their notes. It only adds: nothing in the outline is
+    /// changed or removed. It goes where it was, as far as the outline still
+    /// has that place: after the nearest headline that was before it under
+    /// the same headline, or else as the first under that headline. If the
+    /// outline has neither, it goes after the cursor's headline and all under
+    /// it. The cursor goes to it. Not while a note's window, a box or a
+    /// question is open.
+    pub fn bring_back(&mut self, lost: &Lost) -> Option<Back> {
+        let busy = self.notice.is_some() || self.prompt.is_some() || self.note.is_some();
+        if busy || lost.lines.is_empty() {
+            return None;
+        }
+        let (at, level, back) = self.place_of(lost);
+        let was = lost.lines[0].level;
+        let mut lines = lost.lines.clone();
+        for h in &mut lines {
+            h.level = level + h.level.saturating_sub(was);
+            h.marked = false;
+            h.note_history = History::default();
+        }
+        if let Some(previous) = self.previous.as_mut().filter(|p| **p >= at) {
+            *previous += lines.len();
+        }
+        if self.top >= at && !self.lines.is_empty() {
+            self.top += lines.len();
+        }
+        self.lines.splice(at..at, lines);
+        self.prefix = None;
+        self.make_final();
+        self.changed = true;
+        self.jump_to(at);
+        Some(back)
+    }
+
+    /// Where a headline that is brought back goes: the place in the list of
+    /// headlines, its level there, and what the place is.
+    fn place_of(&self, lost: &Lost) -> (usize, usize, Back) {
+        // The headlines that may be the one it was under: each with where
+        // those under it are, and their level. At the top level, the outline.
+        let homes: Vec<(usize, usize, usize)> = match &lost.under {
+            None => vec![(0, self.lines.len(), 0)],
+            Some(text) => (0..self.lines.len())
+                .filter(|&p| !text.is_empty() && self.lines[p].text == *text)
+                .map(|p| (p + 1, self.subtree_end(p), self.lines[p].level + 1))
+                .collect(),
+        };
+        for &(from, to, level) in &homes {
+            for text in lost.after.iter().filter(|text| !text.is_empty()) {
+                let is = |i: &usize| self.lines[*i].level == level && self.lines[*i].text == *text;
+                if let Some(before) = (from..to).find(is) {
+                    return (self.subtree_end(before), level, Back::After(text.clone()));
+                }
+            }
+        }
+        match (&lost.under, homes.first()) {
+            (Some(text), Some(&(from, _, level))) => (from, level, Back::Under(text.clone())),
+            (None, _) if lost.after.is_empty() => (0, 0, Back::AtStart),
+            _ if self.lines.is_empty() => (0, 0, Back::AfterCursor),
+            _ => {
+                let level = self.lines[self.cur].level;
+                (self.subtree_end(self.cur), level, Back::AfterCursor)
+            }
+        }
+    }
+
     /// A pasted URL goes to the end of the note of the cursor's headline, on a
     /// line of its own, or on several if it is longer than a line (`url::cut`).
     /// For the answer Y to the question the program asks when a URL is pasted
@@ -1441,6 +1526,8 @@ impl Editor {
             Base::Char('v') if ctrl => return Outcome::Paste,
             // Nor has it anything to open a URL with.
             Base::Char('u') if alt => return Outcome::Url,
+            // Nor versions that its saves have replaced.
+            Base::Char('h') if alt => return Outcome::Lost,
             // *Insert Time & Date at Cursor*, which SKPlus has on `c-q t` only.
             Base::Char('d') if ctrl => return Outcome::Date,
             Base::Char('k' | 'q') if ctrl => {
@@ -4061,6 +4148,151 @@ mod tests {
         assert!(ed.changed()); // by the x typed at the start only
         assert_eq!(ed.headlines().len(), 1);
         assert_eq!(ed.headlines()[0].text, b"x");
+    }
+
+    /// A headline that a save took away comes back where it was, as far as
+    /// the outline still has the place, and else after the cursor's headline.
+    #[test]
+    fn a_lost_headline_comes_back_where_it_was() {
+        use crate::lost::taken_away;
+        let shape = |ed: &Editor| -> Vec<String> {
+            let line = |h: &Headline| {
+                let text = String::from_utf8(h.text.clone()).unwrap();
+                format!("{}{text}", "  ".repeat(h.level))
+            };
+            ed.headlines().iter().map(line).collect()
+        };
+        // A top; B kid; C deep; C2 deep; D kid; D2 kid; E top; ...
+        let whole = editor("block-copy");
+        assert_eq!(
+            shape(&whole)[..7],
+            [
+                "A top",
+                "  B kid",
+                "    C deep",
+                "    C2 deep",
+                "  D kid",
+                "  D2 kid",
+                "E top"
+            ]
+        );
+        let old = whole.headlines().to_vec();
+        // A save took B kid away with the two under it.
+        let mut ed = editor("block-copy");
+        keys(&mut ed, "down kp- c-y y");
+        let lost = taken_away(&old, ed.headlines(), "then");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(
+            (lost[0].below(), lost[0].under.as_deref()),
+            (2, Some(&b"A top"[..]))
+        );
+        ed.set_changed(false);
+        keys(&mut ed, "c-pgdn");
+        // It was the first under A top: there it goes, and the cursor to it.
+        assert_eq!(
+            ed.bring_back(&lost[0]),
+            Some(Back::Under(b"A top".to_vec()))
+        );
+        assert_eq!(shape(&ed), shape(&whole));
+        assert_eq!(ed.line_and_level(), Some((2, 2)));
+        assert!(ed.changed());
+        assert!(sound(&ed).is_ok());
+        // Again: it only adds, also what is there already.
+        assert_eq!(
+            ed.bring_back(&lost[0]),
+            Some(Back::Under(b"A top".to_vec()))
+        );
+        assert_eq!(
+            shape(&ed)[1..5],
+            ["  B kid", "    C deep", "    C2 deep", "  B kid"]
+        );
+        // D2 kid goes after D kid and all under it, the nearest before it that
+        // is still there.
+        let mut ed = editor("block-copy");
+        keys(&mut ed, "down down down down down c-y");
+        let lost = taken_away(&old, ed.headlines(), "then");
+        assert_eq!(lost[0].after, [b"D kid".to_vec(), b"B kid".to_vec()]);
+        keys(&mut ed, "c-pgup");
+        assert_eq!(
+            ed.bring_back(&lost[0]),
+            Some(Back::After(b"D kid".to_vec()))
+        );
+        assert_eq!(shape(&ed), shape(&whole));
+        assert_eq!(ed.line_and_level(), Some((6, 2)));
+        // Without D kid it goes after B kid, and all under that.
+        keys(&mut ed, "up c-y down");
+        assert_eq!(
+            shape(&ed)[1..6],
+            ["  B kid", "    C deep", "    C2 deep", "  D2 kid", "E top"]
+        );
+        assert_eq!(
+            ed.bring_back(&lost[0]),
+            Some(Back::After(b"B kid".to_vec()))
+        );
+        assert_eq!(
+            shape(&ed)[1..6],
+            [
+                "  B kid",
+                "    C deep",
+                "    C2 deep",
+                "  D2 kid",
+                "  D2 kid"
+            ]
+        );
+        // The first headline of all goes to the outline's start.
+        let mut ed = editor("block-copy");
+        keys(&mut ed, "c-kp- c-y y c-kp+");
+        let lost = taken_away(&old, ed.headlines(), "then");
+        assert_eq!((lost.len(), lost[0].below()), (1, 5));
+        keys(&mut ed, "c-pgdn");
+        assert_eq!(ed.bring_back(&lost[0]), Some(Back::AtStart));
+        assert_eq!(shape(&ed), shape(&whole));
+        assert_eq!(ed.line_and_level(), Some((1, 1)));
+        // What it was under is gone, and so is what was before it: it goes
+        // after the cursor's headline and all under that, at that level.
+        let mut ed = editor("block-copy");
+        keys(&mut ed, "down down c-y");
+        let deep = taken_away(&old, ed.headlines(), "then");
+        assert_eq!(deep[0].under.as_deref(), Some(&b"B kid"[..]));
+        keys(&mut ed, "up c-y up");
+        assert_eq!(shape(&ed)[..3], ["A top", "  C2 deep", "  D kid"]);
+        assert_eq!(ed.bring_back(&deep[0]), Some(Back::AfterCursor));
+        assert_eq!(shape(&ed)[2..6], ["  D kid", "  D2 kid", "C deep", "E top"]);
+        assert_eq!(ed.line_and_level(), Some((5, 1)));
+        assert!(sound(&ed).is_ok());
+        // Under a closed headline: that one is opened, so that it shows.
+        let mut ed = editor("block-copy");
+        keys(&mut ed, "down down c-y up kp- c-pgdn");
+        assert_eq!(
+            ed.bring_back(&deep[0]),
+            Some(Back::Under(b"B kid".to_vec()))
+        );
+        assert_eq!(shape(&ed), shape(&whole));
+        assert_eq!(ed.line_and_level(), Some((3, 3)));
+        // A note that lost a line: the headline as it was goes after itself.
+        let mut ed = editor("enter-noted");
+        let old = ed.headlines().to_vec();
+        let noted = old.iter().position(|h| h.note.is_some()).unwrap();
+        keys(&mut ed, "c-pgup");
+        for _ in 0..noted {
+            keys(&mut ed, "down");
+        }
+        keys(&mut ed, "f9 c-y esc");
+        let lost = taken_away(&old, ed.headlines(), "then");
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].note_only);
+        let before = ed.headlines().len();
+        assert!(matches!(ed.bring_back(&lost[0]), Some(Back::After(_))));
+        assert_eq!(ed.headlines().len(), before + 1);
+        let back = ed.current().unwrap();
+        assert_eq!(
+            (&back.text, &back.note),
+            (&old[noted].text, &old[noted].note)
+        );
+        assert!(sound(&ed).is_ok());
+        // Not while a note's window is open.
+        keys(&mut ed, "f9");
+        assert_eq!(ed.bring_back(&lost[0]), None);
     }
 
     /// The time and date: the keys ask the program for them, and `Editor::date`

@@ -4,9 +4,10 @@ use crate::file::OutlineFile;
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
+use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
-    screen_char, Editor, NotPasted, Outcome, Pasted, Prompt, MARK_CLOSED, MARK_NOTE,
+    screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Prompt, MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
 use otl::url::{self, is_url};
@@ -57,6 +58,101 @@ const OPTIONS_KEYS: &str = "Search Options: up, down; enter changes, esc goes ba
 
 /// What the status line says while the list of a note's URLs is up.
 const URL_LIST_KEYS: &str = "URLs: up, down; enter opens, c-c copies, esc goes back";
+
+/// What the status line says while the list of what the saves took away is up.
+const LOST_KEYS: &str = "enter brings back, esc goes back";
+
+/// What the saves took away, listed in the outline's place (`a-h`).
+struct LostList {
+    rows: Vec<Lost>,
+    chosen: usize,
+    /// For each row: the outline has a headline with its text again (and, for
+    /// a note that lost lines, with that note).
+    again: Vec<bool>,
+    /// A text to find is being typed (`c-q f`).
+    typing: Option<String>,
+    /// The text that was last looked for, for `c-l`.
+    find: String,
+    /// `c-q` was pressed, and its second key is to come.
+    prefix: bool,
+}
+
+impl LostList {
+    /// Go to the first row at `from` or after it that has the text looked
+    /// for; say whether there is one.
+    fn go_to_next(&mut self, from: usize, options: &search::Options) -> bool {
+        let text = otl::format::encode_str(&self.find, otl::format::ENCODINGS[0]);
+        let rows = self.rows.iter().enumerate().skip(from);
+        let found = rows
+            .filter(|(_, row)| row.has(&text, options))
+            .map(|(n, _)| n);
+        let found = { found }.next();
+        self.chosen = found.unwrap_or(self.chosen);
+        found.is_some()
+    }
+}
+
+/// The rows of the list of what the saves took away, as text: when the save
+/// was (`20261205_1402`, the date and the time to the minute), the headline's
+/// text, what went with it, and what it was under. The text has the room that
+/// the rest leaves, and at least 10 columns.
+fn lost_rows(rows: &[Lost], width: usize) -> Vec<String> {
+    let text = |text: &[u8]| -> String { text.iter().map(|&b| screen_char(b)).collect() };
+    let when = |row: &Lost| -> String {
+        // Of a kept version's name, the seconds are left out.
+        let stamped = row.when.len() >= 15 && row.when.as_bytes()[8] == b'_';
+        row.when
+            .chars()
+            .take(if stamped { 13 } else { 20 })
+            .collect()
+    };
+    let with = |row: &Lost| -> String {
+        let notes = match row.notes() {
+            1 => "1 note".to_string(),
+            notes => format!("{notes} notes"),
+        };
+        match (row.note_only, row.below(), row.notes()) {
+            (true, ..) => "old note".to_string(),
+            (false, 0, 0) => String::new(),
+            (false, 0, _) => "note".to_string(),
+            (false, below, 0) => format!("and {below} below"),
+            (false, below, _) => format!("and {below} below, {notes}"),
+        }
+    };
+    let under = |row: &Lost| match &row.under {
+        Some(parent) => format!("under: {}", text(parent)),
+        None => "top level".to_string(),
+    };
+    let widest = |of: &dyn Fn(&Lost) -> usize| rows.iter().map(of).max().unwrap_or(0);
+    let len = |s: String| s.chars().count();
+    let when_width = widest(&|row| len(when(row)));
+    let with_width = widest(&|row| len(with(row)));
+    let under_width = widest(&|row| len(under(row))).min(24);
+    let rest = 2 + when_width + 3 + 3 + with_width + 3 + under_width;
+    let text_width = widest(&|row| row.lines[0].text.len())
+        .min(width.saturating_sub(rest))
+        .max(10);
+    let row = |row: &Lost| {
+        let said: String = text(&row.lines[0].text).chars().take(text_width).collect();
+        let line = format!(
+            "  {:when_width$}   {said:text_width$}   {:with_width$}   {}",
+            when(row),
+            with(row),
+            under(row)
+        );
+        line.trim_end().to_string()
+    };
+    rows.iter().map(row).collect()
+}
+
+/// A headline's text for the status line: its start, if it is long.
+fn named(text: &[u8]) -> String {
+    let shown: String = text.iter().take(40).map(|&b| screen_char(b)).collect();
+    match text.len() > 40 {
+        true => format!("{}...", shown.trim_end()),
+        false => shown,
+    }
+}
 
 /// What a URL is handed to, to be opened.
 type Opener = Box<dyn FnMut(&str) -> io::Result<()>>;
@@ -165,6 +261,10 @@ const BAR_STRENGTH: f32 = 0.22;
 const BLOCK_STRENGTH: f32 = 0.12;
 const BAR_IN_BLOCK_STRENGTH: f32 = 0.34;
 const RULE_STRENGTH: f32 = 0.5;
+/// How far the text of a paler row is from the terminal's text toward its
+/// background.
+const PALE_STRENGTH: f32 = 0.5;
+
 /// The color that is `share` of the way from one color to another.
 fn between(from: Rgb, to: Rgb, share: f32) -> Color {
     let part = |from: u8, to: u8| {
@@ -203,6 +303,9 @@ struct Look {
     asked_in_note: Style,
     /// The title of a group in the list of keys.
     title: Style,
+    /// A row of the list of what the saves took away whose text the outline
+    /// has again.
+    pale: Style,
 }
 
 impl Look {
@@ -253,6 +356,12 @@ impl Look {
             },
             asked_in_note: reversed,
             title: Style::new().add_modifier(Modifier::BOLD),
+            pale: match colors {
+                Some(Colors { text, background }) => {
+                    Style::new().fg(between(text, background, PALE_STRENGTH))
+                }
+                None => Style::new().add_modifier(Modifier::DIM),
+            },
         }
     }
 }
@@ -365,6 +474,10 @@ pub struct App {
     /// The URLs of a note, listed in the outline's place for `a-u` to open one
     /// of, and the one chosen.
     urls: Option<(Vec<String>, usize)>,
+    /// What the saves took away, listed in the outline's place for `a-h` to
+    /// bring one back; and how many rows the list had when it was last drawn.
+    lost: Option<LostList>,
+    lost_page: usize,
     /// A URL pasted on a headline, while `Asking::UrlIntoNote` is open.
     pasted_url: Option<String>,
     /// What opens a URL: the desktop, through xdg-open.
@@ -414,6 +527,8 @@ impl App {
             help_pages: 1,
             copied: None,
             urls: None,
+            lost: None,
+            lost_page: 1,
             pasted_url: None,
             // No test ever reaches the desktop: each gives its own opener and
             // its own clipboard.
@@ -466,7 +581,7 @@ impl App {
     /// `c-v` read there. While a question is open or a list is up, it does
     /// nothing. A URL pasted on a headline can go into its note: otled asks.
     fn paste(&mut self, text: &str) {
-        let list = self.help.is_some() || self.urls.is_some();
+        let list = self.help.is_some() || self.urls.is_some() || self.lost.is_some();
         if list || self.asking.is_some() || self.ed.notice().is_some() {
             return;
         }
@@ -599,6 +714,11 @@ impl App {
             }
             return;
         }
+        // While the list of what the saves took away is up, the keys choose a
+        // row, look for a text, and bring the chosen row back.
+        if self.lost.is_some() {
+            return self.lost_key(key);
+        }
         if let Some(asking) = self.asking {
             // S, where the question offers it: as Y, without the query string.
             let query = match asking {
@@ -669,6 +789,7 @@ impl App {
                 Err(why) => self.refuse(format!("Not pasted: {why}")),
             },
             Outcome::Url => self.url(),
+            Outcome::Lost => self.list_lost(),
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
@@ -693,6 +814,110 @@ impl App {
             Outcome::Replaced(1) => self.say("Replaced in 1 place"),
             Outcome::Replaced(places) => self.say(format!("Replaced in {places} places")),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
+        }
+    }
+
+    /// `a-h`: list what the saves took away, the newest save first: each
+    /// headline that is in one version of the file and not in the next, with
+    /// those below it, and each note that lost lines. The versions are the
+    /// ones the saves kept, and the file as it is on disk.
+    fn list_lost(&mut self) {
+        let versions = match self.file.versions() {
+            Ok(versions) => versions,
+            Err(e) => return self.refuse(format!("The kept versions cannot be read: {e}")),
+        };
+        let read = |(name, bytes): (String, Vec<u8>)| {
+            let ed = Editor::from_otl(&bytes).ok()?;
+            Some((name, ed.headlines().to_vec()))
+        };
+        let versions: Vec<_> = versions.into_iter().filter_map(read).collect();
+        let rows = lost::all(&versions);
+        if rows.is_empty() {
+            return self.refuse(match versions.len() {
+                0 | 1 => "No version of this file is kept yet: a save keeps one",
+                _ => "The saves have taken nothing away",
+            });
+        }
+        let now = self.ed.headlines();
+        let again = |row: &Lost| {
+            let was = &row.lines[0];
+            let same = |h: &Headline| h.text == was.text && (!row.note_only || h.note == was.note);
+            now.iter().any(same)
+        };
+        self.lost = Some(LostList {
+            again: rows.iter().map(again).collect(),
+            rows,
+            chosen: 0,
+            typing: None,
+            find: String::new(),
+            prefix: false,
+        });
+    }
+
+    /// A key while the list of what the saves took away is up.
+    fn lost_key(&mut self, key: Key) {
+        let Some(list) = &mut self.lost else { return };
+        self.message.clear();
+        let options = *self.ed.search_options();
+        let plain = !key.ctrl && !key.alt;
+        let ctrl = key.ctrl && !key.alt && !key.shift;
+        // A text to find is typed on the status line.
+        if let Some(text) = &mut list.typing {
+            match key.base {
+                Base::Char(c) if plain => text.push(c),
+                Base::Backspace => drop(text.pop()),
+                Base::Esc => list.typing = None,
+                Base::Enter => {
+                    let text = list.typing.take().unwrap_or_default();
+                    if !text.is_empty() {
+                        list.find = text;
+                        if !list.go_to_next(list.chosen, &options) {
+                            self.refuse("Search string not found");
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if std::mem::take(&mut list.prefix) {
+            if key.base == Base::Char('f') {
+                list.typing = Some(String::new());
+            }
+            return;
+        }
+        let last = list.rows.len() - 1;
+        let page = self.lost_page.max(1);
+        match key.base {
+            Base::Up => list.chosen = list.chosen.saturating_sub(1),
+            Base::Down => list.chosen = (list.chosen + 1).min(last),
+            Base::PageUp => list.chosen = list.chosen.saturating_sub(page),
+            Base::PageDown => list.chosen = (list.chosen + page).min(last),
+            Base::Char('q') if ctrl => list.prefix = true,
+            Base::Char('l') if ctrl => {
+                if list.find.is_empty() || !list.go_to_next(list.chosen + 1, &options) {
+                    self.refuse("Search string not found");
+                }
+            }
+            Base::Esc => self.lost = None,
+            Base::Enter => {
+                let row = list.rows.swap_remove(list.chosen);
+                self.lost = None;
+                match self.ed.bring_back(&row) {
+                    Some(Back::After(text)) => {
+                        self.say(format!("Brought back after {}", named(&text)))
+                    }
+                    Some(Back::Under(text)) => {
+                        self.say(format!("Brought back under {}", named(&text)))
+                    }
+                    Some(Back::AtStart) => self.say("Brought back at the outline's start"),
+                    Some(Back::AfterCursor) => {
+                        self.say("Brought back after the cursor's headline: its old place is gone")
+                    }
+                    None => self.refuse("Not brought back"),
+                }
+            }
+            _ => {}
         }
     }
 
@@ -739,7 +964,10 @@ impl App {
     }
 
     fn save(&mut self, leave: bool) {
-        if self.file.changed_on_disk() {
+        if self.file.is_kept() {
+            // A version that a save kept stays as it was.
+            self.refuse("A kept version is not saved over: c-k q leaves it as it is");
+        } else if self.file.changed_on_disk() {
             self.asking = Some(Asking::Overwrite { leave });
         } else {
             self.write(leave);
@@ -825,7 +1053,35 @@ impl App {
                 })));
             }
         }
-        let listed = self.help.is_some() || self.urls.is_some() || options.is_some();
+        // And so does the list of what the saves took away: a row for each
+        // headline, with when it went, how many went with it, and what it was
+        // under. A row whose text the outline has again is paler.
+        if let Some(list) = self.lost.as_ref().filter(|_| self.help.is_none()) {
+            let room = height - 1;
+            self.lost_page = room;
+            let first = (list.chosen + 1).saturating_sub(room);
+            if list.typing.is_none() {
+                chosen_row = Some(1 + list.chosen - first);
+            }
+            let rows = lost_rows(&list.rows, width);
+            for (n, row) in rows.into_iter().enumerate().skip(first).take(room) {
+                let cells: Vec<char> = row.chars().take(width).collect();
+                let end = if n == list.chosen { width } else { cells.len() };
+                lines.push(line_of((0..end).map(|col| {
+                    let pale = match list.again[n] {
+                        true => look.pale,
+                        false => Style::new(),
+                    };
+                    let style = match n == list.chosen && col >= 1 {
+                        true => look.bar.patch(pale),
+                        false => pale,
+                    };
+                    (cells.get(col).copied().unwrap_or(' '), style)
+                })));
+            }
+        }
+        let listed =
+            self.help.is_some() || self.urls.is_some() || options.is_some() || self.lost.is_some();
         let note = self.ed.note().filter(|_| !listed);
         if let Some(note) = note {
             // A URL in the note is set off, and so is the text that a Search
@@ -905,12 +1161,13 @@ impl App {
         let len = |s: &str| s.chars().count();
         let look = self.look;
         // A list in the outline's place (the keys, the Search Options, a
-        // note's URLs) has the line for what it is and for its keys: the
-        // file's name or the note's headline, Insert, and the line with its
-        // level or column say nothing about a list, and are left out. The dot
-        // stays.
+        // note's URLs, what the saves took away) has the line for what it is
+        // and for its keys: the file's name or the note's headline, Insert,
+        // and the line with its level or column say nothing about a list, and
+        // are left out. The dot stays.
         let listed = self.help.is_some()
             || self.urls.is_some()
+            || self.lost.is_some()
             || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
         let mut state = Vec::new();
         if self.ed.changed() {
@@ -949,7 +1206,15 @@ impl App {
                 (asks, text, field.offered())
             });
         let options = matches!(prompt, Some(Prompt::Options { .. }));
-        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some() || boxed;
+        // The list of what the saves took away says which row of how many,
+        // and its keys; a text to find in it is typed here.
+        let lost = self.lost.as_ref().filter(|_| self.help.is_none());
+        let finding = lost.and_then(|list| list.typing.as_ref());
+        let asks = self.asking.is_some()
+            || notice.is_some()
+            || self.help.is_some()
+            || boxed
+            || finding.is_some();
         let keys = self.help.map(|page| {
             let place = match self.ed.note() {
                 Some(_) => "a note",
@@ -965,7 +1230,8 @@ impl App {
         });
         // A text given last time is offered: it is drawn as chosen, since the
         // first character typed takes its place.
-        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty());
+        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty())
+            || finding.is_some_and(|text| !text.is_empty());
         let offered = match &field {
             Some((asks, _, true)) => Some(asks.len() + 1),
             _ => None,
@@ -985,6 +1251,19 @@ impl App {
             (None, Some(asking), _, _) => (self.question(asking), false),
             (None, None, Some(notice), _) => (notice.said().to_string(), !notice.is_question()),
             (None, None, None, Some(key)) => (key.to_string(), false),
+            (None, None, None, None) if finding.is_some() => (
+                format!("Find: {}", finding.map_or("", |text| text))
+                    .trim_end()
+                    .to_string(),
+                false,
+            ),
+            (None, None, None, None) if lost.is_some() && self.message.is_empty() => {
+                let (at, of) = lost.map_or((0, 0), |list| (list.chosen + 1, list.rows.len()));
+                (
+                    format!("Taken away by a save, {at} of {of}: {LOST_KEYS}"),
+                    false,
+                )
+            }
             // The list of URLs says its keys, unless one of them just said more.
             (None, None, None, None) if self.urls.is_some() && self.message.is_empty() => {
                 (URL_LIST_KEYS.to_string(), false)
@@ -1420,7 +1699,14 @@ mod tests {
             "  c-q l          Delete Undo Headline                File",
         ]);
         assert_eq!(
-            rows[40],
+            rows[38],
+            format!(
+                "{}a-h            Bring back what a save took away",
+                " ".repeat(55)
+            )
+        );
+        assert_eq!(
+            rows[41],
             "                                                       F1             This list of keys"
         );
         // Every command is there, under its keys.
@@ -2428,6 +2714,234 @@ mod tests {
         // What SKPlus has on c-d is on a-d.
         keys(&mut app, "esc c-pgup home a-d a-d");
         assert_eq!(draw(&mut app, 60, 6).cursor, (5, 1));
+    }
+
+    /// `a-h` lists what the saves took away, the newest save first, and
+    /// `enter` brings the chosen row back.
+    #[test]
+    fn a_h_lists_what_the_saves_took_away_and_enter_brings_one_back() {
+        let (mut app, scratch) = app("lost");
+        // No save yet, so no version is kept.
+        keys(&mut app, "a-h");
+        assert_eq!(
+            app.message,
+            "No version of this file is kept yet: a save keeps one"
+        );
+        assert!(app.refused && app.lost.is_none());
+        // A save that takes nothing away.
+        keys(&mut app, "f9 k e e p enter l o s e esc f2 a-h");
+        assert_eq!(app.message, "The saves have taken nothing away");
+        // Four saves that do: C deep (D deepest stays, a level up); E closed
+        // leaf; a line of A top's note; B mid with D deepest under it.
+        keys(&mut app, "down down c-y f2 c-pgdn up c-y f2");
+        keys(&mut app, "c-pgup f9 down c-y esc f2 down kp- c-y y f2");
+        assert_eq!(scratch.kept().len(), 5);
+        let outline = |app: &mut App| -> Vec<String> { draw(app, 100, 12).rows[1..].to_vec() };
+        let left = ["  ≡A top", "    ▌B2 mid leaf", "   F open leaf"];
+        assert_eq!(outline(&mut app)[..3], left);
+        keys(&mut app, "a-h");
+        let whens: Vec<String> = {
+            let rows = &app.lost.as_ref().unwrap().rows;
+            rows.iter().map(|row| row.when[..13].to_string()).collect()
+        };
+        assert_eq!(whens.len(), 4);
+        // The date and the time to the minute, as a kept version is named.
+        let stamped = |when: &String| {
+            let digit = |(at, c): (usize, char)| at == 8 && c == '_' || c.is_ascii_digit();
+            when.chars().enumerate().all(digit)
+        };
+        assert!(whens.iter().all(stamped), "{whens:?}");
+        let Drawn { rows, cursor, bar } = draw(&mut app, 100, 8);
+        assert!(
+            rows[0]
+                .starts_with("═ Taken away by a save, 1 of 4: enter brings back, esc goes back ═"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[1..5],
+            [
+                format!(
+                    "  {}   B mid           and 1 below   under: A top",
+                    whens[0]
+                ),
+                format!("  {}   A top           old note      top level", whens[1]),
+                format!("  {}   E closed leaf                 top level", whens[2]),
+                format!(
+                    "  {}   C deep                        under: B mid",
+                    whens[3]
+                ),
+            ]
+        );
+        assert_eq!(rows[5..], ["", "", ""]);
+        // The chosen row is under the bar, with the cursor.
+        assert_eq!(cursor, (2, 1));
+        assert_eq!(bar.len(), 99);
+        assert!(bar.iter().all(|at| at.1 == 1));
+        // A narrow window cuts the rows at its edge; the text keeps 10 columns.
+        let narrow = draw(&mut app, 40, 8).rows;
+        assert_eq!(
+            narrow[1],
+            format!("  {}   B mid        and 1 bel", whens[0])
+        );
+        assert_eq!(narrow[3], format!("  {}   E closed l", whens[2]));
+        // up and down choose; pgdn and pgup go a window's rows.
+        keys(&mut app, "down");
+        assert_eq!(draw(&mut app, 100, 8).cursor, (2, 2));
+        keys(&mut app, "up up pgdn");
+        assert_eq!(draw(&mut app, 100, 8).cursor, (2, 4));
+        keys(&mut app, "pgup");
+        assert_eq!(draw(&mut app, 100, 8).cursor, (2, 1));
+        // In a window too short for all rows, the chosen one shows.
+        keys(&mut app, "down down down");
+        let short = draw(&mut app, 100, 3);
+        assert_eq!(short.rows[1..], rows[3..5]);
+        assert_eq!(short.cursor, (2, 2));
+        keys(&mut app, "pgup pgup");
+        // c-q f asks for a text and goes to the next row that has it, in a
+        // headline of the row or in a note; c-l goes to the one after.
+        keys(&mut app, "c-q f c l o");
+        let asking = draw(&mut app, 100, 8);
+        assert!(
+            asking.rows[0].starts_with("═ Find: clo   ═"),
+            "{}",
+            asking.rows[0]
+        );
+        assert_eq!(asking.cursor, (11, 0));
+        keys(&mut app, "bksp bksp L enter");
+        assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
+        keys(&mut app, "c-l");
+        assert_eq!(app.message, "Search string not found");
+        assert_eq!(draw(&mut app, 100, 8).cursor, (2, 3));
+        // The first row has "deepest" in a headline below, the second "lose"
+        // in its old note.
+        keys(&mut app, "pgup c-q f d e e p e s t enter");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 0);
+        keys(&mut app, "c-q f l o s e enter");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
+        keys(&mut app, "c-q f esc c-q x");
+        assert_eq!(app.lost.as_ref().unwrap().chosen, 1);
+        // esc closes the list, and nothing has changed.
+        keys(&mut app, "esc");
+        assert!(app.lost.is_none() && !app.ed.changed());
+        assert_eq!(outline(&mut app)[..3], left);
+        // enter brings the chosen row back: B mid goes under A top again,
+        // with D deepest under it, open as it was in the version that had it,
+        // and the cursor is on it.
+        keys(&mut app, "c-pgdn a-h enter");
+        assert!(app.lost.is_none());
+        assert_eq!(app.message, "Brought back under A top");
+        assert!(app.ed.changed());
+        let drawn = draw(&mut app, 100, 12);
+        assert_eq!(
+            drawn.rows[1..6],
+            [
+                "  ≡A top",
+                "    ▌B mid",
+                "       D deepest",
+                "     B2 mid leaf",
+                "   F open leaf",
+            ]
+        );
+        assert!(
+            drawn.rows[0].ends_with("═ Line    2 Level  2 ═"),
+            "{}",
+            drawn.rows[0]
+        );
+        // Its row is paler now: the outline has the text again.
+        keys(&mut app, "a-h");
+        assert_eq!(
+            app.lost.as_ref().unwrap().again,
+            [true, false, false, false]
+        );
+        keys(&mut app, "down");
+        let (buffer, _) = cells(&mut app, 100, 8);
+        assert_eq!(buffer[(20, 1)].modifier, app.look.pale.add_modifier);
+        assert_eq!(buffer[(20, 2)].modifier, app.look.bar.add_modifier);
+        assert_eq!(buffer[(20, 3)].modifier, Modifier::empty());
+        // Under the bar it is paler too.
+        keys(&mut app, "up");
+        let (buffer, _) = cells(&mut app, 100, 8);
+        let both = app.look.bar.patch(app.look.pale);
+        assert_eq!(buffer[(20, 1)].modifier, both.add_modifier);
+        // The note that lost a line: the headline as it was comes back after
+        // the one that is there, with the old note.
+        keys(&mut app, "down enter");
+        assert_eq!(app.message, "Brought back after A top");
+        let back = app.ed.current().unwrap();
+        assert_eq!(back.text, b"A top");
+        assert_eq!(back.note.as_deref(), Some(&b"keep\r\nlose"[..]));
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"keep\r\n"[..])
+        );
+        // C deep was under B mid, the first there: it is so again.
+        keys(&mut app, "a-h pgdn enter");
+        assert_eq!(app.message, "Brought back under B mid");
+        assert_eq!(
+            outline(&mut app)[1..4],
+            ["     B mid", "      ▌C deep", "       D deepest"]
+        );
+        // Nothing is saved until a save.
+        assert_eq!(scratch.kept().len(), 5);
+        keys(&mut app, "f2");
+        assert_eq!(scratch.kept().len(), 6);
+    }
+
+    /// What was under a headline that the outline no longer has goes after the
+    /// cursor's headline.
+    #[test]
+    fn a_headline_whose_place_is_gone_comes_back_after_the_cursor() {
+        let (mut app, _scratch) = app("lost-place");
+        keys(
+            &mut app,
+            "down down c-y f2 up kp- c-y y f2 c-pgdn a-h pgdn enter",
+        );
+        assert_eq!(
+            app.message,
+            "Brought back after the cursor's headline: its old place is gone"
+        );
+        let rows = draw(&mut app, 100, 8).rows;
+        assert_eq!(
+            rows[1..6],
+            [
+                "   A top",
+                "     B2 mid leaf",
+                "   E closed leaf",
+                "   F open leaf",
+                "  ▌C deep"
+            ]
+        );
+    }
+
+    /// A version that a save kept is opened as any outline, and not saved over.
+    #[test]
+    fn a_kept_version_is_not_saved_over() {
+        let (mut app, scratch) = app("kept");
+        keys(&mut app, "x f2");
+        let kept = fs::read_dir(scratch.dir.join(".kbackup")).unwrap();
+        let kept = kept.map(|entry| entry.unwrap().path()).next().unwrap();
+        let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
+        assert_eq!(bytes.as_deref(), Some(OUTLINE));
+        let ed = Editor::from_otl(OUTLINE).unwrap();
+        let mut old = App::new(ed, file, "T.OTL.kept");
+        keys(&mut old, "y f2");
+        assert_eq!(
+            old.message,
+            "A kept version is not saved over: c-k q leaves it as it is"
+        );
+        assert!(old.refused && old.ed.changed());
+        keys(&mut old, "esc");
+        assert!(!old.leaving);
+        assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
+        keys(&mut old, "c-k q y");
+        assert!(old.leaving);
+        assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
+        // Unchanged, it is left as any outline is.
+        let (file, _) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
+        let mut old = App::new(Editor::from_otl(OUTLINE).unwrap(), file, "T.OTL.kept");
+        keys(&mut old, "down esc");
+        assert!(old.leaving);
     }
 
     #[test]

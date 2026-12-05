@@ -1,6 +1,6 @@
 //! The outline's file: reading it, and saving it so that nothing is lost.
 
-use otl::versions::{stamp as local_stamp, KEPT_DIR};
+use otl::versions::{self, stamp as local_stamp, KEPT_DIR};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -68,6 +68,30 @@ impl OutlineFile {
     /// Someone else wrote, made or removed the file since otled read or saved it.
     pub fn changed_on_disk(&self) -> bool {
         stamp(&self.path) != self.seen
+    }
+
+    /// The file is itself a version that a save kept: it is in a folder of
+    /// kept versions. Such a file is looked at and not saved over.
+    pub fn is_kept(&self) -> bool {
+        let folder = self.path.parent().and_then(Path::file_name);
+        folder.is_some_and(|folder| folder == KEPT_DIR)
+    }
+
+    /// The versions of the file, oldest first, each with its name and its
+    /// bytes: those that the saves kept, and then the file as it is on disk,
+    /// named by when it was written. One that cannot be read is left out.
+    pub fn versions(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut all = Vec::new();
+        for version in versions::kept(&self.path)? {
+            if let Ok(bytes) = fs::read(&version.path) {
+                all.push((version.name, bytes));
+            }
+        }
+        let written = fs::metadata(&self.path).and_then(|meta| meta.modified());
+        if let (Ok(written), Ok(bytes)) = (written, fs::read(&self.path)) {
+            all.push((local_stamp(written), bytes));
+        }
+        Ok(all)
     }
 
     /// Keep the file as it was on disk (`old`: its bytes and what it was),

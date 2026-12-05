@@ -19,6 +19,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
 | `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser |
+| `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
 | `a-bksp` | in a note: take back the latest change to the note |
 | `as-bksp` | in a note: put back the change that `a-bksp` took back last |
 
@@ -75,6 +76,9 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
     moved or a headline was closed does write, since the file holds those.
   - If the old version cannot be kept, the file is not saved, and the status
     line says why.
+  - A kept version can be opened as any outline (`otled
+    .kbackup/NAME.OTL.YYYYMMDD_HHMMSS`), and is not saved over: a save there
+    is refused, and `c-k q` leaves it as it is.
 - A save writes a new file beside the old one and moves it over, so that a
   crash in the middle leaves the old file whole. SKPlus writes in place.
 - If the file was changed by something else since otled read or saved it, a save
@@ -89,6 +93,44 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 - A space that SKPlus left unfolded where a headline's text straddled two pages
   of its heap is folded like any other (one byte shorter, read back the same).
   See "Text" in `otl_file_format.md`.
+
+## What the saves took away
+
+SKPlus has nothing of this. It stands on the versions that the saves keep
+("The file").
+
+- `a-h` puts a list in the outline's place: every headline that is in one
+  version of the file and not in the next, the newest save first. The
+  versions are the kept ones and the file as it is on disk; what has been
+  changed since the last save is in no row.
+- Two versions are compared by what their headlines say, since the file
+  gives a headline no name that lasts (`src/compare.rs`). A headline whose
+  text was changed is no row, and one that moved is no row.
+- A headline with others below it that went with it is one row. One that
+  went from under a headline that stayed is a row of its own.
+- A note that lost lines is a row too: the headline as it was before, with
+  its old note. A note that only got more lines is no row.
+- A row has when the save was (the date and the time to the minute, as in a
+  kept version's name), the headline's text, how many headlines below it
+  went with it and whether notes did, and the headline it was under.
+- A row whose text the outline has again is drawn paler.
+- `up` and `down` choose, `pgup` and `pgdn` go a window's rows, `esc` closes
+  the list. `c-q f` asks for a text and goes to the first row from the
+  chosen one on that has it, in a headline of the row or in one of its
+  notes, as the Search Options say; `c-l` goes to the next one.
+- `enter` brings the chosen row back: the headline as it was, with those
+  below it and their notes. It only adds: nothing in the outline is changed
+  or removed, and nothing is saved until a save.
+  - It goes after the nearest headline that was before it under the same
+    headline, and after all under that one; if none of those is left, it is
+    the first under the headline it was under. Headlines are found by their
+    text.
+  - The first headline of the outline goes back to the outline's start.
+  - If the outline has neither, it goes after the cursor's headline and all
+    under that, at that headline's level.
+  - A headline whose note lost lines goes after the one that is there.
+  - The cursor goes to it, a closed headline above it is opened, and the
+    status line says where it went.
 
 ## A headline's text
 
@@ -453,10 +495,10 @@ is an ordinary note.
   and at the right "Line n Level n". Between them is what otled has to say or
   ask. In a narrow window the name gives way to that, then the line and level.
 - While a list is in the outline's place (the keys of `f1`, the Search
-  Options, the URLs of `a-u`), the status line holds only the dot and what
-  the list is, with its keys: the file's name (or the note's headline),
-  Insert, and the line with its level or column say nothing about a list,
-  and are left out.
+  Options, the URLs of `a-u`, what the saves took away), the status line
+  holds only the dot and what the list is, with its keys: the file's name
+  (or the note's headline), Insert, and the line with its level or column
+  say nothing about a list, and are left out.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
   "Search string not found", its questions before it deletes hidden
   headlines and before it replaces) is on the status line, with the cursor

@@ -3,6 +3,7 @@
 pub mod compare;
 pub mod format;
 pub mod key;
+pub mod lost;
 pub mod note;
 pub mod outline;
 pub mod search;
