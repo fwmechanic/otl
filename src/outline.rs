@@ -112,6 +112,9 @@ pub struct Row {
     /// before its text (`bar_from`) to the window's edge.
     pub current: bool,
     pub bar_from: usize,
+    /// The columns of the row's marks for a closed headline and for a note, where
+    /// the window shows them.
+    pub marks: Vec<usize>,
 }
 
 /// A command of the outliner, by the handbook's name for it.
@@ -539,20 +542,25 @@ impl Editor {
         let mut cells = vec![' '; start];
         // Two columns before the text: the mark of a closed headline with something
         // under it. One column before: the mark of a note, or else of the cursor.
+        let mut marks = Vec::new();
         if !h.open && self.has_children(i) {
             cells[start - 2] = MARK_CLOSED;
+            marks.push(start - 2);
         }
         if h.note.is_some() {
             cells[start - 1] = MARK_NOTE;
+            marks.push(start - 1);
         } else if i == self.cur {
             cells[start - 1] = MARK_CURRENT;
         }
         cells.extend(h.text.iter().map(|&b| screen_char(b)));
         let text: String = cells.into_iter().skip(self.left).take(self.cols).collect();
+        let shown = |col: usize| col.checked_sub(self.left).filter(|&col| col < self.cols);
         Row {
             text: text.trim_end().to_string(),
             current: i == self.cur,
             bar_from: (start - 1).saturating_sub(self.left),
+            marks: marks.into_iter().filter_map(shown).collect(),
         }
     }
 

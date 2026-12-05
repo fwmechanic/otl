@@ -1,14 +1,14 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
 use crate::file::OutlineFile;
-use crate::term::{self, Session};
+use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES};
 use otl::outline::{screen_char, Editor, Outcome, MARK_NOTE};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
@@ -32,12 +32,104 @@ impl Asking {
     }
 }
 
+/// How far the bar's color is from the terminal's background toward its text,
+/// and a rule's from the text toward the background.
+const BAR_STRENGTH: f32 = 0.22;
+const RULE_STRENGTH: f32 = 0.5;
+
+/// The color that is `share` of the way from one color to another.
+fn between(from: Rgb, to: Rgb, share: f32) -> Color {
+    let part = |from: u8, to: u8| {
+        let (from, to) = (f32::from(from), f32::from(to));
+        (from + (to - from) * share).round() as u8
+    };
+    Color::Rgb(part(from.0, to.0), part(from.1, to.1), part(from.2, to.2))
+}
+
+/// The styles of the parts of the screen that otled sets off. The text of
+/// headlines and notes and the background are the terminal's own, and so are the
+/// three colors named here: its colors 6, 3 and 1, which follow its scheme.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// The bar on the cursor's headline.
+    bar: Style,
+    /// The marks before a headline: of a note, and of a closed headline.
+    mark: Style,
+    /// A note's mark on the bar.
+    mark_on_bar: Style,
+    /// The dot for a changed outline.
+    changed: Style,
+    /// What otled says when it has not done what a key asked.
+    refusal: Style,
+    /// The rules of the status line.
+    rule: Style,
+}
+
+impl Look {
+    /// The bar is a soft band and the rules are dim, both of a color between the
+    /// terminal's two. (Dim as an attribute would not do for the rules: WezTerm
+    /// draws the line characters itself, and as bright as ever.) For a terminal
+    /// that has not told its colors the bar is reverse video, which reads in any
+    /// colors, and a mark on it has no color of its own; the rules are dim where
+    /// the terminal dims them.
+    fn new(colors: Option<Colors>) -> Look {
+        let mark = Style::new().fg(Color::Cyan);
+        let (bar, mark_on_bar, rule) = match colors {
+            Some(Colors { text, background }) => {
+                let bar = Style::new().bg(between(background, text, BAR_STRENGTH));
+                let rule = Style::new().fg(between(text, background, RULE_STRENGTH));
+                (bar, bar.patch(mark), rule)
+            }
+            None => {
+                let bar = Style::new().add_modifier(Modifier::REVERSED);
+                (bar, bar, Style::new().add_modifier(Modifier::DIM))
+            }
+        };
+        Look {
+            bar,
+            mark,
+            mark_on_bar,
+            changed: Style::new().fg(Color::Yellow),
+            refusal: Style::new().fg(Color::Red),
+            rule,
+        }
+    }
+}
+
+/// A part of the status line between two of its rules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    /// The file's name.
+    Name,
+    /// The mark of a note and its headline's text, while the note is open.
+    Headline,
+    /// The dot for a changed outline, and Insert.
+    State,
+    /// What otled says or asks.
+    Said,
+}
+
+/// A line of cells, each with its style.
+fn line_of(cells: impl IntoIterator<Item = (char, Style)>) -> Line<'static> {
+    let mut spans: Vec<Span> = Vec::new();
+    for (c, style) in cells {
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    Line::from(spans)
+}
+
 pub struct App {
     ed: Editor,
     file: OutlineFile,
     /// The file as named on the command line, for the status line.
     name: String,
+    look: Look,
     message: String,
+    /// The message says that something was not done.
+    refused: bool,
     asking: Option<Asking>,
     leaving: bool,
 }
@@ -52,10 +144,11 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
     ed.set_indent(indent);
     let mut app = App::new(ed, file, name);
     if bytes.is_none() {
-        app.message = "New file".to_string();
+        app.say("New file");
     }
 
     let session = Session::start(true)?;
+    app.look = Look::new(session.colors());
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
         .and_then(|mut terminal| app.run(&mut terminal))
         .map_err(|e| format!("the terminal failed: {e}"));
@@ -69,10 +162,24 @@ impl App {
             ed,
             file,
             name: name.to_string(),
+            look: Look::new(None),
             message: String::new(),
+            refused: false,
             asking: None,
             leaving: false,
         }
+    }
+
+    /// Say something on the status line, until the next key.
+    fn say(&mut self, what: impl Into<String>) {
+        self.message = what.into();
+        self.refused = false;
+    }
+
+    /// Say there that something was not done.
+    fn refuse(&mut self, what: impl Into<String>) {
+        self.message = what.into();
+        self.refused = true;
     }
 
     fn run(&mut self, terminal: &mut Terminal<impl Backend<Error = io::Error>>) -> io::Result<()> {
@@ -110,17 +217,15 @@ impl App {
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
-            Outcome::Full => self.message = "A headline holds 254 characters".to_string(),
-            Outcome::NoteLineFull => {
-                self.message = format!("A line of a note holds {MAX_LINE_CHARS} characters")
-            }
-            Outcome::NoteFull => self.message = format!("A note holds {MAX_NOTE_BYTES} bytes"),
+            Outcome::Full => self.refuse("A headline holds 254 characters"),
+            Outcome::NoteLineFull => self.refuse(format!(
+                "A line of a note holds {MAX_LINE_CHARS} characters"
+            )),
+            Outcome::NoteFull => self.refuse(format!("A note holds {MAX_NOTE_BYTES} bytes")),
             Outcome::NoSuchChar(c) => {
-                self.message = format!("An .OTL file cannot hold the character {c}")
+                self.refuse(format!("An .OTL file cannot hold the character {c}"))
             }
-            Outcome::Unknown(key) => {
-                self.message = format!("{key} is not a command in this version")
-            }
+            Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
         }
     }
 
@@ -136,10 +241,10 @@ impl App {
         match self.file.save(&self.ed.to_otl()) {
             Ok(()) => {
                 self.ed.set_changed(false);
-                self.message = "Saved".to_string();
+                self.say("Saved");
                 self.leaving = leave;
             }
-            Err(e) => self.message = format!("Not saved: {e}"),
+            Err(e) => self.refuse(format!("Not saved: {e}")),
         }
     }
 
@@ -154,9 +259,9 @@ impl App {
         }
         self.ed.set_size(height - 1, width);
 
-        let bar = Style::new().add_modifier(Modifier::REVERSED);
+        let look = self.look;
         let (status, question_end) = self.status_line(width);
-        let mut lines = vec![Line::raw(status)];
+        let mut lines = vec![status];
         let note = self.ed.note();
         if let Some(note) = note {
             lines.extend(note.window().into_iter().map(Line::raw));
@@ -167,18 +272,19 @@ impl App {
             self.ed.window()
         };
         for row in outline {
-            if row.current {
-                let cells: Vec<char> = row.text.chars().collect();
-                let from = row.bar_from.min(cells.len());
-                let mut rest: String = cells[from..].iter().collect();
-                rest.extend(std::iter::repeat_n(' ', width.saturating_sub(cells.len())));
-                lines.push(Line::from(vec![
-                    Span::raw(cells[..from].iter().collect::<String>()),
-                    Span::styled(rest, bar),
-                ]));
-            } else {
-                lines.push(Line::raw(row.text));
-            }
+            // The bar runs on from the text to the window's edge.
+            let cells: Vec<char> = row.text.chars().collect();
+            let end = if row.current { width } else { cells.len() };
+            lines.push(line_of((0..end).map(|col| {
+                let on_bar = row.current && col >= row.bar_from;
+                let style = match (on_bar, row.marks.contains(&col)) {
+                    (true, true) => look.mark_on_bar,
+                    (true, false) => look.bar,
+                    (false, true) => look.mark,
+                    (false, false) => Style::new(),
+                };
+                (cells.get(col).copied().unwrap_or(' '), style)
+            })));
         }
         frame.render_widget(Paragraph::new(lines), area);
 
@@ -198,8 +304,9 @@ impl App {
     /// is open, the name gives its place to the note's mark and the text of the
     /// note's headline, and the level to the cursor's column, as on the frame of
     /// SKPlus's window for a note.
-    fn status_line(&self, width: usize) -> (String, Option<usize>) {
+    fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         let len = |s: &str| s.chars().count();
+        let look = self.look;
         let mut state = Vec::new();
         if self.ed.changed() {
             state.push("•");
@@ -212,11 +319,11 @@ impl App {
         // until a key answers.
         let notice = self.ed.notice();
         let asks = self.asking.is_some() || notice.is_some();
-        let said = match (self.asking, notice, self.ed.prefix()) {
-            (Some(asking), _, _) => asking.question().to_string(),
-            (None, Some(notice), _) => notice.text().to_string(),
-            (None, None, Some(key)) => key.to_string(),
-            (None, None, None) => self.message.clone(),
+        let (said, refused) = match (self.asking, notice, self.ed.prefix()) {
+            (Some(asking), _, _) => (asking.question().to_string(), false),
+            (None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
+            (None, None, Some(key)) => (key.to_string(), false),
+            (None, None, None) => (self.message.clone(), self.refused),
         };
         // An outline without headlines shows neither line nor level, as in SKPlus.
         let mut right = match (self.ed.note(), self.ed.line_and_level()) {
@@ -227,14 +334,15 @@ impl App {
             (None, Some((line, level))) => format!("═ Line {line:4} Level {level:2} ═"),
             (None, None) => "═".to_string(),
         };
-        let mut parts: Vec<String> = [state, said]
+        let mut parts: Vec<(Part, String)> = [(Part::State, state), (Part::Said, said)]
             .into_iter()
-            .filter(|part| !part.is_empty())
+            .filter(|(_, part)| !part.is_empty())
             .collect();
         // "═ part ═ part " and, for a question, the cursor's cell and a space.
-        let taken = |parts: &[String]| {
+        let taken = |parts: &[(Part, String)]| {
             let between = 3 * parts.len().saturating_sub(1);
-            3 + parts.iter().map(|p| len(p)).sum::<usize>() + between + if asks { 2 } else { 0 }
+            let text: usize = parts.iter().map(|(_, p)| len(p)).sum();
+            3 + text + between + if asks { 2 } else { 0 }
         };
         // In a narrow window the name gives way first: of a path its end is kept,
         // as long as the file's own name shows whole. Then the line and level
@@ -251,7 +359,7 @@ impl App {
                 .take(room)
                 .collect();
             if len(&shown) > 2 || headline.text.is_empty() && room >= 1 {
-                parts.insert(0, shown.trim_end().to_string());
+                parts.insert(0, (Part::Headline, shown.trim_end().to_string()));
             }
         }
         let name: Vec<char> = self.name.chars().collect();
@@ -262,19 +370,55 @@ impl App {
             }
         } else if room >= file {
             let name: String = name[name.len().saturating_sub(room)..].iter().collect();
-            parts.insert(0, name);
+            parts.insert(0, (Part::Name, name));
         } else if taken(&parts) + len(&right) > width {
             right.clear();
         }
-        let mut line = format!("═ {} ", parts.join(" ═ "));
-        let question_end = asks.then(|| len(&line));
-        if asks {
-            line.push_str("  ");
+
+        // The line as cells, each with its style: only the rules between the
+        // parts are rules, whatever a name or a headline holds.
+        let plain = Style::new();
+        let mut line: Vec<(char, Style)> = vec![('═', look.rule)];
+        let put = |line: &mut Vec<(char, Style)>, text: &str, style: Style| {
+            line.extend(text.chars().map(|c| (c, style)));
+        };
+        if parts.is_empty() {
+            put(&mut line, "  ", plain);
         }
-        let fill = width.saturating_sub(len(&line) + len(&right));
-        line.push_str(&"═".repeat(fill));
-        line.push_str(&right);
-        (line.chars().take(width).collect(), question_end)
+        for (i, (part, text)) in parts.iter().enumerate() {
+            if i > 0 {
+                put(&mut line, "═", look.rule);
+            }
+            put(&mut line, " ", plain);
+            // The first character of two of the parts is a mark.
+            let first = text.chars().next().map_or(0, char::len_utf8);
+            let (mark, rest) = match part {
+                Part::Headline => (look.mark, plain),
+                Part::State if text.starts_with('•') => (look.changed, plain),
+                Part::Said if refused => (look.refusal, look.refusal),
+                Part::Name | Part::State | Part::Said => (plain, plain),
+            };
+            put(&mut line, &text[..first], mark);
+            put(&mut line, &text[first..], rest);
+            put(&mut line, " ", plain);
+        }
+        let question_end = asks.then_some(line.len());
+        if asks {
+            put(&mut line, "  ", plain);
+        }
+        let fill = width.saturating_sub(line.len() + len(&right));
+        put(&mut line, &"═".repeat(fill), look.rule);
+        // At the right a rule, the line and level, and a rule; or one rule.
+        let inner = right.trim_matches('═');
+        if !right.is_empty() {
+            put(&mut line, "═", look.rule);
+        }
+        if !inner.is_empty() {
+            put(&mut line, inner, plain);
+            put(&mut line, "═", look.rule);
+        }
+        line.truncate(width);
+        (line_of(line), question_end)
     }
 }
 
@@ -282,6 +426,7 @@ impl App {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::{Buffer, Cell};
     use std::fs;
     use std::path::PathBuf;
 
@@ -325,10 +470,23 @@ mod tests {
         bar: Vec<(u16, u16)>,
     }
 
-    fn draw(app: &mut App, width: u16, height: u16) -> Drawn {
+    /// The screen's cells, and the cursor's place.
+    fn cells(app: &mut App, width: u16, height: u16) -> (Buffer, (u16, u16)) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
+        let at = terminal.get_cursor_position().unwrap();
+        (terminal.backend().buffer().clone(), (at.x, at.y))
+    }
+
+    /// Where on the screen a cell is as `is` says, row by row.
+    fn where_cells(buffer: &Buffer, is: impl Fn(&Cell) -> bool) -> Vec<(u16, u16)> {
+        let area = buffer.area;
+        let all = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
+        all.filter(|&at| is(&buffer[at])).collect()
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> Drawn {
+        let (buffer, cursor) = cells(app, width, height);
         let mut rows = Vec::new();
         let mut bar = Vec::new();
         for y in 0..height {
@@ -342,12 +500,151 @@ mod tests {
             }
             rows.push(row.trim_end().to_string());
         }
-        let at = terminal.get_cursor_position().unwrap();
-        Drawn {
-            rows,
-            cursor: (at.x, at.y),
-            bar,
+        Drawn { rows, cursor, bar }
+    }
+
+    /// WezTerm's own colors, and Solarized Light's.
+    const DARK: Colors = Colors {
+        text: (0xb2, 0xb2, 0xb2),
+        background: (0, 0, 0),
+    };
+    const LIGHT: Colors = Colors {
+        text: (0x65, 0x7b, 0x83),
+        background: (0xfd, 0xf6, 0xe3),
+    };
+
+    #[test]
+    fn the_bar_is_a_band_between_the_terminal_s_two_colors() {
+        let (mut app, _scratch) = app("band");
+        keys(&mut app, "down kp-");
+        let reversed = draw(&mut app, 40, 9).bar;
+        assert_eq!(reversed.len(), 36);
+        for (colors, band) in [
+            (DARK, Color::Rgb(0x27, 0x27, 0x27)),
+            (LIGHT, Color::Rgb(0xdc, 0xdb, 0xce)),
+        ] {
+            app.look = Look::new(Some(colors));
+            let (buffer, _) = cells(&mut app, 40, 9);
+            // The same cells as the bar in reverse video, and no other cell has
+            // a background of its own.
+            assert_eq!(where_cells(&buffer, |cell| cell.bg == band), reversed);
+            assert_eq!(
+                where_cells(&buffer, |cell| cell.bg != Color::Reset),
+                reversed
+            );
+            assert!(
+                where_cells(&buffer, |cell| cell.modifier.contains(Modifier::REVERSED)).is_empty()
+            );
+            // The text on it is the terminal's, as everywhere.
+            assert!(reversed.iter().all(|&at| buffer[at].fg == Color::Reset));
         }
+    }
+
+    #[test]
+    fn the_marks_the_dot_a_refusal_and_the_rules_have_their_styles() {
+        let (mut app, _scratch) = app("styles");
+        // A note on B mid, which is then closed; the cursor on A top; a refusal.
+        keys(&mut app, "down f9 x esc kp- kp- up tab");
+        app.look = Look::new(Some(DARK));
+        let (buffer, _) = cells(&mut app, 64, 6);
+        let Drawn { rows, .. } = draw(&mut app, 64, 6);
+        assert_eq!(
+            rows[..3],
+            [
+                "═ T.OTL ═ • Insert ═ Cannot demote here   ═ Line    1 Level  1 ═",
+                "  ▌A top",
+                "   ►≡B mid",
+            ]
+        );
+        let cols = |from: u16, to: u16, y: u16| (from..to).map(|x| (x, y)).collect::<Vec<_>>();
+        // The marks of a closed headline and of a note; not the cursor's mark.
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            cols(3, 5, 2)
+        );
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Yellow),
+            cols(10, 11, 0)
+        );
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Red),
+            cols(21, 39, 0)
+        );
+        // The rules, halfway from the text's color to the background's. Without
+        // the terminal's colors they are dim, as far as the terminal dims them.
+        let rules = [0, 8, 19, 42, 63].map(|x| (x, 0)).to_vec();
+        let half = Color::Rgb(0x59, 0x59, 0x59);
+        assert_eq!(where_cells(&buffer, |cell| cell.fg == half), rules);
+        assert!(where_cells(&buffer, |cell| cell.modifier.contains(Modifier::DIM)).is_empty());
+        app.look = Look::new(None);
+        let (plain, _) = cells(&mut app, 64, 6);
+        assert_eq!(
+            where_cells(&plain, |cell| cell.modifier.contains(Modifier::DIM)),
+            rules
+        );
+        app.look = Look::new(Some(DARK));
+
+        // What is said without a refusal, and what is asked, are plain.
+        keys(&mut app, "down f2");
+        let (buffer, _) = cells(&mut app, 64, 6);
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Insert ═ Saved ═"));
+        assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
+        assert!(where_cells(&buffer, |cell| cell.fg == Color::Yellow).is_empty());
+        keys(&mut app, "x c-k q");
+        let (buffer, _) = cells(&mut app, 64, 6);
+        assert!(draw(&mut app, 64, 6).rows[0].contains("Abandon changes? (Y/N)"));
+        assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
+        // (The file's name has given way to the message.)
+        keys(&mut app, "n f7");
+        let (buffer, _) = cells(&mut app, 64, 6);
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ • Insert ═ f7 is not a command"));
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Red),
+            cols(13, 48, 0)
+        );
+    }
+
+    #[test]
+    fn a_note_s_mark_keeps_its_color_on_the_band_and_in_the_status_line() {
+        let (mut app, _scratch) = app("mark");
+        keys(&mut app, "down f9 x esc");
+        app.look = Look::new(Some(DARK));
+        let (buffer, _) = cells(&mut app, 50, 6);
+        assert_eq!(draw(&mut app, 50, 6).rows[2], "    ≡B mid");
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            [(4, 2)]
+        );
+        assert_eq!(buffer[(4, 2)].bg, Color::Rgb(0x27, 0x27, 0x27));
+        // On a bar in reverse video the mark is the bar's.
+        app.look = Look::new(None);
+        let (buffer, _) = cells(&mut app, 50, 6);
+        assert!(where_cells(&buffer, |cell| cell.fg == Color::Cyan).is_empty());
+        // With the note open, its mark is before the headline's text at the top.
+        keys(&mut app, "f9");
+        let (buffer, _) = cells(&mut app, 50, 6);
+        assert!(draw(&mut app, 50, 6).rows[0].starts_with("═ ≡ B mid ═ • Insert ═"));
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            [(2, 0)]
+        );
+    }
+
+    #[test]
+    fn a_mark_the_window_has_moved_past_colors_nothing() {
+        let (mut app, _scratch) = app("moved");
+        app.look = Look::new(Some(DARK));
+        // A note on B mid, closed; then A top made longer than the window is
+        // wide, with the cursor at its end.
+        keys(&mut app, "down f9 x esc kp- kp- up end");
+        for _ in 0..60 {
+            keys(&mut app, "≡");
+        }
+        let (buffer, _) = cells(&mut app, 40, 6);
+        let Drawn { rows, .. } = draw(&mut app, 40, 6);
+        assert!(rows[1].chars().all(|c| c == '≡'), "{}", rows[1]);
+        assert_eq!(rows[2], "");
+        assert!(where_cells(&buffer, |cell| cell.fg == Color::Cyan).is_empty());
     }
 
     #[test]

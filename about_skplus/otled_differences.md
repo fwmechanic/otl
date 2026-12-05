@@ -135,7 +135,22 @@ counts these as changes too, though they change nothing:
   So after `home` it is still one column or more away, and headlines of a
   higher level are cut off at the left, "top one" showing as "p one"
   (`wide-end-home`, `wide-end-up-home`, `wide-end-file-start`).
-- The terminal's own colors; the bar on the cursor's headline is reverse video.
+- The colors are the terminal's, not SKPlus's (blue text on black, a cyan
+  bar, a frame in cyan on blue). The text of headlines and notes and the
+  background are the terminal's own. otled sets off these parts:
+
+  | Part | Drawn |
+  |------|-------|
+  | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, the text on it unchanged |
+  | the marks `≡` and `►` | cyan |
+  | the dot for a changed outline | yellow |
+  | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
+  | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |
+
+  Cyan, yellow and red are the terminal's colors 6, 3 and 1, so they follow
+  its color scheme. otled asks the terminal for its two colors when it
+  starts. A terminal that does not tell them gets the bar in reverse video,
+  with a note's mark on it uncolored, and the rules with the dim attribute.
 - *Headline Indentation* is the option `--indent N`, not a menu entry.
 
 ## Not built

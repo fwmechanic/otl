@@ -1,4 +1,5 @@
-//! The terminal: raw mode, the kitty keyboard protocol, and keys as the library names them.
+//! The terminal: raw mode, the kitty keyboard protocol, keys as the library names
+//! them, and the terminal's own two colors.
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags,
@@ -6,7 +7,10 @@ use crossterm::event::{
 };
 use crossterm::{execute, terminal};
 use otl::key::{Base, Key};
-use std::io;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 /// The terminal while the program has it. Dropping it gives the terminal back as it
 /// was, also when the program panics.
@@ -51,6 +55,84 @@ impl Session {
             .map_err(|e| format!("cannot set up the keyboard: {e}"))?;
         Ok(session)
     }
+
+    /// Ask the terminal for the colors of its text and its background. `None` if
+    /// it does not tell both. To be asked before the first key is read: what the
+    /// terminal sends until its answer is complete is taken as part of the answer.
+    pub fn colors(&self) -> Option<Colors> {
+        // crossterm reads no color, and would take the answer for typed keys. So
+        // the answer is read here, from the terminal itself. The last question is
+        // one every terminal answers (is it well?), which says the others have
+        // had their turn. A terminal that says nothing is given up on.
+        let mut tty = File::open("/dev/tty").ok()?;
+        let mut out = io::stdout();
+        out.write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[5n")
+            .ok()?;
+        out.flush().ok()?;
+        let until = Instant::now() + Duration::from_secs(1);
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\x1b[0n") {
+            let left = until.checked_duration_since(Instant::now())?;
+            let wait = Timespec {
+                tv_sec: left.as_secs() as i64,
+                tv_nsec: left.subsec_nanos().into(),
+            };
+            let mut fds = [PollFd::new(&tty, PollFlags::IN)];
+            if poll(&mut fds, Some(&wait)).ok()? == 0 {
+                return None;
+            }
+            let mut some = [0u8; 256];
+            let n = tty.read(&mut some).ok()?;
+            if n == 0 {
+                return None;
+            }
+            answer.extend_from_slice(&some[..n]);
+        }
+        Colors::in_answer(&answer)
+    }
+}
+
+/// A color as its red, green and blue.
+pub type Rgb = (u8, u8, u8);
+
+/// The terminal's own colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Colors {
+    pub text: Rgb,
+    pub background: Rgb,
+}
+
+impl Colors {
+    /// The two colors in what a terminal sent back to `Session::colors`.
+    fn in_answer(answer: &[u8]) -> Option<Colors> {
+        Some(Colors {
+            text: color_in(answer, b"\x1b]10;rgb:")?,
+            background: color_in(answer, b"\x1b]11;rgb:")?,
+        })
+    }
+}
+
+/// The color after `start` in a terminal's answer: three numbers in hexadecimal
+/// with a slash between them, each of one to four digits and a share of the most
+/// that so many digits hold ("b2b2" of "ffff", "8" of "f").
+fn color_in(answer: &[u8], start: &[u8]) -> Option<Rgb> {
+    let at = answer.windows(start.len()).position(|w| w == start)? + start.len();
+    let rest = &answer[at..];
+    let len = rest
+        .iter()
+        .position(|&b| !b.is_ascii_hexdigit() && b != b'/')
+        .unwrap_or(rest.len());
+    let text = std::str::from_utf8(&rest[..len]).ok()?;
+    let mut parts = text.split('/').map(|part| {
+        let value = u32::from_str_radix(part, 16).ok()?;
+        let most = match part.len() {
+            1..=4 => 16u32.pow(part.len() as u32) - 1,
+            _ => return None,
+        };
+        Some(((value * 255 + most / 2) / most) as u8)
+    });
+    let rgb = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(rgb)
 }
 
 impl Drop for Session {
@@ -165,5 +247,48 @@ mod tests {
         let mut ev = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         ev.kind = KeyEventKind::Release;
         assert_eq!(key_of(&ev), None);
+    }
+
+    // What WezTerm (nightly 20261204) sent back to `Session::colors`, in its default
+    // colors. Before it, the rest of its answer to crossterm's question about the
+    // keyboard, which crossterm had not waited for.
+    #[test]
+    fn wezterm_tells_its_colors() {
+        let answer = b"\x1b[?65;4;6;18;22;52c\x1b]10;rgb:b2b2/b2b2/b2b2\x1b\\\
+                       \x1b]11;rgb:0000/0000/0000\x1b\\\x1b[0n";
+        assert_eq!(
+            Colors::in_answer(answer),
+            Some(Colors {
+                text: (0xb2, 0xb2, 0xb2),
+                background: (0, 0, 0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_color_is_three_numbers_of_one_to_four_digits() {
+        let color = |text: &str| {
+            color_in(
+                format!("\x1b]11;rgb:{text}\x07").as_bytes(),
+                b"\x1b]11;rgb:",
+            )
+        };
+        assert_eq!(color("fdfd/f6f6/e3e3"), Some((0xfd, 0xf6, 0xe3)));
+        assert_eq!(color("fd/f6/e3"), Some((0xfd, 0xf6, 0xe3)));
+        assert_eq!(color("f/8/0"), Some((255, 136, 0)));
+        assert_eq!(color("fff/800/000"), Some((255, 128, 0)));
+        assert_eq!(color("ffff/8000"), None);
+        assert_eq!(color("ffff/8000/0000/ffff"), None);
+        assert_eq!(color("fffff/8000/0000"), None);
+        assert_eq!(color("ffff//0000"), None);
+    }
+
+    #[test]
+    fn a_terminal_that_tells_one_color_or_none_tells_no_colors() {
+        assert_eq!(Colors::in_answer(b"\x1b[0n"), None);
+        assert_eq!(
+            Colors::in_answer(b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[0n"),
+            None
+        );
     }
 }
