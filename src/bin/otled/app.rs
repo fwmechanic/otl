@@ -5,7 +5,7 @@ use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES};
-use otl::outline::{screen_char, Editor, Outcome, MARK_NOTE};
+use otl::outline::{screen_char, Editor, Outcome, MARK_CLOSED, MARK_NOTE};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier, Style};
@@ -31,6 +31,12 @@ impl Asking {
         }
     }
 }
+
+/// The mark of a closed headline as it is drawn. The library has SKPlus's own
+/// character, code page 437's 16, which Unicode calls a pointer (U+25BA) and
+/// today's fonts draw as a flat arrowhead. In SKPlus's font it is a triangle
+/// about as wide as it is tall, and this one (U+25B6) is drawn so.
+const CLOSED_AS_DRAWN: char = '▶';
 
 /// How far the bar's color is from the terminal's background toward its text,
 /// and a rule's from the text toward the background.
@@ -277,13 +283,17 @@ impl App {
             let end = if row.current { width } else { cells.len() };
             lines.push(line_of((0..end).map(|col| {
                 let on_bar = row.current && col >= row.bar_from;
-                let style = match (on_bar, row.marks.contains(&col)) {
+                let mark = row.marks.contains(&col);
+                let style = match (on_bar, mark) {
                     (true, true) => look.mark_on_bar,
                     (true, false) => look.bar,
                     (false, true) => look.mark,
                     (false, false) => Style::new(),
                 };
-                (cells.get(col).copied().unwrap_or(' '), style)
+                match cells.get(col).copied().unwrap_or(' ') {
+                    MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
+                    cell => (cell, style),
+                }
             })));
         }
         frame.render_widget(Paragraph::new(lines), area);
@@ -553,7 +563,7 @@ mod tests {
             [
                 "═ T.OTL ═ • Insert ═ Cannot demote here   ═ Line    1 Level  1 ═",
                 "  ▌A top",
-                "   ►≡B mid",
+                "   ▶≡B mid",
             ]
         );
         let cols = |from: u16, to: u16, y: u16| (from..to).map(|x| (x, y)).collect::<Vec<_>>();
@@ -602,6 +612,17 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Red),
             cols(13, 48, 0)
         );
+    }
+
+    #[test]
+    fn the_mark_of_a_closed_headline_is_drawn_as_a_full_triangle() {
+        let (mut app, _scratch) = app("triangle");
+        // B mid closed, and code page 437's pointer typed into its text.
+        keys(&mut app, "down kp- kp- ►");
+        let Drawn { rows, .. } = draw(&mut app, 40, 6);
+        assert_eq!(rows[2], "   ▶▌►B mid");
+        // The library's row has SKPlus's character in both places.
+        assert_eq!(app.ed.window()[1].text, "   ►▌►B mid");
     }
 
     #[test]
@@ -658,7 +679,7 @@ mod tests {
                 "═ T.OTL ═ Insert ══ Line    2 Level  2 ═",
                 "   A top",
                 "    ▌B mid",
-                "     ► C deep",
+                "     ▶ C deep",
                 "     B2 mid leaf",
                 "   E closed leaf",
                 "   F open leaf",

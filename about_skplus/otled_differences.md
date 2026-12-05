@@ -151,6 +151,11 @@ counts these as changes too, though they change nothing:
   its color scheme. otled asks the terminal for its two colors when it
   starts. A terminal that does not tell them gets the bar in reverse video,
   with a note's mark on it uncolored, and the rules with the dim attribute.
+- The mark of a closed headline is drawn as `▶` (U+25B6). SKPlus's
+  character for it is code page 437's 16, which Unicode gives as `►`
+  (U+25BA, a "pointer"). SKPlus's font draws that as a triangle about as
+  wide as it is tall; today's fonts draw `►` as a flat arrowhead, and `▶`
+  as the triangle. The same character in a headline's text stays `►`.
 - *Headline Indentation* is the option `--indent N`, not a menu entry.
 
 ## Not built
