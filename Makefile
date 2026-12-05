@@ -15,7 +15,7 @@ else
   TARGET_DIR = target/debug
 endif
 
-.PHONY: help build run test fmt clippy clean install check canon json watch diff binpath skpdoc openpdf
+.PHONY: help build run test fmt clippy clean install check canon json watch diff history binpath skpdoc openpdf
 
 help:
 	@echo "Common targets:"
@@ -30,7 +30,8 @@ help:
 	@echo "  canon FILE=  Print canonical dump for FILE"
 	@echo "  json FILE=   Print JSON for FILE"
 	@echo "  watch [OTLDIR=..] [ARGS=..]  Watch dir with watch-otl.sh (default: ~/SKPLUS)"
-	@echo "  diff PREV= CURR= [CURSOR=1]  Canon diff two .OTL files"
+	@echo "  diff PREV= CURR=             What differs between two versions of an outline"
+	@echo "  history FILE= [FIND=text]    The saves of FILE, from the versions otled kept"
 	@echo "  binpath      Print built binary path"
 	@echo "  skpdoc       Build PDF for about_skplus/cmds_key_mappings.md and open"
 	@echo "  %.pdf        Generic: build PDF from Markdown via pandoc"
@@ -94,8 +95,12 @@ watch:
 	./watch-otl.sh $(OTLDIR) -- $(ARGS)
 
 diff:
-	@test -n "$(PREV)" -a -n "$(CURR)" || (echo "Usage: make diff PREV=prev.OTL CURR=curr.OTL [CURSOR=1]" && exit 2)
-	$(CARGO) run $(BUILD_MODE) -- --diff $(PREV) $(CURR) $(if $(CURSOR),--show-cursor,)
+	@test -n "$(PREV)" -a -n "$(CURR)" || (echo "Usage: make diff PREV=prev.OTL CURR=curr.OTL" && exit 2)
+	$(CARGO) run $(BUILD_MODE) -- --diff $(PREV) $(CURR)
+
+history:
+	@test -n "$(FILE)" || (echo "Usage: make history FILE=path/to/file.OTL [FIND=text]" && exit 2)
+	$(CARGO) run $(BUILD_MODE) -- --history $(FILE) $(if $(FIND),--find '$(FIND)',)
 
 binpath:
 	@echo $(TARGET_DIR)/$(BIN)

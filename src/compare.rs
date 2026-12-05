@@ -1,0 +1,630 @@
+//! What differs between two versions of an outline: which headlines the later
+//! one has added, taken away, moved or changed.
+//!
+//! The file gives a headline no name that lasts, so the two versions can be
+//! matched only by what their headlines say. The headlines of both, in order,
+//! are lined up by their text, the way `diff` lines up the lines of two files
+//! (`align`). What does not line up is looked at again: gone in one place and
+//! new in another with the same text and note is a headline that moved; gone
+//! and new in the same place with texts much alike is one whose text changed.
+//! The rest is gone, or new. A headline that lines up may still have another
+//! level, or another note.
+//!
+//! Where the cursor is, what is open or closed and what is marked are left
+//! out: they are how the outline was last looked at, not what it holds.
+
+use crate::outline::Headline;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+
+/// What became of a headline from the old version to the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// In both, with the same text, level and note.
+    Same,
+    /// In both at the same place, but not the same in what is `true`.
+    Changed { text: bool, level: bool, note: bool },
+    /// Only in the old version.
+    Gone,
+    /// Only in the new version.
+    New,
+    /// Its place in the old version; the new one has it elsewhere (`new`).
+    MovedAway,
+    /// Its place in the new version; the old one had it elsewhere (`old`).
+    MovedHere,
+}
+
+/// One line of the two versions seen as one outline: a headline of the old
+/// version, of the new one, or of both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub kind: Kind,
+    /// The headline in the old version, if it has it.
+    pub old: Option<usize>,
+    /// The headline in the new version, if it has it.
+    pub new: Option<usize>,
+}
+
+/// A place with more headlines than this on each side that line up with
+/// nothing is not searched for changed texts: two versions with so little in
+/// common are not two states of one outline, and the search would take long.
+const MOST_TO_PAIR: usize = 40_000;
+
+fn note(h: &Headline) -> &[u8] {
+    h.note.as_deref().unwrap_or(&[])
+}
+
+/// The two versions as one outline, in order: each headline of the old one
+/// and each of the new one is in exactly one step that is its place.
+pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
+    let old_texts: Vec<&[u8]> = old.iter().map(|h| &h.text[..]).collect();
+    let new_texts: Vec<&[u8]> = new.iter().map(|h| &h.text[..]).collect();
+    let pairs = align(&old_texts, &new_texts);
+
+    // Moved: what did not line up, and is in the other version word for word.
+    let mut lined_old = vec![false; old.len()];
+    let mut lined_new = vec![false; new.len()];
+    for &(i, j) in &pairs {
+        (lined_old[i], lined_new[j]) = (true, true);
+    }
+    let mut came: HashMap<(&[u8], &[u8]), VecDeque<usize>> = HashMap::new();
+    for (j, h) in new.iter().enumerate().filter(|(j, _)| !lined_new[*j]) {
+        came.entry((&h.text, note(h))).or_default().push_back(j);
+    }
+    let mut moved_to = vec![None; old.len()];
+    let mut moved_from = vec![None; new.len()];
+    for (i, h) in old.iter().enumerate().filter(|(i, _)| !lined_old[*i]) {
+        let there = came.get_mut(&(&h.text[..], note(h)));
+        if let Some(j) = there.and_then(VecDeque::pop_front) {
+            (moved_to[i], moved_from[j]) = (Some(j), Some(i));
+        }
+    }
+
+    let mut steps = Vec::with_capacity(old.len().max(new.len()));
+    let (mut i, mut j) = (0, 0);
+    let end = (old.len(), new.len());
+    for &(pi, pj) in pairs.iter().chain(std::iter::once(&end)) {
+        // What is between two headlines that line up.
+        let gone: Vec<usize> = (i..pi).collect();
+        let new_here: Vec<usize> = (j..pj).collect();
+        let pair = gone.len() * new_here.len() <= MOST_TO_PAIR;
+        let alike = |g: usize, c: usize| pair && alike(&old[g].text, &new[c].text);
+        let (mut g, mut c) = (0, 0);
+        while g < gone.len() || c < new_here.len() {
+            let (at_old, at_new) = (gone.get(g).copied(), new_here.get(c).copied());
+            match (at_old, at_new) {
+                (Some(o), _) if moved_to[o].is_some() => {
+                    steps.push(step(Kind::MovedAway, Some(o), moved_to[o]));
+                    g += 1;
+                }
+                (_, Some(n)) if moved_from[n].is_some() => {
+                    steps.push(step(Kind::MovedHere, moved_from[n], Some(n)));
+                    c += 1;
+                }
+                (Some(o), Some(n)) if alike(o, n) => {
+                    steps.push(both(old, new, o, n));
+                    (g, c) = (g + 1, c + 1);
+                }
+                // A headline that is like a later new one waits for it.
+                (Some(o), Some(n)) => {
+                    let later = &new_here[c + 1..];
+                    if later
+                        .iter()
+                        .any(|&l| moved_from[l].is_none() && alike(o, l))
+                    {
+                        steps.push(step(Kind::New, None, Some(n)));
+                        c += 1;
+                    } else {
+                        steps.push(step(Kind::Gone, Some(o), None));
+                        g += 1;
+                    }
+                }
+                (Some(o), None) => {
+                    steps.push(step(Kind::Gone, Some(o), None));
+                    g += 1;
+                }
+                (None, Some(n)) => {
+                    steps.push(step(Kind::New, None, Some(n)));
+                    c += 1;
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+        if pi < old.len() {
+            steps.push(both(old, new, pi, pj));
+        }
+        (i, j) = (pi + 1, pj + 1);
+    }
+    steps
+}
+
+fn step(kind: Kind, old: Option<usize>, new: Option<usize>) -> Step {
+    Step { kind, old, new }
+}
+
+/// The step for a headline that both versions have at this place.
+fn both(old: &[Headline], new: &[Headline], o: usize, n: usize) -> Step {
+    let text = old[o].text != new[n].text;
+    let level = old[o].level != new[n].level;
+    let note = note(&old[o]) != note(&new[n]);
+    let kind = match text || level || note {
+        true => Kind::Changed { text, level, note },
+        false => Kind::Same,
+    };
+    step(kind, Some(o), Some(n))
+}
+
+/// Two texts are much alike: what they have in common, in order, is at least
+/// six tenths of the two together.
+fn alike(a: &[u8], b: &[u8]) -> bool {
+    let needed = |common: usize| 10 * 2 * common >= 6 * (a.len() + b.len());
+    // The shorter text is the most they can have in common.
+    if a.is_empty() || b.is_empty() || !needed(a.len().min(b.len())) {
+        return false;
+    }
+    needed(lengths(a.iter(), b.iter())[b.len()] as usize)
+}
+
+/// How many headlines a save added, took away and changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub added: usize,
+    pub gone: usize,
+    /// With another text, level or note at their place.
+    pub changed: usize,
+    pub moved: usize,
+    /// The first headline that is gone, in the old version.
+    pub first_gone: Option<usize>,
+}
+
+impl Summary {
+    /// Nothing that the outline holds differs: at most the cursor, what is
+    /// open, or what is marked.
+    pub fn nothing(&self) -> bool {
+        self.added + self.gone + self.changed + self.moved == 0
+    }
+}
+
+pub fn summary(steps: &[Step]) -> Summary {
+    let mut sum = Summary::default();
+    for step in steps {
+        match step.kind {
+            Kind::Same | Kind::MovedHere => {}
+            Kind::Changed { .. } => sum.changed += 1,
+            Kind::New => sum.added += 1,
+            Kind::MovedAway => sum.moved += 1,
+            Kind::Gone => {
+                sum.gone += 1;
+                sum.first_gone = sum.first_gone.or(step.old);
+            }
+        }
+    }
+    sum
+}
+
+/// A line of a note in two versions of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteLine<'a> {
+    Same(&'a [u8]),
+    Gone(&'a [u8]),
+    New(&'a [u8]),
+}
+
+/// The lines of two versions of a note as one, lined up as headlines are.
+pub fn note_lines<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<NoteLine<'a>> {
+    let lines = |note: &'a [u8]| -> Vec<&'a [u8]> {
+        if note.is_empty() {
+            return Vec::new();
+        }
+        let ends = note.strip_suffix(b"\n").unwrap_or(note);
+        ends.split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .collect()
+    };
+    let (old, new) = (lines(old), lines(new));
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let end = (old.len(), new.len());
+    for (pi, pj) in align(&old, &new).into_iter().chain([end]) {
+        out.extend(old[i..pi].iter().map(|line| NoteLine::Gone(line)));
+        out.extend(new[j..pj].iter().map(|line| NoteLine::New(line)));
+        if pi < old.len() {
+            out.push(NoteLine::Same(old[pi]));
+        }
+        (i, j) = (pi + 1, pj + 1);
+    }
+    out
+}
+
+/// Line two lists up: the pairs of places, in order, of a longest list of
+/// items that both have in the same order. (What `diff` does with lines.)
+pub fn align<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+    // Each distinct item gets a number, so that comparing is cheap.
+    let mut numbers: HashMap<&T, u32> = HashMap::new();
+    let mut number = |item| {
+        let next = numbers.len() as u32;
+        *numbers.entry(item).or_insert(next)
+    };
+    let a: Vec<u32> = a.iter().map(&mut number).collect();
+    let b: Vec<u32> = b.iter().map(&mut number).collect();
+    let mut pairs = Vec::new();
+    line_up(&a, &b, 0, 0, &mut pairs);
+    pairs
+}
+
+/// `align` for `a` and `b`, which start at `a0` and `b0` of the whole lists.
+fn line_up(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, usize)>) {
+    // What both start with and what both end with lines up as it is. After a
+    // save that is nearly all of the outline.
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    pairs.extend((0..head).map(|k| (a0 + k, b0 + k)));
+    let (a, b, a0, b0) = (&a[head..], &b[head..], a0 + head, b0 + head);
+    let tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a_mid, b_mid) = (&a[..a.len() - tail], &b[..b.len() - tail]);
+    middle(a_mid, b_mid, a0, b0, pairs);
+    pairs.extend((0..tail).map(|k| (a0 + a_mid.len() + k, b0 + b_mid.len() + k)));
+}
+
+/// The part that neither starts nor ends alike, by halves (Hirschberg's way,
+/// which needs room for one row of the table and not for all of it): cut `a`
+/// in two, find where to cut `b` so that the two halves together have as much
+/// in common as the whole, and line up each half.
+fn middle(a: &[u32], b: &[u32], a0: usize, b0: usize, pairs: &mut Vec<(usize, usize)>) {
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    if a.len() == 1 {
+        if let Some(at) = b.iter().position(|y| *y == a[0]) {
+            pairs.push((a0, b0 + at));
+        }
+        return;
+    }
+    let half = a.len() / 2;
+    let before = lengths(a[..half].iter(), b.iter());
+    let after = lengths(a[half..].iter().rev(), b.iter().rev());
+    let common = |cut: usize| before[cut] + after[b.len() - cut];
+    let mut cut = 0;
+    for at in 1..=b.len() {
+        if common(at) > common(cut) {
+            cut = at;
+        }
+    }
+    line_up(&a[..half], &b[..cut], a0, b0, pairs);
+    line_up(&a[half..], &b[cut..], a0 + half, b0 + cut, pairs);
+}
+
+/// How much `a` has in common, in order, with each start of `b`: the last row
+/// of the table of longest common subsequences. `[n]` is for the first `n`
+/// items of `b`.
+fn lengths<'a, T: PartialEq + 'a>(
+    a: impl Iterator<Item = &'a T>,
+    b: impl Iterator<Item = &'a T>,
+) -> Vec<u32> {
+    let b: Vec<&T> = b.collect();
+    let mut row = vec![0u32; b.len() + 1];
+    for x in a {
+        let mut diagonal = 0; // the row before, one to the left
+        for (at, y) in b.iter().enumerate() {
+            let above = row[at + 1];
+            row[at + 1] = if x == *y {
+                diagonal + 1
+            } else {
+                above.max(row[at])
+            };
+            diagonal = above;
+        }
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outline::Editor;
+    use std::fs;
+    use std::path::Path;
+
+    /// The longest common subsequence's length, from the whole table.
+    fn longest(a: &[u8], b: &[u8]) -> usize {
+        let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in 0..a.len() {
+            for j in 0..b.len() {
+                table[i + 1][j + 1] = match a[i] == b[j] {
+                    true => table[i][j] + 1,
+                    false => table[i][j + 1].max(table[i + 1][j]),
+                };
+            }
+        }
+        table[a.len()][b.len()]
+    }
+
+    #[test]
+    fn two_lists_line_up_as_long_as_can_be() {
+        assert_eq!(align::<u8>(&[], &[]), []);
+        assert_eq!(align(b"abc", b""), []);
+        assert_eq!(align(b"abc", b"abc"), [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(align(b"abcd", b"acd"), [(0, 0), (2, 1), (3, 2)]);
+        assert_eq!(align(b"xaby", b"abz"), [(1, 0), (2, 1)]);
+        // Random lists of few distinct items: the pairs are of equal items, go
+        // up in both, and are as many as the whole table says there can be.
+        let mut seed: u32 = 1988;
+        let mut next = move |below: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % below
+        };
+        for round in 0..2000 {
+            let kinds = 2 + round % 5;
+            let a: Vec<u8> = (0..next(30)).map(|_| next(kinds) as u8).collect();
+            let b: Vec<u8> = (0..next(30)).map(|_| next(kinds) as u8).collect();
+            let pairs = align(&a, &b);
+            assert!(pairs.iter().all(|&(i, j)| a[i] == b[j]), "{a:?} {b:?}");
+            assert!(
+                pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+                "{a:?} {b:?} {pairs:?}"
+            );
+            assert_eq!(pairs.len(), longest(&a, &b), "{a:?} {b:?} {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn texts_much_alike() {
+        assert!(alike(b"C deepC2 deep", b"C deep"));
+        assert!(alike(b"Call the plumber", b"Call the plumber Tuesday"));
+        assert!(alike(b"milk", b"Milk"));
+        assert!(!alike(b"Call the plumber", b"Buy a new ladder"));
+        assert!(!alike(b"", b""));
+        assert!(!alike(b"a", b""));
+        assert!(!alike(b"a", b"a much longer text"));
+    }
+
+    fn outline(lines: &[(usize, &str, &str)]) -> Vec<Headline> {
+        let mut ed = Editor::new();
+        let mut made = Vec::new();
+        for &(level, text, note) in lines {
+            let mut h = ed.headlines()[0].clone();
+            h.level = level;
+            h.text = text.as_bytes().to_vec();
+            h.note = (!note.is_empty()).then(|| note.as_bytes().to_vec());
+            made.push(h);
+        }
+        ed.set_changed(false);
+        made
+    }
+
+    /// The steps as `otl --diff` marks them, with the places in both versions.
+    fn marks(old: &[Headline], new: &[Headline]) -> Vec<String> {
+        let text = |h: &Headline| String::from_utf8_lossy(&h.text).into_owned();
+        compare(old, new)
+            .iter()
+            .map(|s| {
+                let (o, n) = (s.old.map(|o| &old[o]), s.new.map(|n| &new[n]));
+                match s.kind {
+                    Kind::Same => format!("  {}", text(n.unwrap())),
+                    Kind::Gone => format!("- {}", text(o.unwrap())),
+                    Kind::New => format!("+ {}", text(n.unwrap())),
+                    Kind::MovedAway => format!("< {}", text(o.unwrap())),
+                    Kind::MovedHere => format!("> {}", text(n.unwrap())),
+                    Kind::Changed {
+                        text: t,
+                        level,
+                        note,
+                    } => {
+                        let mut line = format!("~ {}", text(n.unwrap()));
+                        if t {
+                            line += &format!(" (was {})", text(o.unwrap()));
+                        }
+                        if level {
+                            line += " (level)";
+                        }
+                        if note {
+                            line += " (note)";
+                        }
+                        line
+                    }
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_became_of_each_headline() {
+        let old = outline(&[
+            (0, "A", ""),
+            (1, "B", "a note"),
+            (1, "C", ""),
+            (0, "D", ""),
+            (1, "Call the plumber", ""),
+            (1, "E", "one\r\ntwo"),
+            (0, "F", ""),
+        ]);
+        // Nothing differs.
+        assert!(compare(&old, &old).iter().all(|s| s.kind == Kind::Same));
+        assert!(summary(&compare(&old, &old)).nothing());
+        let new = outline(&[
+            (0, "A", ""),
+            (1, "C", ""),
+            (0, "D", ""),
+            (1, "Call the plumber Tuesday", ""),
+            (2, "E", "one\r\nthree"),
+            (1, "New", ""),
+            (0, "F", ""),
+            (1, "B", "a note"),
+        ]);
+        assert_eq!(
+            marks(&old, &new),
+            [
+                "  A",
+                "< B",
+                "  C",
+                "  D",
+                "~ Call the plumber Tuesday (was Call the plumber)",
+                "~ E (level) (note)",
+                "+ New",
+                "  F",
+                "> B",
+            ]
+        );
+        let sum = summary(&compare(&old, &new));
+        assert_eq!((sum.added, sum.gone, sum.changed, sum.moved), (1, 0, 2, 1));
+        assert_eq!(sum.first_gone, None);
+        // The other way round, what was new is gone.
+        assert_eq!(
+            marks(&new, &old),
+            [
+                "  A",
+                "> B",
+                "  C",
+                "  D",
+                "~ Call the plumber (was Call the plumber Tuesday)",
+                "~ E (level) (note)",
+                "- New",
+                "  F",
+                "< B",
+            ]
+        );
+        assert_eq!(summary(&compare(&new, &old)).first_gone, Some(5));
+        // The same text with another note has not moved: it is gone and new.
+        let noted = outline(&[(0, "A", ""), (0, "C", ""), (0, "B", "x")]);
+        let other = outline(&[(0, "B", "y"), (0, "A", ""), (0, "C", "")]);
+        assert_eq!(marks(&noted, &other), ["+ B", "  A", "  C", "- B"]);
+        // A headline whose text changed waits for the new headlines before it.
+        let old = outline(&[(0, "A", ""), (0, "Call the plumber", ""), (0, "Z", "")]);
+        let new = outline(&[
+            (0, "A", ""),
+            (0, "First", ""),
+            (0, "Second", ""),
+            (0, "Call the plumber Tuesday", ""),
+            (0, "Z", ""),
+        ]);
+        assert_eq!(
+            marks(&old, &new),
+            [
+                "  A",
+                "+ First",
+                "+ Second",
+                "~ Call the plumber Tuesday (was Call the plumber)",
+                "  Z",
+            ]
+        );
+        // From nothing, and to nothing.
+        assert_eq!(marks(&[], &new[..2]), ["+ A", "+ First"]);
+        assert_eq!(marks(&new[..2], &[]), ["- A", "- First"]);
+        assert!(compare(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn two_outlines_with_little_in_common_are_not_searched_for_changed_texts() {
+        let texts = |tag: &str, count: usize| -> Vec<(usize, String, &str)> {
+            (0..count)
+                .map(|n| (0, format!("headline {tag} {n}"), ""))
+                .collect()
+        };
+        let lines = |all: &[(usize, String, &str)]| {
+            let all: Vec<(usize, &str, &str)> = all.iter().map(|l| (l.0, &l.1[..], l.2)).collect();
+            outline(&all)
+        };
+        // 200 by 200 is searched: every text is like its partner.
+        let (old, new) = (lines(&texts("a", 200)), lines(&texts("b", 200)));
+        let sum = summary(&compare(&old, &new));
+        assert_eq!((sum.changed, sum.gone, sum.added), (200, 0, 0));
+        // 201 by 200 is not.
+        let old = lines(&texts("a", 201));
+        let sum = summary(&compare(&old, &new));
+        assert_eq!((sum.changed, sum.gone, sum.added), (0, 201, 200));
+    }
+
+    #[test]
+    fn the_lines_of_a_note_line_up() {
+        use NoteLine::*;
+        assert_eq!(note_lines(b"", b""), []);
+        assert_eq!(note_lines(b"", b"one"), [New(b"one")]);
+        assert_eq!(
+            note_lines(b"one\r\ntwo\r\nthree", b"one\r\n2\r\nthree\r\nfour\r\n"),
+            [
+                Same(b"one"),
+                Gone(b"two"),
+                New(b"2"),
+                Same(b"three"),
+                New(b"four")
+            ]
+        );
+        // An empty line is a line.
+        assert_eq!(
+            note_lines(b"a\r\n\r\nb", b"a\r\nb"),
+            [Same(b"a"), Gone(b""), Same(b"b")]
+        );
+    }
+
+    /// Every recording is an outline before and after known keys. For each:
+    /// every headline of both versions has its one place in the steps, in
+    /// order; what is called the same is the same, what is called moved has
+    /// the same text and note, and nothing differs only if nothing does.
+    #[test]
+    fn the_recordings_compare_soundly() {
+        let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases");
+        let mut compared = 0;
+        for entry in fs::read_dir(cases).unwrap() {
+            let dir = entry.unwrap().path();
+            let (Ok(before), Ok(after)) =
+                (fs::read(dir.join("in.OTL")), fs::read(dir.join("out.OTL")))
+            else {
+                continue; // a case that started without a file
+            };
+            let case = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let old = Editor::from_otl(&before).unwrap().headlines().to_vec();
+            let new = Editor::from_otl(&after).unwrap().headlines().to_vec();
+            let steps = compare(&old, &new);
+            let places = |of: fn(&Step) -> Option<usize>, not: Kind| -> Vec<usize> {
+                let here = steps.iter().filter(|s| s.kind != not);
+                here.filter_map(of).collect()
+            };
+            assert_eq!(
+                places(|s| s.old, Kind::MovedHere),
+                (0..old.len()).collect::<Vec<_>>(),
+                "{case}: the old version's headlines"
+            );
+            assert_eq!(
+                places(|s| s.new, Kind::MovedAway),
+                (0..new.len()).collect::<Vec<_>>(),
+                "{case}: the new version's headlines"
+            );
+            let plain = |h: &Headline| (h.level, h.text.clone(), note(h).to_vec());
+            for s in &steps {
+                let (o, n) = (s.old.map(|o| &old[o]), s.new.map(|n| &new[n]));
+                match s.kind {
+                    Kind::Same => assert_eq!(plain(o.unwrap()), plain(n.unwrap()), "{case}"),
+                    Kind::MovedAway | Kind::MovedHere => {
+                        let (o, n) = (o.unwrap(), n.unwrap());
+                        assert_eq!((&o.text, note(o)), (&n.text, note(n)), "{case}");
+                    }
+                    Kind::Changed {
+                        text,
+                        level,
+                        note: noted,
+                    } => {
+                        let (o, n) = (o.unwrap(), n.unwrap());
+                        assert!(text || level || noted, "{case}");
+                        assert_eq!(text, o.text != n.text, "{case}");
+                        assert_eq!(level, o.level != n.level, "{case}");
+                        assert_eq!(noted, note(o) != note(n), "{case}");
+                    }
+                    Kind::Gone => assert!(o.is_some() && n.is_none(), "{case}"),
+                    Kind::New => assert!(o.is_none() && n.is_some(), "{case}"),
+                }
+            }
+            let same = old.iter().map(plain).eq(new.iter().map(plain));
+            assert_eq!(summary(&steps).nothing(), same, "{case}");
+            // And back: what was new is gone, what was gone is new.
+            let back = summary(&compare(&new, &old));
+            let there = summary(&steps);
+            assert_eq!(back.nothing(), there.nothing(), "{case}");
+            compared += 1;
+        }
+        assert!(compared > 1000, "{compared} recordings compared");
+    }
+}

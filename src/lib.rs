@@ -1,5 +1,6 @@
 //! What `otl` and the editor share. Nothing here knows about a terminal.
 
+pub mod compare;
 pub mod format;
 pub mod key;
 pub mod note;

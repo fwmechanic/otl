@@ -1,16 +1,21 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
+use otl::compare::{compare, note_lines, summary, Kind, NoteLine, Step};
 use otl::format::*;
+use otl::outline::{Editor, Headline};
+use otl::versions::{self, Version};
 
 fn usage(prog: &str) -> ! {
     eprintln!(
         "Usage: {prog} <file | -> \
          [--json] [--dump] [--offsets] [--validate] \
          [--enc cp437|latin1|ascii|utf8] [--text] [--canon] \
-         [--show-cursor] \
-         [--diff <prev> <curr>]"
+         [--show-cursor]\n       \
+         {prog} --diff <old> <new>\n       \
+         {prog} --history <file>... [--find <text>]"
     );
     std::process::exit(2);
 }
@@ -298,96 +303,252 @@ fn validate(outline: &Outline) {
     }
 }
 
-/**************
- * --diff mode
- **************/
-fn diff_two_recs(prev: &Rec, curr: &Rec, show_cursor: bool) -> Vec<String> {
-    let mut changes = Vec::new();
-    if prev.attr != curr.attr {
-        changes.push(format!(
-            "  attr: {} -> {}",
-            fmt_attr_bits(prev.attr, show_cursor),
-            fmt_attr_bits(curr.attr, show_cursor)
-        ));
-    }
-    if prev.open_word != curr.open_word {
-        changes.push(format!(
-            "  open: {} -> {}",
-            open_field(prev.open_word),
-            open_field(curr.open_word)
-        ));
-    }
-    if prev.delta != curr.delta {
-        changes.push(format!(
-            "  delta: {} -> {}",
-            delta_field(prev.delta),
-            delta_field(curr.delta)
-        ));
-    }
-    if prev.len_text != curr.len_text {
-        changes.push(format!(
-            "  textLen: {:04x} -> {:04x}",
-            prev.len_text as u16, curr.len_text as u16
-        ));
-    }
-    if prev.term != curr.term {
-        changes.push(format!(
-            "  term: 0x{:02x} -> 0x{:02x}",
-            prev.term, curr.term
-        ));
-    }
-    if prev.note_len != curr.note_len {
-        changes.push(format!(
-            "  noteLen: {:04x} -> {:04x}",
-            prev.note_len as u16, curr.note_len as u16
-        ));
-    }
-    let prev_note = prev.note.as_deref().unwrap_or("");
-    let curr_note = curr.note.as_deref().unwrap_or("");
-    if prev_note != curr_note {
-        if prev.note_len == curr.note_len {
-            changes.push("  note: (text changed)".to_string());
-        } else {
-            changes.push("  note: (length and text changed)".to_string());
-        }
-    }
-    changes
+/*********************************************
+ * --diff and --history: what a save changed
+ *********************************************/
+
+/// A version of an outline: its bytes and its headlines.
+struct Held {
+    bytes: Vec<u8>,
+    lines: Vec<Headline>,
 }
 
-fn diff_mode(prev: &[Rec], curr: &[Rec], show_cursor: bool) -> String {
-    // Greedy match by heading text (first unmatched occurrence)
-    let mut out = String::new();
-    let mut used_prev = vec![false; prev.len()];
+fn read_version(path: &Path) -> io::Result<Held> {
+    let bytes = fs::read(path)?;
+    let lines = Editor::from_otl(&bytes)?.headlines().to_vec();
+    Ok(Held { bytes, lines })
+}
 
-    for c in curr.iter() {
-        // find first unmatched prev with identical text
-        let mut match_idx: Option<usize> = None;
-        for (j, p) in prev.iter().enumerate() {
-            if !used_prev[j] && p.text == c.text {
-                match_idx = Some(j);
-                break;
+fn note_of(h: &Headline) -> &[u8] {
+    h.note.as_deref().unwrap_or(&[])
+}
+
+fn shown(text: &[u8]) -> String {
+    decode_bytes(text, ENCODINGS[0])
+}
+
+/// What a step is marked with, and what is said behind its headline.
+fn mark(step: &Step, old: &[Headline], new: &[Headline]) -> (char, String) {
+    let (o, n) = (step.old.map(|o| &old[o]), step.new.map(|n| &new[n]));
+    let levels = |o: &Headline, n: &Headline| format!("level {} -> {}", o.level + 1, n.level + 1);
+    match (step.kind, o, n) {
+        (Kind::Same, ..) => (' ', String::new()),
+        (Kind::Gone, ..) => ('-', String::new()),
+        (Kind::New, ..) => ('+', String::new()),
+        (Kind::MovedAway, ..) => ('<', String::new()),
+        (Kind::MovedHere, Some(o), Some(n)) if o.level != n.level => ('>', levels(o, n)),
+        (Kind::MovedHere, ..) => ('>', String::new()),
+        (Kind::Changed { text, level, note }, Some(o), Some(n)) => {
+            let mut said = Vec::new();
+            if text {
+                said.push(format!("was: {}", shown(&o.text)));
             }
+            if level {
+                said.push(levels(o, n));
+            }
+            if note {
+                said.push("note changed".to_string());
+            }
+            ('~', said.join(", "))
         }
-        if let Some(j) = match_idx {
-            used_prev[j] = true;
-            let changes = diff_two_recs(&prev[j], c, show_cursor);
-            if !changes.is_empty() {
-                out.push_str(&format!("~ \"{}\"\n", c.text));
-                for line in changes {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            }
-        } else {
-            out.push_str(&format!("+ \"{}\"\n", c.text));
+        (Kind::Changed { .. }, ..) => ('~', String::new()),
+    }
+}
+
+/// The two versions as one outline, with a mark on each line that differs:
+/// `<` moved away, `>` moved here, `~` changed, `-` gone, `+` new. Of what is
+/// the same in both, only the line before and the line after a difference.
+/// A note's lines are behind `|`, under their headline.
+fn render_diff(old: &[Headline], new: &[Headline], steps: &[Step]) -> String {
+    // Each line, and whether it is one that differs.
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    for step in steps {
+        let (o, n) = (step.old.map(|o| &old[o]), step.new.map(|n| &new[n]));
+        let (mark, said) = mark(step, old, new);
+        // Where it is now, or else where it was.
+        let h = match step.kind {
+            Kind::Gone | Kind::MovedAway => o,
+            _ => n,
+        };
+        let Some(h) = h else { continue };
+        let indent = "  ".repeat(h.level);
+        let mut line = format!("{mark} {indent}{}", shown(&h.text));
+        if !said.is_empty() {
+            line += &format!("    {said}");
+        }
+        lines.push((step.kind != Kind::Same, line.trim_end().to_string()));
+        // The note of a headline that is gone or new, and what changed in one.
+        let (was, is) = (o.map_or(&[][..], note_of), n.map_or(&[][..], note_of));
+        let noted = match step.kind {
+            Kind::Gone => note_lines(was, &[]),
+            Kind::New => note_lines(&[], is),
+            Kind::Changed { note: true, .. } => note_lines(was, is),
+            _ => Vec::new(),
+        };
+        for line in noted {
+            let (mark, text) = match line {
+                NoteLine::Same(_) => continue,
+                NoteLine::Gone(text) => ('-', text),
+                NoteLine::New(text) => ('+', text),
+            };
+            let line = format!("{mark} {indent}  | {}", shown(text));
+            lines.push((true, line.trim_end().to_string()));
         }
     }
-    for (j, p) in prev.iter().enumerate() {
-        if !used_prev[j] {
-            out.push_str(&format!("- \"{}\"\n", p.text));
+    let mut out = String::new();
+    let mut last = None;
+    for (at, (_, line)) in lines.iter().enumerate() {
+        let near = |at: Option<usize>| at.and_then(|at| lines.get(at)).is_some_and(|l| l.0);
+        if !(near(Some(at)) || near(at.checked_sub(1)) || near(Some(at + 1))) {
+            continue;
         }
+        if last.is_some_and(|last| last + 1 != at) || (last.is_none() && at > 0) {
+            out.push_str("  ...\n");
+        }
+        out.push_str(line);
+        out.push('\n');
+        last = Some(at);
+    }
+    if last.is_some_and(|last| last + 1 < lines.len()) {
+        out.push_str("  ...\n");
     }
     out
+}
+
+/// `--diff OLD NEW`.
+fn diff_mode(old: &Path, new: &Path) -> io::Result<String> {
+    let read = |path: &Path| {
+        read_version(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    };
+    let (old, new) = (read(old)?, read(new)?);
+    let steps = compare(&old.lines, &new.lines);
+    Ok(if !summary(&steps).nothing() {
+        render_diff(&old.lines, &new.lines, &steps)
+    } else if old.bytes == new.bytes {
+        "The two files are the same.\n".to_string()
+    } else {
+        "No difference in the headlines or their notes: \
+         only in the cursor's place, in what is open, or in what is marked.\n"
+            .to_string()
+    })
+}
+
+/// The versions `--history` is to read, oldest first. One file: its kept
+/// versions (`.kbackup` beside it) and then the file itself, named by when it
+/// was written, as it will be when it is kept. Several files: those, in the
+/// order given, each named by its file name.
+fn versions_of(files: &[String]) -> io::Result<Vec<Version>> {
+    if let [file] = files {
+        let path = PathBuf::from(file);
+        let mut all = versions::kept(&path)?;
+        match fs::metadata(&path).and_then(|meta| meta.modified()) {
+            Ok(written) => all.push(Version {
+                name: versions::stamp(written),
+                path,
+            }),
+            Err(e) if all.is_empty() => {
+                return Err(io::Error::new(e.kind(), format!("{file}: {e}")));
+            }
+            Err(_) => {} // the file is gone, and its old versions are still there
+        }
+        return Ok(all);
+    }
+    let named = |file: &String| {
+        let path = PathBuf::from(file);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Version {
+            name: name.into_owned(),
+            path,
+        }
+    };
+    Ok(files.iter().map(named).collect())
+}
+
+/// `--history`: the saves, newest first, one line each: the version's name,
+/// how many headlines the save added (`+`), took away (`-`) and changed or
+/// moved (`~`), and the first one it took away. With `find`, only the saves in
+/// which a headline with that text came, went or changed, each with those
+/// headlines under it. A version that cannot be read is named as such, and
+/// the one after it is compared with the one before it.
+fn history(versions: &[Version], find: Option<&str>) -> String {
+    let width = versions.iter().map(|v| v.name.chars().count()).max();
+    let width = width.unwrap_or(0);
+    let mut lines = Vec::new();
+    let mut before: Option<Held> = None;
+    for version in versions {
+        let name = format!("{:width$}", version.name);
+        let read = match read_version(&version.path) {
+            Ok(read) => read,
+            Err(e) => {
+                if find.is_none() {
+                    lines.push(format!("{name}  cannot be read: {e}"));
+                }
+                continue;
+            }
+        };
+        let Some(old) = before.replace(read) else {
+            if find.is_none() {
+                let count = before.as_ref().map_or(0, |read| read.lines.len());
+                lines.push(format!("{name}  the oldest version: {count} headlines"));
+            }
+            continue;
+        };
+        let new = before.as_ref().unwrap();
+        let steps = compare(&old.lines, &new.lines);
+        let sum = summary(&steps);
+        if let Some(find) = find {
+            let has = |h: Option<&Headline>| {
+                h.is_some_and(|h| shown(&h.text).to_lowercase().contains(&find.to_lowercase()))
+            };
+            let found: Vec<String> = steps
+                .iter()
+                .filter(|s| !matches!(s.kind, Kind::Same | Kind::MovedHere))
+                .filter(|s| has(s.old.map(|o| &old.lines[o])) || has(s.new.map(|n| &new.lines[n])))
+                .map(|s| {
+                    let (mark, said) = mark(s, &old.lines, &new.lines);
+                    let h = match s.new {
+                        Some(n) if s.kind != Kind::MovedAway => &new.lines[n],
+                        _ => &old.lines[s.old.unwrap()],
+                    };
+                    let said = match (s.kind, said.is_empty()) {
+                        (Kind::MovedAway, _) => "    moved".to_string(),
+                        (_, true) => String::new(),
+                        (_, false) => format!("    {said}"),
+                    };
+                    format!("    {mark} {}{said}", shown(&h.text))
+                })
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            // Under the save's line; the list is turned round below.
+            lines.extend(found.into_iter().rev());
+        }
+        lines.push(if old.bytes == new.bytes {
+            format!("{name}  the same file again")
+        } else if sum.nothing() {
+            format!("{name}  view only")
+        } else {
+            let counts = format!(
+                "{:>4} {:>4} {:>4}",
+                format!("+{}", sum.added),
+                format!("-{}", sum.gone),
+                format!("~{}", sum.changed + sum.moved)
+            );
+            match sum.first_gone {
+                Some(gone) => format!(
+                    "{name}  {counts}   took away: {}",
+                    shown(&old.lines[gone].text)
+                ),
+                None => format!("{name}  {counts}"),
+            }
+        });
+    }
+    lines.reverse();
+    match (lines.is_empty(), find) {
+        (true, Some(find)) => format!("No save has changed a headline with {find:?}.\n"),
+        _ => lines.iter().map(|line| format!("{line}\n")).collect(),
+    }
 }
 
 fn main() {
@@ -409,25 +570,43 @@ fn load(file: &str, enc: &str) -> io::Result<Outline> {
 }
 
 fn run() -> io::Result<()> {
-    // Fast path: --diff <prev> <curr> [--show-cursor]
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    if raw_args.first().map(|s| s.as_str()) == Some("--diff") {
-        // Accept optional --show-cursor as a trailing flag
-        let show_cursor = raw_args.iter().any(|s| s == "--show-cursor");
-        let paths: Vec<&str> = raw_args
-            .iter()
-            .skip(1)
-            .filter(|s| s.as_str() != "--show-cursor")
-            .map(|s| s.as_str())
-            .collect();
-        if paths.len() != 2 {
-            usage(&env::args().next().unwrap_or_else(|| "otl".into()));
+    let prog = || env::args().next().unwrap_or_else(|| "otl".into());
+    match raw_args.first().map(|s| s.as_str()) {
+        Some("--diff") => {
+            let [_, old, new] = &raw_args[..] else {
+                usage(&prog());
+            };
+            print!("{}", diff_mode(Path::new(old), Path::new(new))?);
+            return Ok(());
         }
-        let prev = load(paths[0], ENCODINGS[0])?;
-        let curr = load(paths[1], ENCODINGS[0])?;
-        let report = diff_mode(&prev.recs, &curr.recs, show_cursor);
-        print!("{report}");
-        return Ok(());
+        Some("--history") => {
+            let mut files = Vec::new();
+            let mut find = None;
+            let mut rest = raw_args[1..].iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--find" => match rest.next() {
+                        Some(text) if find.is_none() && !text.is_empty() => find = Some(text),
+                        _ => usage(&prog()),
+                    },
+                    _ => files.push(arg.clone()),
+                }
+            }
+            if files.is_empty() {
+                usage(&prog());
+            }
+            let versions = versions_of(&files)?;
+            if let ([file], [_]) = (&files[..], &versions[..]) {
+                eprintln!(
+                    "otl: {file} has no kept versions in {} beside it (otled keeps one at each save)",
+                    versions::KEPT_DIR
+                );
+            }
+            print!("{}", history(&versions, find.map(|s| s.as_str())));
+            return Ok(());
+        }
+        _ => {}
     }
 
     // Normal modes
@@ -501,6 +680,213 @@ fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of a recorded case: SKPlus's outline before known keys (`in.OTL`)
+    /// and after them (`out.OTL`).
+    fn case(name: &str, file: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/cases")
+            .join(name)
+            .join(file)
+    }
+
+    #[test]
+    fn diff_marks_what_differs() {
+        let diff = |name: &str| diff_mode(&case(name, "in.OTL"), &case(name, "out.OTL")).unwrap();
+        // A block of three headlines moved to the outline's end.
+        assert_eq!(
+            diff("block-transfer"),
+            concat!(
+                "  A top\n",
+                "<   B kid\n",
+                "<     C deep\n",
+                "<     C2 deep\n",
+                "    D kid\n",
+                "  ...\n",
+                "    K kid\n",
+                ">   B kid\n",
+                ">     C deep\n",
+                ">     C2 deep\n",
+            )
+        );
+        // Two headlines joined: the text of one changed, and the other is gone.
+        assert_eq!(
+            diff("join-before"),
+            concat!(
+                "  ...\n",
+                "    B kid\n",
+                "~     C deepC2 deep    was: C deep\n",
+                "-     C2 deep\n",
+                "    D kid\n",
+                "  ...\n",
+            )
+        );
+        // A headline deleted: those under it are a level up.
+        assert_eq!(
+            diff("delete-headline-kids"),
+            concat!(
+                "- A top\n",
+                "~ B kid    level 2 -> 1\n",
+                "~   C deep    level 3 -> 2\n",
+                "~   C2 deep    level 3 -> 2\n",
+                "~ D kid    level 2 -> 1\n",
+                "~ D2 kid    level 2 -> 1\n",
+                "  E top\n",
+                "  ...\n",
+            )
+        );
+        // A note with another first line: the lines that differ, behind `|`.
+        assert_eq!(
+            diff("note-date"),
+            concat!(
+                "~ first    note changed\n",
+                "-   | alpha beta gamma\n",
+                "+   | 12:56pm Dec 05,2026alpha beta gamma\n",
+                "  second\n",
+                "  ...\n",
+            )
+        );
+        // Only the marks of a block differ, or only the cursor's place.
+        for name in ["block-add-line", "char-right"] {
+            assert!(
+                diff(name).starts_with("No difference in the headlines"),
+                "{name}"
+            );
+        }
+        let same = case("char-right", "in.OTL");
+        assert_eq!(
+            diff_mode(&same, &same).unwrap(),
+            "The two files are the same.\n"
+        );
+        // A file that is no outline is an error that names it.
+        let keys = case("char-right", "keys.txt");
+        let why = diff_mode(&same, &keys).unwrap_err().to_string();
+        assert!(why.contains("keys.txt: "), "{why}");
+    }
+
+    /// A headline that is gone or new shows its note; one that moved does not.
+    #[test]
+    fn diff_shows_the_note_of_a_headline_that_is_gone_or_new() {
+        let line = |level: usize, text: &str, note: &str| {
+            let mut h = Editor::new().headlines()[0].clone();
+            h.level = level;
+            h.text = text.as_bytes().to_vec();
+            h.note = (!note.is_empty()).then(|| note.as_bytes().to_vec());
+            h
+        };
+        let old = [
+            line(0, "A", ""),
+            line(1, "Gone", "its note\r\nof two lines"),
+            line(1, "Moved", "stays"),
+            line(0, "Z", ""),
+        ];
+        let new = [
+            line(0, "A", ""),
+            line(0, "Z", ""),
+            line(1, "Moved", "stays"),
+            line(1, "New", "noted"),
+        ];
+        assert_eq!(
+            render_diff(&old, &new, &compare(&old, &new)),
+            concat!(
+                "  A\n",
+                "-   Gone\n",
+                "-     | its note\n",
+                "-     | of two lines\n",
+                "<   Moved\n",
+                "  Z\n",
+                ">   Moved\n",
+                "+   New\n",
+                "+     | noted\n",
+            )
+        );
+    }
+
+    #[test]
+    fn history_lists_the_saves_newest_first() {
+        let dir = std::env::temp_dir().join(format!("otl-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kept = dir.join(versions::KEPT_DIR);
+        fs::create_dir_all(&kept).unwrap();
+        let copy = |name: &str, file: &str, to: PathBuf| {
+            fs::copy(case(name, file), to).unwrap();
+        };
+        // The outline; a block copied; the same file again; the block's marks
+        // only; a file cut short; and, as the file is now, a block deleted.
+        copy("block-copy", "in.OTL", kept.join("T.OTL.20261205_100000"));
+        copy("block-copy", "out.OTL", kept.join("T.OTL.20261205_100500"));
+        copy(
+            "block-copy",
+            "out.OTL",
+            kept.join("T.OTL.20261205_100500-2"),
+        );
+        copy(
+            "block-add-line",
+            "out.OTL",
+            kept.join("T.OTL.20261205_101000"),
+        );
+        fs::write(kept.join("T.OTL.20261205_101500"), [0x1a, 0x93, 0x1a]).unwrap();
+        copy("block-delete", "out.OTL", dir.join("T.OTL"));
+        let file = dir.join("T.OTL").to_string_lossy().into_owned();
+        let versions = versions_of(std::slice::from_ref(&file)).unwrap();
+        assert_eq!(versions.len(), 6);
+        let now = versions[5].name.clone();
+        assert_eq!(now.len(), "20261205_100000".len());
+        let listed = history(&versions, None);
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(lines.len(), 6, "{listed}");
+        assert_eq!(
+            lines[0],
+            format!("{now}      +0   -3   ~0   took away: B kid")
+        );
+        assert!(
+            lines[1].starts_with("20261205_101500    cannot be read: "),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2..],
+            [
+                "20261205_101000      +0   -3   ~0   took away: B kid",
+                "20261205_100500-2  the same file again",
+                "20261205_100500      +3   -0   ~0",
+                "20261205_100000    the oldest version: 14 headlines",
+            ]
+        );
+        // Only the saves in which a headline with the text came, went or changed.
+        assert_eq!(
+            history(&versions, Some("c2 DEEP")),
+            format!(
+                concat!(
+                    "{}      +0   -3   ~0   took away: B kid\n",
+                    "    - C2 deep\n",
+                    "20261205_101000      +0   -3   ~0   took away: B kid\n",
+                    "    - C2 deep\n",
+                    "20261205_100500      +3   -0   ~0\n",
+                    "    + C2 deep\n",
+                ),
+                now
+            )
+        );
+        assert_eq!(
+            history(&versions, Some("A top")),
+            "No save has changed a headline with \"A top\".\n"
+        );
+        // Several files are the versions themselves, by their names.
+        let two = [
+            case("block-copy", "in.OTL").to_string_lossy().into_owned(),
+            case("block-transfer", "out.OTL")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        assert_eq!(
+            history(&versions_of(&two).unwrap(), None),
+            "out.OTL    +0   -0   ~3\nin.OTL   the oldest version: 14 headlines\n"
+        );
+        // A file that is not there, and has no kept versions either.
+        assert!(versions_of(&[dir.join("NONE.OTL").to_string_lossy().into_owned()]).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn plain_and_canon_show_a_note_with_lf_line_ends() {
