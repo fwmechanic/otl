@@ -6,3 +6,4 @@ pub mod note;
 pub mod outline;
 pub mod search;
 pub mod url;
+pub mod versions;

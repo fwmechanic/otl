@@ -52,8 +52,21 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 - The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
-- Before a session's first save, the file as it was is copied to `NAME.BAK`.
-  SKPlus keeps no backup.
+- Every save keeps the version of the file that it replaces, in a folder
+  `.kbackup` beside the file, as `NAME.OTL.YYYYMMDD_HHMMSS`: the time (by
+  this machine's clock) at which that version was written, which the kept
+  file has for its own time too. This is what k_edit does with a file it
+  saves (its backup mode `undel`), in the same folder and under the same kind
+  of name. SKPlus keeps no backup.
+  - Nothing in `.kbackup` is ever written over or removed. A name that is
+    taken by other contents, which takes two saves within one second, gets
+    `-2`, `-3` at its end.
+  - A kept version has the permissions of the file it was.
+  - A save of what the file already holds writes nothing and keeps nothing;
+    the status line says "Saved" all the same. A save after the cursor has
+    moved or a headline was closed does write, since the file holds those.
+  - If the old version cannot be kept, the file is not saved, and the status
+    line says why.
 - A save writes a new file beside the old one and moves it over, so that a
   crash in the middle leaves the old file whole. SKPlus writes in place.
 - If the file was changed by something else since otled read or saved it, a save

@@ -1097,6 +1097,18 @@ mod tests {
         }
     }
 
+    impl Scratch {
+        /// The old versions that the saves have kept, the oldest first.
+        fn kept(&self) -> Vec<Vec<u8>> {
+            let Ok(dir) = fs::read_dir(self.dir.join(".kbackup")) else {
+                return Vec::new();
+            };
+            let mut names: Vec<_> = dir.map(|e| e.unwrap().path()).collect();
+            names.sort();
+            names.iter().map(|name| fs::read(name).unwrap()).collect()
+        }
+    }
+
     /// An app on a copy of the outline in a folder of its own.
     fn app(test: &str) -> (App, Scratch) {
         let dir = std::env::temp_dir().join(format!("otled-app-{}-{test}", std::process::id()));
@@ -2665,17 +2677,24 @@ mod tests {
     }
 
     #[test]
-    fn f2_saves_and_keeps_the_file_from_before_as_bak() {
+    fn f2_saves_and_keeps_the_file_from_before() {
         let (mut app, scratch) = app("save");
         keys(&mut app, "c-kp- f2");
         assert!(!app.leaving);
         assert_eq!(app.message, "Saved");
-        assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
-        assert_ne!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        assert_eq!(fs::read(scratch.dir.join("T.BAK")).unwrap(), OUTLINE);
-        // c-k d is the same command.
+        let first = app.ed.to_otl();
+        assert_eq!(fs::read(&scratch.path).unwrap(), first);
+        assert_ne!(first, OUTLINE);
+        assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
+        // c-k d is the same command. Every save keeps the version it replaces,
+        // also one that differs only in where the cursor is.
         keys(&mut app, "down c-k d");
         assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        assert_eq!(scratch.kept(), [OUTLINE.to_vec(), first.clone()]);
+        // A save of what the file holds already has no version to keep.
+        keys(&mut app, "f2");
+        assert_eq!(app.message, "Saved");
+        assert_eq!(scratch.kept(), [OUTLINE.to_vec(), first]);
     }
 
     #[test]
@@ -2692,13 +2711,13 @@ mod tests {
             before
         );
         assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
-        assert!(!scratch.dir.join("T.BAK").exists());
+        assert!(scratch.kept().is_empty());
 
         let (mut changed, scratch) = app("esc-changed");
         keys(&mut changed, "c-kp- x esc");
         assert!(changed.leaving);
         assert_eq!(fs::read(&scratch.path).unwrap(), changed.ed.to_otl());
-        assert_eq!(fs::read(scratch.dir.join("T.BAK")).unwrap(), OUTLINE);
+        assert_eq!(scratch.kept(), [OUTLINE.to_vec()]);
     }
 
     #[test]
@@ -2750,9 +2769,10 @@ mod tests {
         keys(&mut app, "esc y");
         assert!(app.leaving);
         assert_eq!(fs::read(&scratch.path).unwrap(), app.ed.to_otl());
+        // What the other one wrote is kept as the version this save replaced.
         assert_eq!(
-            fs::read(scratch.dir.join("T.BAK")).unwrap(),
-            b"someone else wrote this meanwhile"
+            scratch.kept(),
+            [b"someone else wrote this meanwhile".to_vec()]
         );
     }
 }

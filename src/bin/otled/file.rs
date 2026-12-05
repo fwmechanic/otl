@@ -1,7 +1,9 @@
 //! The outline's file: reading it, and saving it so that nothing is lost.
 
-use std::fs::{self, File};
+use otl::versions::{stamp as local_stamp, KEPT_DIR};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -20,12 +22,30 @@ fn stamp(path: &Path) -> Option<Stamp> {
     })
 }
 
+/// An error in keeping the old version, saying that this is what failed.
+fn not_kept(dir: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("no backup in {}: {e}", dir.display()))
+}
+
+/// A new file for writing, which nobody may read who may not read the file it
+/// stands for (`None`: there is none, and the file is as any new file).
+fn create(path: &Path, like: Option<&fs::Metadata>, new: bool) -> io::Result<File> {
+    let mut how = OpenOptions::new();
+    how.write(true).truncate(!new).create(!new).create_new(new);
+    if let Some(like) = like {
+        how.mode(like.permissions().mode());
+    }
+    let file = how.open(path)?;
+    if let Some(like) = like {
+        file.set_permissions(like.permissions())?;
+    }
+    Ok(file)
+}
+
 pub struct OutlineFile {
     path: PathBuf,
     /// `None`: there was no such file.
     seen: Option<Stamp>,
-    /// The file as it was before this session has been kept as NAME.BAK.
-    backed_up: bool,
 }
 
 impl OutlineFile {
@@ -41,7 +61,6 @@ impl OutlineFile {
         let file = OutlineFile {
             seen: stamp(&path),
             path,
-            backed_up: false,
         };
         Ok((file, bytes))
     }
@@ -51,34 +70,76 @@ impl OutlineFile {
         stamp(&self.path) != self.seen
     }
 
-    /// NAME.BAK beside the file, in the case of the file's own extension.
-    fn backup_path(&self) -> PathBuf {
-        let lower = self
-            .path
-            .extension()
-            .is_some_and(|e| e.to_string_lossy().chars().any(|c| c.is_lowercase()));
-        self.path.with_extension(if lower { "bak" } else { "BAK" })
+    /// Keep the file as it was on disk (`old`: its bytes and what it was),
+    /// which a save is about to replace: `.kbackup/NAME.YYYYMMDD_HHMMSS` beside
+    /// it, the time being when that version was written, which the kept file
+    /// has for its own time too. Nothing in the folder is ever written over: a
+    /// name that is taken by other contents (two saves within a second) gets
+    /// `-2`, `-3`.
+    fn keep(&self, old: &[u8], was: &fs::Metadata) -> io::Result<()> {
+        let dir = self.path.with_file_name(KEPT_DIR);
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let modified = was.modified()?;
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}", local_stamp(modified)));
+        for n in 1.. {
+            let mut name = name.clone();
+            if n > 1 {
+                name.push(format!("-{n}"));
+            }
+            let kept = dir.join(name);
+            match create(&kept, Some(was), true) {
+                Ok(mut file) => {
+                    let written = (|| {
+                        file.write_all(old)?;
+                        file.set_modified(modified)?;
+                        file.sync_all()
+                    })();
+                    if written.is_err() {
+                        let _ = fs::remove_file(&kept);
+                    }
+                    return written;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if fs::read(&kept).is_ok_and(|there| there == old) {
+                        break; // this version is kept already
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
-    /// Save: before the session's first save the file as it was is copied to
-    /// NAME.BAK; the new contents are written beside the file and then moved over
-    /// it, so that the file is at every moment either the old one or the new one.
+    /// Save. A save of what the file already holds does nothing: there is then
+    /// no new version, and none to keep. Otherwise the new contents are written
+    /// beside the file; the file as it was, if there was one, is kept as an old
+    /// version (`keep`); then the new file is moved over it, so that the file is
+    /// at every moment either the old one or the new one.
     pub fn save(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let old = fs::metadata(&self.path).ok();
-        if !self.backed_up && old.is_some() {
-            fs::copy(&self.path, self.backup_path())?;
+        let was = fs::metadata(&self.path).ok();
+        let old = match &was {
+            Some(_) => Some(fs::read(&self.path)?),
+            None => None,
+        };
+        if old.as_deref() == Some(bytes) {
+            self.seen = stamp(&self.path);
+            return Ok(());
         }
-        self.backed_up = true;
 
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         let tmp = self.path.with_file_name(name);
         let written = (|| {
-            let mut f = File::create(&tmp)?;
+            let mut f = create(&tmp, was.as_ref(), false)?;
             f.write_all(bytes)?;
             f.sync_all()?;
-            if let Some(old) = &old {
-                fs::set_permissions(&tmp, old.permissions())?;
+            if let (Some(old), Some(was)) = (&old, &was) {
+                self.keep(old, was)
+                    .map_err(|e| not_kept(&self.path.with_file_name(KEPT_DIR), e))?;
             }
             fs::rename(&tmp, &self.path)
         })();
@@ -94,6 +155,7 @@ impl OutlineFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("otled-file-{}-{name}", std::process::id()));
@@ -102,28 +164,104 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn the_first_save_keeps_the_old_file_as_bak_and_later_saves_leave_it() {
-        let dir = scratch("bak");
-        let path = dir.join("OUTLINE.OTL");
-        fs::write(&path, b"one").unwrap();
-        let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        assert_eq!(bytes.as_deref(), Some(&b"one"[..]));
-        file.save(b"two").unwrap();
-        file.save(b"three").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"three");
-        assert_eq!(fs::read(dir.join("OUTLINE.BAK")).unwrap(), b"one");
-        let mut left: Vec<_> = fs::read_dir(&dir)
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
-        left.sort();
-        assert_eq!(left, ["OUTLINE.BAK", "OUTLINE.OTL"]);
+        names.sort();
+        names
+    }
+
+    /// A time some whole seconds after the start of 2026 (UTC).
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_767_225_600 + secs)
+    }
+
+    fn written_at(path: &Path, time: SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn every_save_keeps_the_version_it_replaces() {
+        let dir = scratch("kept");
+        let path = dir.join("OUTLINE.OTL");
+        fs::write(&path, b"one").unwrap();
+        written_at(&path, at(0));
+        let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(bytes.as_deref(), Some(&b"one"[..]));
+        file.save(b"two").unwrap();
+        assert!(!file.changed_on_disk());
+        written_at(&path, at(3600));
+        file.save(b"three").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"three");
+        // Beside the file there is the folder and nothing else.
+        assert_eq!(names(&dir), [".kbackup", "OUTLINE.OTL"]);
+        let (one, two) = (
+            format!("OUTLINE.OTL.{}", local_stamp(at(0))),
+            format!("OUTLINE.OTL.{}", local_stamp(at(3600))),
+        );
+        let kept = dir.join(".kbackup");
+        assert_eq!(names(&kept), [one.clone(), two.clone()]);
+        assert_eq!(fs::read(kept.join(&one)).unwrap(), b"one");
+        assert_eq!(fs::read(kept.join(&two)).unwrap(), b"two");
+        // An old version has the time it was written, as its name says.
+        let written = fs::metadata(kept.join(&one)).unwrap().modified().unwrap();
+        assert_eq!(written, at(0));
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_new_file_has_nothing_to_back_up() {
+    fn a_save_of_what_the_file_holds_writes_and_keeps_nothing() {
+        let dir = scratch("same");
+        let path = dir.join("OUTLINE.OTL");
+        fs::write(&path, b"one").unwrap();
+        written_at(&path, at(0));
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        file.save(b"one").unwrap();
+        assert_eq!(names(&dir), ["OUTLINE.OTL"]);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), at(0));
+        assert!(!file.changed_on_disk());
+        // Nor after a save that did write.
+        file.save(b"two").unwrap();
+        file.save(b"two").unwrap();
+        assert_eq!(names(&dir.join(".kbackup")).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn versions_written_in_the_same_second_are_all_kept() {
+        let dir = scratch("second");
+        let path = dir.join("OUTLINE.OTL");
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        for contents in [&b"one"[..], b"two", b"three", b"four"] {
+            file.save(contents).unwrap();
+            written_at(&path, at(0));
+        }
+        let stamp = local_stamp(at(0));
+        let kept = dir.join(".kbackup");
+        let all = [
+            format!("OUTLINE.OTL.{stamp}"),
+            format!("OUTLINE.OTL.{stamp}-2"),
+            format!("OUTLINE.OTL.{stamp}-3"),
+        ];
+        assert_eq!(names(&kept), all);
+        assert_eq!(fs::read(kept.join(&all[0])).unwrap(), b"one");
+        assert_eq!(fs::read(kept.join(&all[1])).unwrap(), b"two");
+        assert_eq!(fs::read(kept.join(&all[2])).unwrap(), b"three");
+        // A version that is there already, under its name, is not kept twice:
+        // an old version put back in the file's place with its time, and saved over.
+        fs::copy(kept.join(&all[1]), &path).unwrap();
+        written_at(&path, at(0));
+        file.save(b"five").unwrap();
+        assert_eq!(names(&kept), all);
+        assert_eq!(fs::read(&path).unwrap(), b"five");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_has_nothing_to_keep() {
         let dir = scratch("new");
         let path = dir.join("fresh.otl");
         let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
@@ -131,8 +269,38 @@ mod tests {
         assert!(!file.changed_on_disk());
         file.save(b"made").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"made");
-        assert!(!dir.join("fresh.bak").exists());
+        assert_eq!(names(&dir), ["fresh.otl"]);
         assert!(!file.changed_on_disk());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_kept_is_not_replaced() {
+        let dir = scratch("unkept");
+        let path = dir.join("OUTLINE.OTL");
+        fs::write(&path, b"one").unwrap();
+        fs::write(dir.join(".kbackup"), b"a file where the folder is to be").unwrap();
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let why = file.save(b"two").unwrap_err().to_string();
+        assert!(why.starts_with("no backup in "), "{why}");
+        assert!(why.contains(".kbackup: "), "{why}");
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        assert_eq!(names(&dir), [".kbackup", "OUTLINE.OTL"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nobody_reads_a_kept_version_who_may_not_read_the_file() {
+        let dir = scratch("private");
+        let path = dir.join("OUTLINE.OTL");
+        fs::write(&path, b"one").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        file.save(b"two").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        let kept = dir.join(".kbackup");
+        assert_eq!(mode(&kept.join(&names(&kept)[0])), 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -164,6 +332,10 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        // The old version is kept under the file's name, not the link's.
+        let kept = names(&dir.join(".kbackup"));
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].starts_with("real.OTL."), "{kept:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 }
