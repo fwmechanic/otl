@@ -1,0 +1,12 @@
+down
+down
+down
+c-k
+l
+c-k
+h
+up
+end
+c-t
+c-k
+h

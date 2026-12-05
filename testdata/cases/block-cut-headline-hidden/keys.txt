@@ -1,0 +1,11 @@
+down
+down
+c-k
+l
+c-k
+h
+right
+right
+enter
+c-k
+h

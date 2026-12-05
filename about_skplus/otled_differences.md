@@ -45,7 +45,8 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
   the changes final, which `ins` does not. The recordings that press `c-c`
   or `c-v` are replayed with `a-c` and `a-v` in their place.
 - As the second key of `c-k` or `c-q` the two are what they are in SKPlus,
-  with Ctrl or without: `c-q c-c` is *Go to End of File*.
+  with Ctrl or without: `c-q c-c` is *Go to End of File*, `c-k c-c` *Block
+  Copy*, `c-k c-v` *Block Transfer*.
 
 ## The file
 
@@ -57,9 +58,12 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
   crash in the middle leaves the old file whole. SKPlus writes in place.
 - If the file was changed by something else since otled read or saved it, a save
   asks before overwriting it. SKPlus does not look.
-- Marks (attribute bit 04h) are written back as read. SKPlus drops the marks of
-  a file it loads unless *Block Mark Hide/Display* is given before the save;
-  otled has no block commands yet and would otherwise lose them.
+- The marks of the block (attribute bit 04h) are written whether the block
+  shows or not. SKPlus writes them only while the block shows, and after a
+  load it does not show: a file that SKPlus loads and saves again has lost
+  its block (`block-hide`, `block-hide-after-save`,
+  `block-go-start-not-shown`, `block-copy-not-shown`,
+  `block-transfer-not-shown`, `block-delete-not-shown`).
 - A space that SKPlus left unfolded where a headline's text straddled two pages
   of its heap is folded like any other (one byte shorter, read back the same).
   See "Text" in `otl_file_format.md`.
@@ -93,6 +97,12 @@ counts these as changes too, though they change nothing:
 - `c-q l` with nothing to take back, in a headline and in a note
   (`undo-nothing`, `undo-after-save`, `note-undo-nothing`,
   `note-undo-after-close`);
+- *Block Mark Start* or *Block Mark End* that marks what is marked already
+  (`block-start-after-save`);
+- *Block Transfer* that leaves the block where it is
+  (`block-transfer-after-save`);
+- *Block Copy* that finds nothing to copy, the marked headlines being hidden
+  under one that is not marked (`block-copy-hidden-mark`);
 - `bksp` at the start of a headline that is too long to join the one above
   (`join-before-254`, `join-before-255`, `join-before-256`,
   `join-before-too-long`);
@@ -108,17 +118,25 @@ counts these as changes too, though they change nothing:
 - *Go to Previous Position* (`c-q p`) says "No previous position" and does
   nothing when there is none: in a new outline, after the load of a file in
   which no headline has the cursor's bit, and once the headline that was the
-  previous position has been deleted or joined to another. SKPlus stops
-  taking keys then, `f2` included, so nothing more can be saved
-  (`previous-after-load-no-bit`, `previous-none-stops-skplus`,
-  `previous-gone-delete`, `previous-gone-delete-hidden`,
-  `previous-gone-join`).
+  previous position has been deleted, joined to another, or moved or deleted
+  with a block. SKPlus stops taking keys then, `f2` included, so nothing more
+  can be saved (`previous-after-load-no-bit`,
+  `previous-none-stops-skplus`, `previous-gone-delete`,
+  `previous-gone-delete-hidden`, `previous-gone-join`,
+  `block-transfer-previous-gone`, `block-delete-previous-gone`).
 
 ## The outline's shape
 
 - At "Delete hidden headlines (Y/N)?" `esc` is a No, as at otled's own
   questions. SKPlus takes only Y or N there
   (`delete-headline-closed-other-key`).
+- *Block Copy* and *Block Transfer* take every marked headline that shows.
+  SKPlus leaves some out: in a marked headline's family, once an unmarked
+  headline with marked headlines under it has been passed, the marked
+  headlines that follow in the family. Its copy lacks them
+  (`block-copy-leaves-out`), and its transfer deletes them and puts them
+  nowhere (`block-transfer-loses`). In otled they go along, a level below
+  the family's headline.
 
 ## Notes
 
@@ -302,6 +320,8 @@ is an ordinary note.
   | Part | Drawn |
   |------|-------|
   | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, the text on it unchanged |
+  | a headline of the marked block | a paler band, taken 12% of the way, from the column before its text to the window's edge, as the bar |
+  | the bar on a headline of the marked block | a stronger band, taken 34% of the way |
   | the marks `≡` and `►` | cyan |
   | the dot for a changed outline | yellow |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
@@ -310,7 +330,11 @@ is an ordinary note.
   Cyan, yellow and red are the terminal's colors 6, 3 and 1, so they follow
   its color scheme. otled asks the terminal for its two colors when it
   starts. A terminal that does not tell them gets the bar in reverse video,
-  with a note's mark on it uncolored, and the rules with the dim attribute.
+  with a note's mark on it uncolored, the marked block in reverse video with
+  the dim attribute, and the rules with the dim attribute.
+- SKPlus draws a headline of the marked block gray over the whole row, and
+  the cursor's headline with its bar whether it is in the block or not. In
+  otled the cursor's headline shows which it is.
 - The mark of a closed headline is drawn as `▶` (U+25B6). SKPlus's
   character for it is code page 437's 16, which Unicode gives as `►`
   (U+25BA, a "pointer"). SKPlus's font draws that as a triangle about as
@@ -334,9 +358,11 @@ otled does what the outliner does with headlines: it moves through them,
 opens and closes them, edits their text, and makes, cuts, joins, deletes,
 promotes, demotes and moves them. It opens a headline's note, where the keys
 that move, type and delete in a headline do the same across the note's lines,
-and goes from note to note.
+and goes from note to note. It marks a block of headlines, shows and hides
+it, goes to its ends, and copies, transfers and deletes it.
 
-Still left out: blocks, search, Insert File, Write, Print, numbering, line
+Still left out: *Block Sort*, a copy of the block of another outline,
+search, Insert File, Write, Print, numbering, line
 drawing, date and time, several outlines at once, Browse mode, the menus and
 SKPlus's own help. In a note also the
 Notepad's other commands: its blocks and search, reformatting a paragraph,
@@ -353,6 +379,10 @@ the lists above and its recordings into `DIFFERENT_ON_PURPOSE`.
 
 Not what the handbook says:
 
+- *Block Mark Line* marks or unmarks the headlines under the cursor's
+  headline with it, also under an open one. The handbook says that with an
+  open headline the marking commands act on that headline only
+  (`block-line`, `block-line-top`, `block-line-over-marked`).
 - `del` at the end of a headline's text does not join the next headline to
   it. The handbook says it does, as `c-t` there does (`no-join-on-del`,
   `no-join-on-del-type`).
@@ -362,6 +392,33 @@ Not what the handbook says:
 
 Looks like a mistake:
 
+- *Block Mark Line* does not count as a change of the outline: no dot comes
+  on, and `esc` leaves without saving the marks it set. *Block Mark Start* and
+  *End* do count (`block-line`, `block-line-after-start-saved`).
+- *Block Mark Line*, given while the block does not show, takes all marks
+  away first. *Block Mark Start* and *End* keep them and build on them
+  (`block-hide-then-line`, `block-loaded-line`, `block-hide-then-start`,
+  `block-loaded-start`).
+- A headline made from a marked one, and the lower part of a marked headline
+  cut in two, are marked only while the block shows
+  (`block-new-headline-mark-not-shown`, `block-cut-headline-mark-not-shown`,
+  `block-cut-headline-hidden`).
+- *Go to Start of Block* and *Go to End of Block* leave the previous position
+  as it was, though every other key that goes to another headline sets it
+  (`block-go-start-previous`, `block-go-end-previous`).
+- A copy of a block has no notes; a transferred block keeps them
+  (`block-copy-note`, `block-transfer-note`).
+- *Block Delete* asks nothing and cannot be taken back. It also deletes a
+  marked headline that is hidden under one that is not marked, which a copy
+  or a transfer leaves where it is (`block-delete-hidden-mark`,
+  `block-delete-hidden-only`, `block-copy-hidden-mark-stays`,
+  `block-transfer-hidden-mark-stays`).
+- After a copy the cursor goes to the copy's first headline, unless a marked
+  headline before it is hidden: then it stays where it was
+  (`block-copy-hidden-mark-stays`). A copy refused with "Destination is in
+  block" takes the cursor to the block's first headline once the box is
+  gone; a refused transfer does not (`block-copy-inside-next-key`,
+  `block-transfer-inside`).
 - Two headlines join only if they have at most 253 characters together, one
   less than a headline holds (`join-next-253`, `join-next-254`,
   `join-before-253`, `join-before-254`).

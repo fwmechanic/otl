@@ -1,0 +1,10 @@
+text:abc
+down
+f7
+down
+down
+f8
+c-k
+y
+c-q
+l

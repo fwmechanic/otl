@@ -173,6 +173,8 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-pgup, c-q r", "Go to Start of File"),
             ("c-pgdn, c-q c", "Go to End of File"),
             ("c-q p", "Go to Previous Position"),
+            ("c-q b", "Go to Start of Block"),
+            ("c-q k", "Go to End of Block"),
             ("c-w", "Scroll Up"),
             ("c-z", "Scroll Down"),
             ("left, c-s", "Go to Previous Character"),
@@ -226,6 +228,18 @@ pub const KEYS: &[KeyGroup] = &[
         ],
     },
     KeyGroup {
+        title: "Block",
+        commands: &[
+            ("c-k l", "Block Mark Line"),
+            ("F7, c-k b", "Block Mark Start"),
+            ("F8, c-k k", "Block Mark End"),
+            ("c-k h", "Block Mark Hide/Display"),
+            ("c-k c", "Block Copy"),
+            ("c-k v", "Block Transfer"),
+            ("c-k y", "Block Delete"),
+        ],
+    },
+    KeyGroup {
         title: "Clipboard",
         commands: &[
             ("c-c", "Copy headline to the clipboard"),
@@ -260,6 +274,9 @@ pub struct Row {
     /// The columns of the row's marks for a closed headline and for a note, where
     /// the window shows them.
     pub marks: Vec<usize>,
+    /// The headline is in the marked block, and the block shows. SKPlus draws
+    /// such a row as a bar of another color, but for the cursor's own row.
+    pub in_block: bool,
     /// The headline's note holds a URL (`crate::url`). SKPlus knows nothing of
     /// that; otled draws the note's mark as another character then.
     pub link: bool,
@@ -306,6 +323,15 @@ enum Command {
     Note,
     PreviousNote,
     NextNote,
+    MarkLine,
+    MarkStart,
+    MarkEnd,
+    MarkHide,
+    StartOfBlock,
+    EndOfBlock,
+    BlockCopy,
+    BlockTransfer,
+    BlockDelete,
 }
 
 impl Command {
@@ -388,6 +414,13 @@ pub struct Editor {
     note_rows: usize,
     note_cols: usize,
     note_overwrite: bool,
+    /// Where the cursor goes once SKPlus's box is taken away (a refused *Block
+    /// Copy*).
+    after_box: Option<usize>,
+    /// The marked block shows (*Block Mark Hide/Display* turns it off and on).
+    /// After a load it does not: the headlines that are marked in the file are
+    /// marked, but not drawn so until a command shows the block.
+    block_shown: bool,
 }
 
 /// SKPlus's window on DOSBox's 80x50 screen: the size the recordings were made at.
@@ -460,6 +493,8 @@ impl Editor {
             note_rows: SKPLUS_NOTE_ROWS,
             note_cols: SKPLUS_NOTE_COLS,
             note_overwrite: false,
+            after_box: None,
+            block_shown: false,
         };
         // SKPlus starts on the first headline, whichever one has the cursor's bit.
         // In an outline without headlines its cursor is in the window's corner.
@@ -959,6 +994,7 @@ impl Editor {
             current: i == self.cur,
             bar_from: (start - 1).saturating_sub(self.left),
             marks: marks.into_iter().filter_map(shown).collect(),
+            in_block: h.marked && self.block_shown,
             link: h
                 .note
                 .as_deref()
@@ -973,6 +1009,9 @@ impl Editor {
         use Command::*;
         if let Some(notice) = self.notice.take() {
             self.answer(notice, key);
+            if let Some(to) = self.after_box.take() {
+                self.land_in_block(to);
+            }
             return Outcome::Done;
         }
         if let Some(first) = self.prefix.take() {
@@ -1040,6 +1079,8 @@ impl Editor {
             Base::Up if ctrl => MoveUp,
             Base::Down if ctrl => MoveDown,
             Base::F(9) | Base::Keypad('*') if none => Note,
+            Base::F(7) if none => MarkStart,
+            Base::F(8) if none => MarkEnd,
             Base::F(2) if none => {
                 self.make_final();
                 return Outcome::Save;
@@ -1099,6 +1140,15 @@ impl Editor {
             (Base::Char('q'), 'l') => Command::UndoHeadline,
             (Base::Char('q'), 'w') => Command::PreviousNote,
             (Base::Char('q'), 'z') => Command::NextNote,
+            (Base::Char('k'), 'l') => Command::MarkLine,
+            (Base::Char('k'), 'b') => Command::MarkStart,
+            (Base::Char('k'), 'k') => Command::MarkEnd,
+            (Base::Char('k'), 'h') => Command::MarkHide,
+            (Base::Char('q'), 'b') => Command::StartOfBlock,
+            (Base::Char('q'), 'k') => Command::EndOfBlock,
+            (Base::Char('k'), 'c') => Command::BlockCopy,
+            (Base::Char('k'), 'v') => Command::BlockTransfer,
+            (Base::Char('k'), 'y') => Command::BlockDelete,
             _ => return Outcome::Unknown(key),
         };
         // SKPlus takes no more keys after this; see `previous`.
@@ -1162,9 +1212,283 @@ impl Editor {
             Command::Note => self.open_note(),
             Command::PreviousNote => self.other_note(false),
             Command::NextNote => self.other_note(true),
+            Command::MarkLine => self.mark_line(),
+            Command::MarkStart => self.mark_from_here(),
+            Command::MarkEnd => self.mark_to_here(),
+            Command::MarkHide => self.block_shown = !self.block_shown,
+            Command::StartOfBlock => {
+                if let Some(first) = self.lines.iter().position(|h| h.marked) {
+                    self.jump_to(first);
+                }
+            }
+            Command::EndOfBlock => {
+                if let Some(last) = self.lines.iter().rposition(|h| h.marked) {
+                    self.jump_to(last);
+                }
+            }
+            Command::BlockCopy => self.block_copy(),
+            Command::BlockTransfer => self.block_transfer(),
+            Command::BlockDelete => self.block_delete(),
         }
         self.keep_last_column_clear();
         Outcome::Done
+    }
+
+    // ---- the marked block ----
+
+    /// *Block Mark Line*: the cursor's headline is marked if it was not, and
+    /// not marked if it was, and all that is under it, open or closed, with it.
+    /// A block that does not show is forgotten first, and the block shows.
+    /// SKPlus does not count this as a change of the outline.
+    fn mark_line(&mut self) {
+        if !self.block_shown {
+            self.lines.iter_mut().for_each(|h| h.marked = false);
+            self.block_shown = true;
+        }
+        let on = !self.lines[self.cur].marked;
+        let end = self.subtree_end(self.cur);
+        for h in &mut self.lines[self.cur..end] {
+            h.marked = on;
+        }
+    }
+
+    /// *Block Mark Start*: the block is the headlines from the cursor's to the
+    /// last one that is marked, or the cursor's alone if none after it is.
+    fn mark_from_here(&mut self) {
+        let last = self.lines.iter().rposition(|h| h.marked);
+        let last = last.map_or(self.cur, |last| last.max(self.cur));
+        self.mark(self.cur, last);
+    }
+
+    /// *Block Mark End*: the block is the headlines from the first one that is
+    /// marked to the cursor's, or the cursor's alone if none before it is.
+    fn mark_to_here(&mut self) {
+        let first = self.lines.iter().position(|h| h.marked);
+        let first = first.map_or(self.cur, |first| first.min(self.cur));
+        self.mark(first, self.cur);
+    }
+
+    /// The headlines `first..=last` are the marked block, and no other; what is
+    /// hidden under the last one belongs to it, what shows under it does not.
+    /// The block shows, and the outline counts as changed.
+    fn mark(&mut self, first: usize, last: usize) {
+        let end = if self.lines[last].open {
+            last + 1
+        } else {
+            self.subtree_end(last)
+        };
+        for (i, h) in self.lines.iter_mut().enumerate() {
+            let marked = (first..end).contains(&i);
+            self.changed |= h.marked != marked;
+            h.marked = marked;
+        }
+        self.block_shown = true;
+    }
+
+    /// The headlines that *Block Copy* and *Block Transfer* take, in the file's
+    /// order: each marked headline that shows, and with a closed one all that
+    /// is hidden under it, marked or not. A marked headline that is hidden
+    /// under one that is not marked is no part of it. While the block does not
+    /// show there is none.
+    fn block(&self) -> Vec<usize> {
+        let mut block = Vec::new();
+        let mut at = (self.block_shown && !self.lines.is_empty()).then_some(0);
+        while let Some(i) = at {
+            at = self.next_showing(i);
+            if self.lines[i].marked {
+                block.extend(i..at.unwrap_or(self.lines.len()));
+            }
+        }
+        block
+    }
+
+    /// Where a block goes: after the cursor's headline and what is hidden under
+    /// it, on that headline's level, or one deeper if headlines show under it.
+    /// Not into the block itself, which is where the cursor is on one of its
+    /// headlines with another one following: SKPlus says so and does nothing.
+    fn block_destination(&mut self, block: &[usize]) -> Option<(usize, usize)> {
+        let cur = self.cur;
+        let at = self.next_showing(cur).unwrap_or(self.lines.len());
+        if block.contains(&cur) && block.contains(&at) {
+            self.notice = Some(Notice::Cannot("Destination is in block"));
+            return None;
+        }
+        let h = &self.lines[cur];
+        let under = h.open && self.has_children(cur);
+        (!block.is_empty()).then_some((at, h.level + usize::from(under)))
+    }
+
+    /// The block's headlines as they go to another place, marked: one that is
+    /// under another one of the block is a level below that one, and the others
+    /// are on `level`. With `notes` each takes its note along.
+    fn block_for(&self, block: &[usize], level: usize, notes: bool) -> Vec<Headline> {
+        let mut out = Vec::with_capacity(block.len());
+        // The headlines the one at hand is under, each with its level and, if
+        // it is of the block, the level it goes to.
+        let mut above: Vec<(usize, Option<usize>)> = Vec::new();
+        for (i, h) in self.lines.iter().enumerate() {
+            while above.last().is_some_and(|&(up, _)| up >= h.level) {
+                above.pop();
+            }
+            let to = block.binary_search(&i).is_ok().then(|| {
+                let up = above.iter().rev().find_map(|&(_, to)| to);
+                up.map_or(level, |up| up + 1)
+            });
+            above.push((h.level, to));
+            if let Some(to) = to {
+                let mut copy = h.clone();
+                copy.level = to;
+                copy.marked = true;
+                if !notes {
+                    copy.note = None;
+                    copy.note_history = History::default();
+                }
+                out.push(copy);
+            }
+        }
+        out
+    }
+
+    /// Take headlines out of the outline, wherever they are. One that stays
+    /// goes up a level for each headline it was under that is gone. Gives for
+    /// each headline its new place, if it has one.
+    fn take_out(&mut self, gone: &[bool]) -> Vec<Option<usize>> {
+        let mut to = Vec::with_capacity(gone.len());
+        let mut kept = Vec::new();
+        let mut above: Vec<(usize, bool)> = Vec::new();
+        for (i, mut h) in std::mem::take(&mut self.lines).into_iter().enumerate() {
+            while above.last().is_some_and(|&(up, _)| up >= h.level) {
+                above.pop();
+            }
+            above.push((h.level, gone[i]));
+            if gone[i] {
+                to.push(None);
+                continue;
+            }
+            h.level -= above.iter().filter(|&&(_, gone)| gone).count();
+            to.push(Some(kept.len()));
+            kept.push(h);
+        }
+        self.lines = kept;
+        to
+    }
+
+    /// *Block Copy*: a copy of the block goes after the cursor's headline, and
+    /// is the marked block from then on; the cursor goes to its first headline
+    /// and keeps its column. The copies have no notes.
+    ///
+    /// The cursor's place is in truth the outline's first marked headline, which
+    /// the copy's first is unless a marked headline before it is hidden under
+    /// one that is not marked: then the cursor stays where it is. A refused
+    /// copy sends the cursor there too, to the block's first headline, which
+    /// SKPlus shows once its box is gone.
+    fn block_copy(&mut self) {
+        if !self.block_shown {
+            return;
+        }
+        let block = self.block();
+        let Some((at, level)) = self.block_destination(&block) else {
+            self.after_box = self.lines.iter().position(|h| h.marked);
+            return;
+        };
+        let copies = self.block_for(&block, level, false);
+        for &i in &block {
+            self.lines[i].marked = false;
+        }
+        if let Some(previous) = self.previous.as_mut().filter(|p| **p >= at) {
+            *previous += copies.len();
+        }
+        self.lines.splice(at..at, copies);
+        self.changed = true;
+        if let Some(first) = self.lines.iter().position(|h| h.marked) {
+            self.land_in_block(first);
+        }
+    }
+
+    /// The cursor goes to a headline of the block, if that shows, and keeps its
+    /// column; the window follows.
+    fn land_in_block(&mut self, to: usize) {
+        let mut up = self.parent(to);
+        while let Some(p) = up {
+            if !self.lines[p].open {
+                return;
+            }
+            up = self.parent(p);
+        }
+        self.cur = to;
+        self.col = self.col.max(self.text_col(to));
+        self.window_to_cursor();
+    }
+
+    /// *Block Transfer*: the block goes after the cursor's headline, with its
+    /// notes; the cursor goes to its first headline and keeps its column. What
+    /// was under an open headline of the block and is not of the block stays,
+    /// a level up. A previous position on a headline of the block is none.
+    fn block_transfer(&mut self) {
+        let block = self.block();
+        let Some((at, level)) = self.block_destination(&block) else {
+            return;
+        };
+        let before = self.lines.clone();
+        let top_row = self.rows_between(0, self.top);
+        let moved = self.block_for(&block, level, true);
+        let n = moved.len();
+        self.lines.splice(at..at, moved);
+        // The block's headlines as they were are now taken out from around
+        // the ones that came in.
+        let now = |i: usize| if i >= at { i + n } else { i };
+        let mut gone = vec![false; self.lines.len()];
+        for &i in &block {
+            gone[now(i)] = true;
+        }
+        let to = self.take_out(&gone);
+        self.previous = self.previous.and_then(|p| to[now(p)]);
+        self.changed |= self.lines != before;
+        self.cur = to[at].expect("the block is there");
+        self.col = self.col.max(self.text_col(self.cur));
+        // The window's first row is the same row of the outline as before.
+        self.top = self.forward(0, top_row);
+        self.window_to_cursor();
+    }
+
+    /// *Block Delete*: every marked headline goes, also one that is hidden, and
+    /// with a closed one all that is hidden under it. What was under an open
+    /// one and is not marked stays, a level up. The cursor goes to the headline
+    /// after the first one of the block that showed, or to the outline's last
+    /// one, and keeps its column; if none of the block showed it stays. Not
+    /// while the block does not show.
+    fn block_delete(&mut self) {
+        if !self.block_shown || !self.lines.iter().any(|h| h.marked) {
+            return;
+        }
+        let first = self.block().first().copied();
+        let top_row = self.rows_between(0, self.top);
+        let mut gone = vec![false; self.lines.len()];
+        for i in 0..self.lines.len() {
+            if self.lines[i].marked {
+                let end = if self.lines[i].open {
+                    i + 1
+                } else {
+                    self.subtree_end(i)
+                };
+                gone[i..end].iter_mut().for_each(|gone| *gone = true);
+            }
+        }
+        let to = self.take_out(&gone);
+        if self.lines.is_empty() {
+            self.lines.push(Headline::empty(0, false));
+        }
+        self.previous = self.previous.and_then(|p| to[p]);
+        let last = self.last_showing();
+        self.cur = match first {
+            Some(first) => to[first..].iter().find_map(|&to| to).unwrap_or(last),
+            None => to[self.cur].expect("it shows, so it was not hidden"),
+        };
+        self.col = self.col.max(self.text_col(self.cur));
+        self.changed = true;
+        // The window's first row is the same row of the outline as before.
+        self.top = self.forward(0, top_row);
+        self.window_to_cursor();
     }
 
     // ---- notes ----
@@ -1692,7 +2016,6 @@ impl Editor {
             first.note = second.note;
             first.note_history = second.note_history;
         }
-        first.marked |= second.marked;
         self.changed = true;
     }
 
@@ -1757,7 +2080,10 @@ impl Editor {
         let h = &self.lines[cur];
         let lower = if pos >= h.text.len() {
             let at = self.next_showing(cur).unwrap_or(self.lines.len());
-            let new = Headline::empty(h.level, h.no_indent);
+            // A headline made from one in the marked block is in the block,
+            // if the block shows.
+            let mut new = Headline::empty(h.level, h.no_indent);
+            new.marked = h.marked && self.block_shown;
             self.lines.insert(at, new);
             at
         } else {
@@ -1768,11 +2094,14 @@ impl Editor {
             while head.text.last() == Some(&b' ') {
                 head.text.pop();
             }
-            // The lower part stays open only if it has something to show.
+            // The lower part stays open only if it has something to show, and
+            // stays in the marked block only if the block shows.
             let shows = h.open && self.has_children(cur);
+            let in_block = h.marked && self.block_shown;
             let tail = &mut self.lines[cur];
             tail.text.drain(..pos);
             tail.open = shows;
+            tail.marked = in_block;
             self.lines.insert(cur, head);
             cur + 1
         };
@@ -1795,7 +2124,8 @@ impl Editor {
         }
         let h = &mut self.lines[cur];
         h.open = true;
-        let new = Headline::empty(h.level + 1, h.no_indent);
+        let mut new = Headline::empty(h.level + 1, h.no_indent);
+        new.marked = h.marked && self.block_shown;
         self.lines.insert(cur + 1, new);
         self.changed = true;
         self.land_on(cur + 1);
@@ -2089,6 +2419,9 @@ mod tests {
         rows: Vec<String>,
         line_and_level: Option<(usize, usize)>,
         bar_row: Option<usize>,
+        /// The rows drawn as the marked block: a gray bar. The cursor's row has
+        /// its own bar, in the block or not.
+        block_rows: Vec<usize>,
         cursor: Option<(usize, usize)>,
         /// On the frame's bottom line: the dot that says the outline has changed
         /// since the last save, and "Insert" unless typing overwrites.
@@ -2139,6 +2472,13 @@ mod tests {
                 .iter()
                 .find(|l| l.starts_with("background: row") && l.ends_with("00aaaa"))
                 .map(|l| numbers(l)[0] - 1),
+            block_rows: lines
+                .iter()
+                .filter(|l| l.starts_with("background: row") && l.ends_with(" aaaaaa"))
+                .map(|l| numbers(l)[0])
+                .filter(|row| (1..=SKPLUS_ROWS).contains(row))
+                .map(|row| row - 1)
+                .collect(),
             cursor: lines
                 .iter()
                 .find(|l| l.starts_with("cursor: row"))
@@ -2329,6 +2669,16 @@ mod tests {
             let want = screen.bar_row;
             wrong.push(format!(
                 "bar: SKPlus on row {want:?}, here on row {bar_row:?}"
+            ));
+        }
+        let window = ed.window();
+        let block_rows: Vec<usize> = (0..window.len())
+            .filter(|&n| window[n].in_block && !window[n].current)
+            .collect();
+        if block_rows != screen.block_rows {
+            let want = &screen.block_rows;
+            wrong.push(format!(
+                "block: SKPlus on rows {want:?}, here on rows {block_rows:?}"
             ));
         }
         if ed.changed() != screen.changed {
@@ -2860,13 +3210,13 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 58] = [
-            "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup",
-            "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left",
-            "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l",
-            "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc",
-            "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p",
-            "p", "c-d",
+        const KEYS: [&str; 69] = [
+            "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp",
+            "as-bksp", "up", "down", "left", "right", "home", "end", "pgup", "pgdn", "c-pgup",
+            "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab",
+            "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f",
+            "kp+", "kp-", "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc", "f9", "f9",
+            "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d",
         ];
         let mut seed: u32 = 1988;
         for round in 0..300 {
@@ -2996,27 +3346,6 @@ mod tests {
             .map(plain)
             .eq(lines.iter().map(plain));
         check(same, "the file reads back as another outline")
-    }
-
-    /// The marks SKPlus loses on a load stay with the text here: both halves of a
-    /// marked headline cut in two are marked, and so is a headline joined from a
-    /// marked one.
-    #[test]
-    fn marks_go_with_the_text() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/skplus_features.OTL");
-        let mut ed = Editor::from_otl(&fs::read(fixture).unwrap()).unwrap();
-        keys(&mut ed, "c-pgdn home right right enter");
-        let last: Vec<_> = ed.headlines().iter().rev().take(3).rev().collect();
-        assert_eq!(last[1].text, b"ga");
-        assert_eq!(last[2].text, b"mma marked");
-        assert!(last[1].marked && last[2].marked && !last[0].marked);
-        // "noted" above them has a note and no mark; joined, it has both.
-        keys(&mut ed, "up home bksp");
-        let joined = ed.headlines().last().unwrap();
-        assert_eq!(joined.text, b"mma marked");
-        let before = &ed.headlines()[ed.headlines().len() - 2];
-        assert_eq!(before.text, b"notedga");
-        assert!(before.marked && before.note.is_some());
     }
 
     /// SKPlus drops the marks of a file it loads unless they are showing at the
@@ -3366,6 +3695,12 @@ mod tests {
         // and the same in a note:
         ("note-undo-nothing", &["changed"]),
         ("note-undo-after-close", &["changed"]),
+        // Block Mark Start that marks what is marked already, a transfer that
+        // leaves the block where it is, and a copy that finds nothing to copy,
+        // the marked headlines being hidden:
+        ("block-start-after-save", &["changed"]),
+        ("block-transfer-after-save", &["changed"]),
+        ("block-copy-hidden-mark", &["changed"]),
         // bksp between two headlines that are too long to join:
         ("join-before-254", &["changed"]),
         ("join-before-255", &["changed"]),
@@ -3424,10 +3759,25 @@ mod tests {
         ("previous-gone-delete", &["file"]),
         ("previous-gone-delete-hidden", &["file"]),
         ("previous-gone-join", &["file"]),
+        ("block-transfer-previous-gone", &["file"]),
+        ("block-delete-previous-gone", &["file"]),
         (
             "previous-none-stops-skplus",
             &["file", "line and level", "rows", "bar", "cursor"],
         ),
+        // SKPlus writes the marks of a block only while the block shows; otled
+        // writes them either way.
+        ("block-hide", &["file"]),
+        ("block-hide-after-save", &["file"]),
+        ("block-go-start-not-shown", &["file"]),
+        ("block-copy-not-shown", &["file"]),
+        ("block-transfer-not-shown", &["file"]),
+        ("block-delete-not-shown", &["file"]),
+        // In a marked headline's family, SKPlus leaves out the marked headlines
+        // that come after an unmarked one with marked ones under it. A copy
+        // lacks them, and a transfer loses them. otled takes them along.
+        ("block-copy-leaves-out", &["file", "rows", "block"]),
+        ("block-transfer-loses", &["file", "rows", "block"]),
     ];
 
     /// Every recording of SKPlus under testdata/cases, replayed: the same keys must

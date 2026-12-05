@@ -1,0 +1,9 @@
+down
+f7
+down
+down
+f8
+down
+c-k
+l
+c-up

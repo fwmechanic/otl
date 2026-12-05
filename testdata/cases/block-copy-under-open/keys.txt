@@ -1,0 +1,8 @@
+down
+f7
+down
+down
+f8
+c-pgup
+c-k
+c

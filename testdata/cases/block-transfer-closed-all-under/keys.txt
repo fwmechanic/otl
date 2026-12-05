@@ -1,0 +1,11 @@
+down
+c-k
+l
+down
+c-k
+l
+up
+kp-
+c-pgdn
+c-k
+v

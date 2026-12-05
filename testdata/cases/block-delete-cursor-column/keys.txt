@@ -1,0 +1,7 @@
+down
+down
+c-k
+l
+c-pgup
+c-k
+y

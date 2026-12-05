@@ -601,11 +601,248 @@ Changes become final:
 - The window follows the cursor as for `down` and `up`
   (`move-down-at-bottom-row`, `move-up-at-top-row`).
 
+## The marked block
+
+Each headline is in the marked block or is not, and the file keeps that in
+the headline's attribute bit 04h. Apart from that the block shows or does not
+show.
+
+- A headline of the block, while the block shows, has a gray background over
+  the whole row. The cursor's headline has its own bar instead, in the block
+  or out of it (`block-start-end`, `block-start`).
+- After a load the block does not show, whatever the file's headlines carry.
+  *Block Mark Hide/Display* (`c-k h`) then shows it (`block-loaded-display`).
+- A save writes the marks only while the block shows (`block-hide`,
+  `block-hide-after-save`, `block-go-start-not-shown`). So a file that is
+  loaded and saved again has lost its block, unless the block was shown in
+  between.
+
+*Block Mark Start* (`f7`, `c-k b`) and *Block Mark End* (`f8`, `c-k k`):
+
+- With no headline marked, either one marks the cursor's headline alone
+  (`block-start`, `block-end-alone`).
+- *Block Mark Start* makes the block run from the cursor's headline to the
+  last headline that is marked, and *Block Mark End* from the first headline
+  that is marked to the cursor's. Every headline between the two is then in
+  the block, also one that is hidden under a closed headline, and no other
+  headline is (`block-start-end`, `block-start-end-wordstar`,
+  `block-over-closed`, `block-start-inside`, `block-end-inside`,
+  `block-end-farther`, `block-end-last`, `block-start-to-marked-line`,
+  `block-end-drops-marked-line`).
+- If the last marked headline is before the cursor at *Block Mark Start*, or
+  the first one after the cursor at *Block Mark End*, the block is the
+  cursor's headline alone (`block-start-after-end`, `block-end-before-start`,
+  `block-end-before-start-far`).
+- What is hidden under the block's last headline is in the block; what shows
+  under an open one is not (`block-start-closed`, `block-end-closed`,
+  `block-end-open-parent`, `block-start-end-same`).
+- Both use the marks of a block that does not show, and show the block
+  (`block-hide-then-start`, `block-hide-then-end`, `block-loaded-start`).
+- Given again at the same headline, either one leaves the block as it is
+  (`block-start-twice`).
+- Both count as a change of the outline, also when they mark what is marked
+  already (`block-start-after-save`).
+
+*Block Mark Line* (`c-k l`, `c-k c-l`):
+
+- It marks the cursor's headline if that is not marked, and takes its mark
+  away if it is. Every headline under it, whether it shows or is hidden, is
+  then set as the cursor's headline was, whatever it was before
+  (`block-line`, `block-line-wordstar`, `block-line-top`, `block-line-leaf`,
+  `block-line-closed`, `block-line-twice`, `block-line-under-marked`,
+  `block-line-over-marked`, `block-line-over-marked-leaf`,
+  `block-line-off-over-unmarked`, `block-line-closed-over-marked`).
+- So a line can be added to a block, and taken out of it, which can leave
+  the block in two parts (`block-add-line`, `block-line-out-of-block`,
+  `block-line-out-of-block-end`, `block-line-out-and-in`,
+  `block-line-out-of-block-start`).
+- If the block does not show, all marks are taken away first, and the block
+  shows (`block-hide-then-line`, `block-loaded-line`,
+  `block-loaded-line-closed`). Marks that came with the file and have been
+  shown stay (`block-loaded-display-line`).
+- It does not count as a change of the outline, though a save then writes
+  other marks (`block-line`, `block-line-after-start-saved`).
+
+*Block Mark Hide/Display* (`c-k h`):
+
+- The block stops showing, or shows again; the marks stay as they are
+  (`block-hide`, `block-hide-display`). Without a block nothing is seen to
+  happen (`block-hide-none`).
+- It does not count as a change of the outline (`block-hide-after-save`),
+  though a save then writes the marks or leaves them out.
+
+*Go to Start of Block* (`c-q b`) and *Go to End of Block* (`c-q k`):
+
+- The cursor goes to the start of the text of the first marked headline, or
+  of the last, also when these are not one block's ends, and also when the
+  block does not show (`block-go-start`, `block-go-end`, `block-go-end-there`,
+  `block-go-start-lines`, `block-go-end-lines`, `block-go-start-not-shown`).
+- A closed headline that hides the headline to go to is opened
+  (`block-go-end-hidden`).
+- The window follows as for *Go to Previous Position*
+  (`block-go-start-far`, `block-go-end-far`, `block-go-start-above-window`,
+  `block-go-end-below-window`, `block-go-start-on-first-row`,
+  `block-go-end-on-last-row`, `block-go-start-in-window`).
+- With no headline marked they do nothing (`block-go-start-none`,
+  `block-go-end-none`).
+- They leave the previous position as it was, the only keys that go to
+  another headline and do (`block-go-start-previous`,
+  `block-go-end-previous`).
+
+None of the marking commands sets the previous position
+(`block-line-previous`, `block-start-previous`, `block-end-previous`,
+`block-hide-previous`). After *Block Mark Line* or *Block Mark Start*,
+*Delete Undo Headline* has nothing to take back (`block-line-undo`,
+`block-start-undo`).
+
+What the other commands do to the marks:
+
+- A headline's mark goes with it when the headline moves, changes its level
+  or is hidden (`block-move-headline`, `block-promote`, `block-close-over`).
+- A new headline made with `enter` at the end of a marked headline's text, or
+  with `a-enter`, is marked (`block-new-headline`, `block-new-headline-after`,
+  `block-new-headline-deeper`), and both parts of a marked headline that
+  `enter` cuts in two are (`block-cut-headline`, `block-new-headline-before`).
+  After an unmarked headline the new one is not marked
+  (`block-new-headline-unmarked`).
+- That holds only while the block shows. While it does not, the new headline
+  is not marked, and of a marked headline cut in two only the upper part is
+  (`block-new-headline-mark-not-shown`, `block-new-headline-hidden`,
+  `block-new-headline-deeper-mark-not-shown`,
+  `block-cut-headline-mark-not-shown`, `block-cut-headline-hidden`).
+- Two headlines joined have the mark of the upper one, whether the block
+  shows or not (`block-join`, `block-join-marked-first`,
+  `block-join-unmarked-first`, `block-join-previous`,
+  `block-join-marked-first-hidden`, `block-join-unmarked-first-hidden`,
+  `block-join-mark-not-shown`).
+- *Delete Headline* takes a marked headline out of the block with nothing
+  else changed; the headlines that were under an open one stay marked
+  (`block-delete-headline`, `block-delete-start`).
+
+## Copying, transferring and deleting a block
+
+*Block Copy* (`c-k c`), *Block Transfer* (`c-k v`) and *Block Delete*
+(`c-k y`) do nothing while the block does not show, or with no headline
+marked (`block-copy-not-shown`, `block-transfer-not-shown`,
+`block-delete-not-shown`, `block-copy-none`, `block-transfer-none`,
+`block-delete-none`). None of them asks before it acts, and *Delete Undo
+Headline* given after one of them changes nothing (`block-copy-undo`,
+`block-delete-undo`).
+
+What a copy or a transfer takes:
+
+- Every marked headline that shows, and with a closed one everything hidden
+  under it, marked or not (`block-copy-closed`, `block-copy-closed-all-under`,
+  `block-transfer-closed`, `block-transfer-closed-all-under`).
+- Under an open headline only the headlines that are marked themselves
+  (`block-copy-open-alone`, `block-transfer-open-alone`).
+- Not a marked headline that is hidden under one that is not marked. It stays
+  where it is, and stays marked (`block-copy-hidden-mark-stays`,
+  `block-transfer-hidden-mark-stays`). With nothing else marked, a copy
+  copies nothing, and still counts as a change (`block-copy-hidden-mark`).
+
+Where it goes:
+
+- After the cursor's headline, and after what is hidden under that one if it
+  is closed (`block-copy`, `block-copy-after-leaf`, `block-copy-after-closed`,
+  `block-copy-on-closed-block`, `block-transfer`).
+- A headline of the block that is not under another one of the block goes to
+  the level of the cursor's headline, or one deeper if headlines show under
+  the cursor's headline (`block-copy-under-open`, `block-copy-deeper-block`,
+  `block-transfer-closed`). That holds for each such headline, so the parts
+  of a block in several parts all land on the same level, one after the
+  other (`block-copy-two-lines`, `block-copy-three-lines`,
+  `block-copy-two-roots`, `block-copy-kid-of-another`,
+  `block-transfer-two-lines`, `block-transfer-two-roots`).
+- A headline that is under another one of the block goes one level below
+  that one, also when headlines between them were not marked
+  (`block-copy-line-and-kid`, `block-copy-skipped-kid`,
+  `block-transfer-line-and-kid`).
+- The cursor may be on the block's last headline, or on the last headline of
+  one of its parts, or between two parts (`block-copy-at-block-end`,
+  `block-copy-on-part-end`, `block-copy-between-parts`,
+  `block-transfer-at-block-end`, `block-transfer-on-part-end`). On a headline
+  of the block that has another one of the block after it, the box says
+  "Destination is in block" and nothing is copied or moved
+  (`block-copy-inside`, `block-transfer-inside`).
+
+*Block Copy*:
+
+- The copies are the marked block from then on; the headlines they were made
+  from are no longer marked (`block-copy`).
+- A copy has no note (`block-copy-note`).
+- The cursor goes to the first headline of the copy and keeps its column
+  (`block-copy`, `block-copy-two-lines`). More exactly it goes to the
+  outline's first marked headline: when that one is hidden under a headline
+  that is not marked, the cursor stays where it was
+  (`block-copy-hidden-mark-stays`). A refused copy takes the cursor to the
+  block's first headline, which shows only once the box is gone
+  (`block-copy-inside`, `block-copy-inside-next-key`).
+- The previous position stays as it was (`block-copy-previous`).
+
+*Block Transfer*:
+
+- The block's headlines go to the new place with their notes, and are still
+  the marked block (`block-transfer`, `block-transfer-note`).
+- What was under an open headline of the block, and is not of the block,
+  stays behind a level up (`block-transfer-open-alone`). So a headline can be
+  moved to after one that was under it (`block-transfer-under-own-kid`).
+- With the cursor on the headline before the block, or on the block's last
+  headline, the block stays where it is (`block-transfer-same-place`,
+  `block-transfer-at-block-end`). That counts as a change all the same
+  (`block-transfer-after-save`).
+- The cursor goes to the block's first headline and keeps its column
+  (`block-transfer`, `block-transfer-at-block-end`). A refused transfer
+  leaves the cursor where it is (`block-transfer-inside`).
+- A previous position on a headline of the block is none afterwards; on
+  another headline it stays (`block-transfer-previous-gone`,
+  `block-transfer-previous-stays`).
+
+*Block Delete*:
+
+- Every marked headline is deleted, also one that is hidden under a headline
+  that is not marked, and with a closed one everything hidden under it
+  (`block-delete`, `block-delete-line`, `block-delete-leaf`,
+  `block-delete-two-lines`, `block-delete-closed-all-under`,
+  `block-delete-hidden-mark`, `block-delete-hidden-only`).
+- What was under an open headline of the block, and is not marked, stays, a
+  level up for each headline above it that is gone
+  (`block-delete-open-alone`, `block-delete-open-alone-deep`,
+  `block-delete-leaves-kid`, `block-delete-parts-in-tree`).
+- The cursor goes to the headline that follows the first headline of the
+  block that showed, wherever the cursor was, and keeps its column
+  (`block-delete`, `block-delete-cursor-elsewhere`,
+  `block-delete-cursor-above`, `block-delete-cursor-column`,
+  `block-delete-two-lines`). With nothing after the block it goes to the
+  outline's last headline (`block-delete-at-end`). If no headline of the
+  block showed, it stays (`block-delete-hidden-only`).
+- A block that is the whole outline leaves one empty headline
+  (`block-delete-all`).
+- A previous position on a deleted headline is none afterwards; on another
+  headline it stays (`block-delete-previous-gone`,
+  `block-delete-previous-stays`).
+
+The window after any of the three: its first row is the same row of the
+outline as before, counted from the outline's start, and then it follows the
+cursor as for *Go to Previous Position* (`block-copy-far-down`,
+`block-copy-far-up`, `block-copy-on-last-row`, `block-copy-near-last-row`,
+`block-transfer-far-down`, `block-transfer-far-up`,
+`block-transfer-on-last-row`, `block-delete-far-above`,
+`block-delete-far-below`, `block-delete-in-window`,
+`block-delete-window-top`).
+
+One arrangement of marks goes wrong. In a marked headline's family, once an
+unmarked headline with marked headlines under it has been passed, the marked
+headlines that follow in the family are left out: a copy lacks them
+(`block-copy-leaves-out`), and a transfer deletes them from their old place
+without putting them in the new one (`block-transfer-loses`).
+
 ## Boxes over the window
 
 - A command that cannot be done where the cursor is says so in a box over the
   window's top left corner, with the cursor in the box: "Cannot promote here",
-  "Cannot demote here", "Cannot move headline here". The next key, whichever
+  "Cannot demote here", "Cannot move headline here", "Destination is in
+  block". The next key, whichever
   it is, takes the box away and does nothing else (`box-then-key`,
   `box-then-type`; a run with `tools/skplus-run.sh` of `c-right esc` left the
   outliner open).

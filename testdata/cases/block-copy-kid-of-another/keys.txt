@@ -1,0 +1,13 @@
+f7
+down
+down
+down
+down
+down
+down
+down
+c-k
+l
+c-pgdn
+c-k
+c

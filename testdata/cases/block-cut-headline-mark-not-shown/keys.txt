@@ -1,0 +1,7 @@
+c-pgdn
+home
+right
+right
+enter
+c-k
+h

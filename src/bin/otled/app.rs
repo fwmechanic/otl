@@ -135,6 +135,11 @@ const CLOSED_AS_DRAWN: char = '▶';
 /// How far the bar's color is from the terminal's background toward its text,
 /// and a rule's from the text toward the background.
 const BAR_STRENGTH: f32 = 0.22;
+/// The same for the band on the headlines of the marked block, and for the bar
+/// on the cursor's headline when that is in the block: one paler than the bar,
+/// one stronger.
+const BLOCK_STRENGTH: f32 = 0.12;
+const BAR_IN_BLOCK_STRENGTH: f32 = 0.34;
 const RULE_STRENGTH: f32 = 0.5;
 /// The color that is `share` of the way from one color to another.
 fn between(from: Rgb, to: Rgb, share: f32) -> Color {
@@ -152,9 +157,13 @@ fn between(from: Rgb, to: Rgb, share: f32) -> Color {
 struct Look {
     /// The bar on the cursor's headline.
     bar: Style,
+    /// The band on a headline of the marked block, and the bar on the cursor's
+    /// headline when it is one of them.
+    block: Style,
+    bar_in_block: Style,
     /// The marks before a headline: of a note, and of a closed headline.
     mark: Style,
-    /// A mark on the bar keeps its color.
+    /// A mark on the bar or on the block's band keeps its color.
     mark_on_band: bool,
     /// The dot for a changed outline.
     changed: Style,
@@ -171,25 +180,35 @@ struct Look {
 impl Look {
     /// The bar is a soft band and the rules are dim, both of a color between the
     /// terminal's two. (Dim as an attribute would not do for the rules: WezTerm
-    /// draws the line characters itself, and as bright as ever.) For a terminal
+    /// draws the line characters itself, and as bright as ever.) The marked
+    /// block is a paler band, and the bar on a headline of the block a stronger
+    /// one, so that the cursor's row is the strongest either way. For a terminal
     /// that has not told its colors the bar is reverse video, which reads in any
-    /// colors, and a mark on it has no color of its own; the rules are dim where
-    /// the terminal dims them.
+    /// colors, and a mark on it has no color of its own; the block is reverse
+    /// video too, dim where the terminal dims it, and the rules are dim.
     fn new(colors: Option<Colors>) -> Look {
         let mark = Style::new().fg(Color::Cyan);
-        let (bar, rule) = match colors {
+        let reversed = Style::new().add_modifier(Modifier::REVERSED);
+        let (bar, block, bar_in_block, rule) = match colors {
             Some(Colors { text, background }) => {
-                let bar = Style::new().bg(between(background, text, BAR_STRENGTH));
+                let band = |strength| Style::new().bg(between(background, text, strength));
                 let rule = Style::new().fg(between(text, background, RULE_STRENGTH));
-                (bar, rule)
+                (
+                    band(BAR_STRENGTH),
+                    band(BLOCK_STRENGTH),
+                    band(BAR_IN_BLOCK_STRENGTH),
+                    rule,
+                )
             }
             None => {
-                let reversed = Style::new().add_modifier(Modifier::REVERSED);
-                (reversed, Style::new().add_modifier(Modifier::DIM))
+                let dim = Style::new().add_modifier(Modifier::DIM);
+                (reversed, reversed.patch(dim), reversed, dim)
             }
         };
         Look {
             bar,
+            block,
+            bar_in_block,
             mark,
             mark_on_band: colors.is_some(),
             changed: Style::new().fg(Color::Yellow),
@@ -750,8 +769,14 @@ impl App {
             self.ed.window()
         };
         for row in outline {
-            // The bar runs on from the text to the window's edge.
-            let band = row.current.then_some(look.bar);
+            // The bar, and the band of the marked block, run on from the text to
+            // the window's edge.
+            let band = match (row.current, row.in_block) {
+                (true, true) => Some(look.bar_in_block),
+                (true, false) => Some(look.bar),
+                (false, true) => Some(look.block),
+                (false, false) => None,
+            };
             let cells: Vec<char> = row.text.chars().collect();
             let end = if band.is_some() { width } else { cells.len() };
             lines.push(line_of((0..end).map(|col| {
@@ -1051,6 +1076,70 @@ mod tests {
             // The text on it is the terminal's, as everywhere.
             assert!(reversed.iter().all(|&at| buffer[at].fg == Color::Reset));
         }
+    }
+
+    /// The headlines of the marked block have a paler band than the bar, and the
+    /// bar on one of them is stronger than on any other headline.
+    #[test]
+    fn the_marked_block_is_a_band_of_its_own() {
+        let (mut app, _scratch) = app("block");
+        // A note on C deep; B mid, C deep and D deepest are the block, and the
+        // cursor is on C deep.
+        keys(&mut app, "down down f9 x esc up f7 down down f8 up");
+        app.look = Look::new(Some(DARK));
+        let band = |strength| between(DARK.background, DARK.text, strength);
+        let cols = |from: u16, y: u16| (from..40).map(|x| (x, y)).collect::<Vec<_>>();
+        let (buffer, _) = cells(&mut app, 40, 9);
+        assert_eq!(
+            draw(&mut app, 40, 9).rows[2..5],
+            ["     B mid", "      ≡C deep", "         D deepest"]
+        );
+        let block = [cols(4, 2), cols(8, 4)].concat();
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg == band(BLOCK_STRENGTH)),
+            block
+        );
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg == band(BAR_IN_BLOCK_STRENGTH)),
+            cols(6, 3)
+        );
+        assert!(where_cells(&buffer, |cell| cell.bg == band(BAR_STRENGTH)).is_empty());
+        // The note's mark keeps its color on the band.
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            [(6, 3)]
+        );
+
+        // With the cursor outside the block, its bar is as ever.
+        keys(&mut app, "c-pgup");
+        let (buffer, _) = cells(&mut app, 40, 9);
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg == band(BAR_STRENGTH)),
+            cols(2, 1)
+        );
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg == band(BLOCK_STRENGTH)),
+            [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
+        );
+        // Block Mark Hide/Display takes the band away, and brings it back.
+        keys(&mut app, "c-k h");
+        let (buffer, _) = cells(&mut app, 40, 9);
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg != Color::Reset),
+            cols(2, 1)
+        );
+        keys(&mut app, "c-k h down down");
+
+        // A terminal that has not told its colors: reverse video for both, the
+        // block's dim.
+        app.look = Look::new(None);
+        let (buffer, _) = cells(&mut app, 40, 9);
+        assert_eq!(
+            draw(&mut app, 40, 9).bar,
+            [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
+        );
+        let dim = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED | Modifier::DIM);
+        assert_eq!(where_cells(&buffer, dim), block);
     }
 
     #[test]

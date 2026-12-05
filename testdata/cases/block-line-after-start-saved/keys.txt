@@ -1,0 +1,7 @@
+down
+f7
+f2
+sleep:1
+down
+c-k
+l

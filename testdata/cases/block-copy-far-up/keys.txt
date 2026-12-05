@@ -1,0 +1,5 @@
+c-pgdn
+f7
+c-pgup
+c-k
+c

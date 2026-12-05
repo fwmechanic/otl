@@ -1,0 +1,8 @@
+down
+down
+f7
+down
+f8
+up
+up
+kp-
