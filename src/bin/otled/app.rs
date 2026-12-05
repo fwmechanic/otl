@@ -6,6 +6,7 @@ use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{screen_char, Editor, NotPasted, Outcome, Pasted, MARK_CLOSED, MARK_NOTE};
+use otl::url::{self, is_url};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier, Style};
@@ -13,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -24,6 +26,51 @@ enum Asking {
     Abandon,
     /// A save when the file is no longer what otled read or wrote; then leave or not.
     Overwrite { leave: bool },
+    /// A URL was pasted on a headline (`App::pasted_url`): Y puts it into the
+    /// headline's note, N into its text like any other pasted line. A web
+    /// address with a query string has a third answer: S puts it into the note
+    /// without that.
+    UrlIntoNote,
+}
+
+/// How much of a pasted URL's query string the question shows, so that one
+/// can tell tracking (`?tag=`, `?utm_source=`) from an address (`?v=`, `?q=`).
+const QUERY_SHOWN: usize = 8;
+
+/// What a pasted URL is called: a local path is a path.
+fn kind(url: &str) -> &'static str {
+    match url.starts_with('/') || url.starts_with("~/") {
+        true => "path",
+        false => "URL",
+    }
+}
+
+/// The mark of a note that holds a URL, drawn in the place of the note's mark.
+const LINK_AS_DRAWN: char = '↗';
+
+/// What the status line says while the list of a note's URLs is up.
+const URL_LIST_KEYS: &str = "URLs: up, down; enter opens, c-c copies, esc goes back";
+
+/// What a URL is handed to, to be opened.
+type Opener = Box<dyn FnMut(&str) -> io::Result<()>>;
+
+/// Hand a URL or a file's path to the desktop, which opens it: an address in
+/// the browser, a file with the program it has for that kind of file, a folder
+/// in its file manager. otled does not wait for that, and nothing of it
+/// reaches the terminal.
+#[cfg_attr(test, allow(dead_code))]
+fn xdg_open(url: &str) -> io::Result<()> {
+    let mut child = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Someone has to take its end, or it stays behind as a dead process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// What reads the host's clipboard for `c-v`: its text, or why there is none
@@ -115,6 +162,8 @@ struct Look {
     refusal: Style,
     /// The rules of the status line.
     rule: Style,
+    /// A URL in an open note.
+    link: Style,
     /// The title of a group in the list of keys.
     title: Style,
 }
@@ -146,6 +195,7 @@ impl Look {
             changed: Style::new().fg(Color::Yellow),
             refusal: Style::new().fg(Color::Red),
             rule,
+            link: Style::new().add_modifier(Modifier::UNDERLINED),
             title: Style::new().add_modifier(Modifier::BOLD),
         }
     }
@@ -256,6 +306,15 @@ pub struct App {
     help_pages: usize,
     /// A text that `c-c` copied, on its way to the host's clipboard.
     copied: Option<String>,
+    /// The URLs of a note, listed in the outline's place for `a-u` to open one
+    /// of, and the one chosen.
+    urls: Option<(Vec<String>, usize)>,
+    /// A URL pasted on a headline, while `Asking::UrlIntoNote` is open.
+    pasted_url: Option<String>,
+    /// What opens a URL: the desktop, through xdg-open.
+    opener: Opener,
+    /// The home folder, for a path that starts with `~/`.
+    home: String,
     /// What reads the host's clipboard: the desktop, through wl-paste.
     clipboard: Clipboard,
     leaving: bool,
@@ -296,7 +355,15 @@ impl App {
             help: None,
             help_pages: 1,
             copied: None,
-            // No test ever reaches the desktop: each gives its own clipboard.
+            urls: None,
+            pasted_url: None,
+            // No test ever reaches the desktop: each gives its own opener and
+            // its own clipboard.
+            #[cfg(not(test))]
+            opener: Box::new(xdg_open),
+            #[cfg(test)]
+            opener: Box::new(|url| panic!("a test would have opened {url}")),
+            home: std::env::var("HOME").unwrap_or_default(),
             #[cfg(not(test))]
             clipboard: Box::new(wl_paste),
             #[cfg(test)]
@@ -337,15 +404,22 @@ impl App {
     }
 
     /// A paste from the host's clipboard: one that the terminal sent, or what
-    /// `c-v` read there. While a question is open or the list of keys is up,
-    /// it does nothing.
+    /// `c-v` read there. While a question is open or a list is up, it does
+    /// nothing. A URL pasted on a headline can go into its note: otled asks.
     fn paste(&mut self, text: &str) {
-        if self.help.is_some() || self.asking.is_some() || self.ed.notice().is_some() {
+        let list = self.help.is_some() || self.urls.is_some();
+        if list || self.asking.is_some() || self.ed.notice().is_some() {
             return;
         }
         self.message.clear();
+        let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
+        if on_headline && is_url(text.trim()) {
+            self.pasted_url = Some(text.trim().to_string());
+            self.asking = Some(Asking::UrlIntoNote);
+            return;
+        }
         let pasted = self.ed.paste(text);
-        self.say_pasted(pasted);
+        self.say_pasted(pasted, None);
     }
 
     /// What the status line asks while `asking` is open.
@@ -353,11 +427,27 @@ impl App {
         match asking {
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+            Asking::UrlIntoNote => {
+                let url = self.pasted_url.as_deref().unwrap_or_default();
+                let answers = match url::query_start(url) {
+                    Some(at) => {
+                        let query = &url[at..];
+                        let shown: String = query.chars().take(QUERY_SHOWN).collect();
+                        let more = if shown.len() < query.len() { "..." } else { "" };
+                        format!("Y/N, S strips {shown}{more}")
+                    }
+                    None => "Y/N".to_string(),
+                };
+                let kind = kind(url);
+                let kind = kind[..1].to_uppercase() + &kind[1..];
+                format!("{kind}: into the note? ({answers})")
+            }
         }
     }
 
-    /// What became of a paste, on the status line.
-    fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>) {
+    /// What became of a paste, on the status line. `url`: it was a URL sent to
+    /// the note, and what such a one is called.
+    fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
         let lines = |n: usize| {
             if n == 1 {
                 "1 line".to_string()
@@ -384,11 +474,16 @@ impl App {
                 too_long,
                 beyond_skplus,
             }) => {
+                let cut = n;
                 let n = lines(n);
-                let what = match (headline, too_long) {
-                    (true, _) => format!("Pasted: the headline, and {n} into its note"),
-                    (false, true) => format!("Too long for the headline: pasted {n} into its note"),
-                    (false, false) => format!("Pasted {n} into the note"),
+                let what = match (url, headline, too_long) {
+                    (Some(url), ..) if cut == 1 => format!("Pasted the {url} into the note"),
+                    (Some(url), ..) => format!("Pasted the {url} into the note, cut into {n}"),
+                    (None, true, _) => format!("Pasted: the headline, and {n} into its note"),
+                    (None, false, true) => {
+                        format!("Too long for the headline: pasted {n} into its note")
+                    }
+                    (None, false, false) => format!("Pasted {n} into the note"),
                 };
                 self.say(what + &beyond(beyond_skplus));
             }
@@ -423,16 +518,62 @@ impl App {
             };
             return;
         }
+        // While the list of URLs is up, the keys choose one and open or copy
+        // it; no other key does anything.
+        if let Some((urls, chosen)) = &mut self.urls {
+            let ctrl = key.ctrl && !key.alt && !key.shift;
+            self.message.clear();
+            match key.base {
+                Base::Up => *chosen = chosen.saturating_sub(1),
+                Base::Down => *chosen = (*chosen + 1).min(urls.len() - 1),
+                Base::Char('c') if ctrl => {
+                    self.copied = Some(urls[*chosen].clone());
+                    self.say("Copied the URL");
+                }
+                Base::Enter => {
+                    let url = urls.swap_remove(*chosen);
+                    self.urls = None;
+                    self.open(&url);
+                }
+                Base::Esc => self.urls = None,
+                _ => {}
+            }
+            return;
+        }
         if let Some(asking) = self.asking {
+            // S, where the question offers it: as Y, without the query string.
+            let query = match asking {
+                Asking::UrlIntoNote => self.pasted_url.as_deref().and_then(url::query_start),
+                _ => None,
+            };
+            let strip = query.filter(|_| matches!(key.base, Base::Char('s' | 'S')));
             let yes = match key.base {
                 Base::Char('y' | 'Y') => true,
                 Base::Char('n' | 'N') | Base::Esc => false,
+                _ if strip.is_some() => true,
                 _ => return,
             };
             self.asking = None;
             match (asking, yes) {
                 (Asking::Abandon, true) => self.leaving = true,
                 (Asking::Overwrite { leave }, true) => self.write(leave),
+                (Asking::UrlIntoNote, _) => {
+                    let mut url = self.pasted_url.take().unwrap_or_default();
+                    let left_out = strip.map_or(0, |at| url[at..].chars().count());
+                    url.truncate(strip.unwrap_or(url.len()));
+                    let pasted = match yes {
+                        true => self.ed.paste_url(&url),
+                        false => self.ed.paste(&url),
+                    };
+                    self.say_pasted(pasted, yes.then(|| kind(&url)));
+                    if strip.is_some() && !self.refused {
+                        let left_out = match left_out {
+                            1 => "1 character".to_string(),
+                            n => format!("{n} characters"),
+                        };
+                        self.message += &format!("; left out {left_out}");
+                    }
+                }
                 (_, false) => {}
             }
             return;
@@ -462,6 +603,7 @@ impl App {
                 Ok(text) => self.paste(&text),
                 Err(why) => self.refuse(format!("Not pasted: {why}")),
             },
+            Outcome::Url => self.url(),
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
@@ -477,6 +619,48 @@ impl App {
                 self.refuse(format!("An .OTL file cannot hold the character {c}"))
             }
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
+        }
+    }
+
+    /// `a-u`: open the URL the cursor is on in a note, or else the note's URL;
+    /// if it has several, list them to choose from.
+    fn url(&mut self) {
+        if let Some(url) = self.ed.url_at_cursor() {
+            return self.open(&url);
+        }
+        let mut urls = self.ed.urls();
+        match urls.len() {
+            0 if self.ed.note().is_some() => self.refuse("No URL in this note"),
+            0 => self.refuse("No URL in this headline's note"),
+            1 => self.open(&urls.remove(0)),
+            _ => self.urls = Some((urls, 0)),
+        }
+    }
+
+    /// Hand a URL to the desktop to open. Only what `is_url` takes for one ever
+    /// goes there, whatever a file holds: a web address, a `file://` address,
+    /// or a local path. otled itself runs nothing. A file on this computer is
+    /// looked for first, here and not while drawing, so that a path on a share
+    /// that does not answer cannot hold up the screen.
+    fn open(&mut self, url: &str) {
+        if !is_url(url) {
+            return self.refuse("Not opened: not an address or a path");
+        }
+        let file = url::local_path(url, &self.home);
+        if file
+            .as_deref()
+            .is_some_and(|file| !Path::new(file).exists())
+        {
+            return self.refuse(format!("No such file: {url}"));
+        }
+        // A local path goes as the whole path, since `~` is the shell's.
+        let handed = match file {
+            Some(file) if kind(url) == "path" => file,
+            _ => url.to_string(),
+        };
+        match (self.opener)(&handed) {
+            Ok(()) => self.say(format!("Opened {url}")),
+            Err(e) => self.refuse(format!("Not opened: xdg-open: {e}")),
         }
     }
 
@@ -525,10 +709,40 @@ impl App {
         let (status, question_end) = self.status_line(width);
         let mut lines = vec![status];
         lines.extend(key_list.into_iter().map(line_of));
-        let listed = self.help.is_some();
+        // So does the list of a note's URLs, the chosen one under the bar. It
+        // moves up as far as it must for that one to show.
+        let mut chosen_row = None;
+        if let Some((urls, chosen)) = &self.urls {
+            let first = (chosen + 2).saturating_sub(height);
+            chosen_row = Some(1 + chosen - first);
+            for (n, url) in urls.iter().enumerate().skip(first).take(height - 1) {
+                let cells = [' ', ' '].into_iter().chain(url.chars()).take(width);
+                let cells: Vec<char> = cells.collect();
+                let end = if n == *chosen { width } else { cells.len() };
+                lines.push(line_of((0..end).map(|col| {
+                    let style = match n == *chosen && col >= 1 {
+                        true => look.bar,
+                        false => Style::new(),
+                    };
+                    (cells.get(col).copied().unwrap_or(' '), style)
+                })));
+            }
+        }
+        let listed = self.help.is_some() || self.urls.is_some();
         let note = self.ed.note().filter(|_| !listed);
         if let Some(note) = note {
-            lines.extend(note.window().into_iter().map(Line::raw));
+            // A URL in the note is set off.
+            let links = note.window_links();
+            for (row, links) in note.window().into_iter().zip(links) {
+                let cells: Vec<char> = row.chars().take(width).collect();
+                lines.push(line_of(cells.into_iter().enumerate().map(|(col, c)| {
+                    let style = match links.iter().any(|link| link.contains(&col)) {
+                        true => look.link,
+                        false => Style::new(),
+                    };
+                    (c, style)
+                })));
+            }
         }
         let outline = if note.is_some() || listed {
             Vec::new()
@@ -551,6 +765,7 @@ impl App {
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
+                    MARK_NOTE if mark && row.link => (LINK_AS_DRAWN, style),
                     cell => (cell, style),
                 }
             })));
@@ -558,6 +773,7 @@ impl App {
         frame.render_widget(Paragraph::new(lines), area);
 
         let at = match (question_end, self.ed.note()) {
+            _ if chosen_row.is_some() => (2, chosen_row.unwrap_or(1)),
             (Some(col), _) => (col, 0),
             (None, Some(note)) => (note.cursor_col(), 1 + note.cursor_row()),
             (None, None) => (self.ed.cursor_col(), 1 + self.ed.cursor_row()),
@@ -576,11 +792,11 @@ impl App {
     fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         let len = |s: &str| s.chars().count();
         let look = self.look;
-        // The list of keys in the outline's place has the line for what it is
-        // and for its keys: the file's name or the note's headline, Insert, and
-        // the line with its level or column say nothing about a list, and are
-        // left out. The dot stays.
-        let listed = self.help.is_some();
+        // A list in the outline's place (the keys, a note's URLs) has the
+        // line for what it is and for its keys: the file's name or the note's
+        // headline, Insert, and the line with its level or column say nothing
+        // about a list, and are left out. The dot stays.
+        let listed = self.help.is_some() || self.urls.is_some();
         let mut state = Vec::new();
         if self.ed.changed() {
             state.push("•");
@@ -611,6 +827,10 @@ impl App {
             (None, Some(asking), _, _) => (self.question(asking), false),
             (None, None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
             (None, None, None, Some(key)) => (key.to_string(), false),
+            // The list of URLs says its keys, unless one of them just said more.
+            (None, None, None, None) if self.urls.is_some() && self.message.is_empty() => {
+                (URL_LIST_KEYS.to_string(), false)
+            }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
         // An outline without headlines shows neither line nor level, as in SKPlus.
@@ -644,11 +864,12 @@ impl App {
         let headline = self.ed.current().filter(|_| noted);
         if let Some(headline) = headline {
             let text = headline.text.iter().map(|&b| screen_char(b));
-            let shown: String = [MARK_NOTE, ' ']
-                .into_iter()
-                .chain(text)
-                .take(room)
-                .collect();
+            // The headline's mark is the one it has in the outline.
+            let mark = match self.ed.urls().is_empty() {
+                true => MARK_NOTE,
+                false => LINK_AS_DRAWN,
+            };
+            let shown: String = [mark, ' '].into_iter().chain(text).take(room).collect();
             if len(&shown) > 2 || headline.text.is_empty() && room >= 1 {
                 parts.insert(0, (Part::Headline, shown.trim_end().to_string()));
             }
@@ -1447,6 +1668,334 @@ mod tests {
         assert!(draw(&mut app, 80, 6).rows[1].starts_with("in the note"));
     }
 
+    /// The URLs a test's app was asked to open, in place of the desktop.
+    fn opened(app: &mut App) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let list = opened.clone();
+        app.opener = Box::new(move |url| {
+            list.borrow_mut().push(url.to_string());
+            Ok(())
+        });
+        opened
+    }
+
+    /// A headline whose note holds a URL has the link's mark where the note's
+    /// is, and in the open note the URL is underlined.
+    #[test]
+    fn a_url_shows_in_the_outline_and_in_the_note() {
+        let (mut app, _scratch) = app("url-marks");
+        keys(&mut app, "f9 x esc down f9");
+        app.paste("see https://a.example/x.");
+        app.look = Look::new(Some(DARK));
+        let (buffer, _) = cells(&mut app, 40, 9);
+        let Drawn { rows, .. } = draw(&mut app, 40, 9);
+        assert_eq!(rows[0], "═ ↗ B m ═ • Insert ═ Line    1 Col  25 ═");
+        assert_eq!(buffer[(2, 0)].fg, Color::Cyan);
+        assert_eq!(rows[1], "see https://a.example/x.");
+        let underlined = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(underlined, (4..23).map(|x| (x, 1)).collect::<Vec<_>>());
+        keys(&mut app, "esc");
+        let (buffer, _) = cells(&mut app, 40, 9);
+        let Drawn { rows, .. } = draw(&mut app, 40, 9);
+        assert_eq!(rows[1..3], ["  ≡A top", "    ↗B mid"]);
+        // Both marks have the marks' color, also the one on the bar.
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            [(2, 1), (4, 2)]
+        );
+        // The library's row has SKPlus's mark for both.
+        assert_eq!(app.ed.window()[1].text, "    ≡B mid");
+    }
+
+    /// `a-u` opens the URL of the headline's note; of several it lists them.
+    #[test]
+    fn a_u_opens_a_url() {
+        let (mut app, _scratch) = app("url-open");
+        let opened = opened(&mut app);
+        // No note, and a note without a URL.
+        keys(&mut app, "a-u");
+        assert_eq!(app.message, "No URL in this headline's note");
+        assert!(app.refused);
+        keys(&mut app, "f9 x a-u");
+        assert_eq!(app.message, "No URL in this note");
+        assert!(opened.borrow().is_empty());
+        // One URL: it opens, from the note and from the outline.
+        app.paste(" https://a.example/x ");
+        keys(&mut app, "a-u");
+        assert_eq!(app.message, "Opened https://a.example/x");
+        assert!(!app.refused);
+        keys(&mut app, "esc a-u");
+        assert_eq!(
+            *opened.borrow(),
+            ["https://a.example/x", "https://a.example/x"]
+        );
+        assert!(draw(&mut app, 70, 6).rows[0].contains("═ Opened https://a.example/x ═"));
+
+        // Several: with the cursor on one in the note, that one opens.
+        keys(&mut app, "f9 end");
+        app.paste(" and http://b.example/y\nhttps://c.example");
+        keys(&mut app, "up end left a-u");
+        assert_eq!(opened.borrow().last().unwrap(), "http://b.example/y");
+        // Otherwise they are listed in the outline's place, the first chosen.
+        keys(&mut app, "esc a-u");
+        assert_eq!(opened.borrow().len(), 3);
+        let Drawn { rows, cursor, bar } = draw(&mut app, 70, 6);
+        assert_eq!(
+            rows[0],
+            "═ • ═ URLs: up, down; enter opens, c-c copies, esc goes back ═════════"
+        );
+        assert_eq!(
+            rows[1..5],
+            [
+                "  https://a.example/x",
+                "  http://b.example/y",
+                "  https://c.example",
+                ""
+            ]
+        );
+        assert_eq!(cursor, (2, 1));
+        assert_eq!(bar, (1..70).map(|x| (x, 1)).collect::<Vec<_>>());
+        // down and up choose, and stop at the ends; other keys do nothing.
+        keys(&mut app, "down down down");
+        assert_eq!(draw(&mut app, 70, 6).cursor, (2, 3));
+        keys(&mut app, "up x f2 c-y");
+        assert_eq!(draw(&mut app, 70, 6).cursor, (2, 2));
+        assert!(app.urls.is_some());
+        // c-c copies the chosen one, and the list stays.
+        keys(&mut app, "c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("http://b.example/y"));
+        assert_eq!(app.message, "Copied the URL");
+        assert!(app.urls.is_some());
+        // A paste does nothing here.
+        app.paste("https://d.example");
+        assert!(app.asking.is_none());
+        // enter opens it and the outline is back.
+        keys(&mut app, "enter");
+        assert_eq!(opened.borrow().len(), 4);
+        assert_eq!(opened.borrow().last().unwrap(), "http://b.example/y");
+        assert_eq!(app.message, "Opened http://b.example/y");
+        assert_eq!(draw(&mut app, 70, 6).rows[1], "  ↗A top");
+        // esc leaves the list with nothing opened.
+        keys(&mut app, "a-u down esc");
+        assert!(app.urls.is_none());
+        assert_eq!(opened.borrow().len(), 4);
+        assert_eq!(app.message, "");
+
+        // A list longer than the window moves with the chosen one.
+        keys(&mut app, "f9 c-pgdn");
+        app.paste("\nhttps://d.example\nhttps://e.example\nhttps://f.example");
+        keys(&mut app, "esc a-u down down down down down");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 70, 5);
+        assert_eq!(
+            rows[1..5],
+            [
+                "  https://c.example",
+                "  https://d.example",
+                "  https://e.example",
+                "  https://f.example"
+            ]
+        );
+        assert_eq!(cursor, (2, 4));
+        // Nothing but what otled takes for a URL is ever handed over.
+        keys(&mut app, "esc");
+        for not_one in [
+            "ftp://a.example",
+            "javascript:alert(1)",
+            "notes.txt",
+            "x; rm -rf /",
+        ] {
+            app.open(not_one);
+            assert!(app.refused, "{not_one}");
+            assert_eq!(app.message, "Not opened: not an address or a path");
+        }
+        assert_eq!(opened.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_u_opens_a_file_or_says_that_there_is_none() {
+        let (mut app, scratch) = app("file-open");
+        let opened = opened(&mut app);
+        let dir = scratch.dir.to_str().unwrap().to_string();
+        app.home = dir.clone();
+        fs::write(scratch.dir.join("my file.txt"), b"x").unwrap();
+        keys(&mut app, "f9");
+        app.paste(&format!(
+            "~/T.OTL\nfile://{dir}/my%20file.txt\nsee {dir}/gone.txt.\n{dir}"
+        ));
+        // In the note they are underlined, and the headline has the link's mark.
+        let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
+        let links = where_cells(&cells(&mut app, 100, 6).0, underlined);
+        assert_eq!(links.iter().filter(|at| at.1 == 1).count(), "~/T.OTL".len());
+        assert_eq!(
+            links.iter().filter(|at| at.1 == 3).count(),
+            dir.len() + "/gone.txt".len()
+        );
+        keys(&mut app, "esc");
+        assert_eq!(draw(&mut app, 100, 6).rows[1], "  ↗A top");
+        keys(&mut app, "a-u");
+        assert_eq!(
+            draw(&mut app, 100, 6).rows[1..5],
+            [
+                "  ~/T.OTL".to_string(),
+                format!("  file://{dir}/my%20file.txt"),
+                format!("  {dir}/gone.txt"),
+                format!("  {dir}"),
+            ]
+        );
+        // A path goes to the desktop whole, with the home folder for its ~.
+        keys(&mut app, "enter");
+        assert_eq!(app.message, "Opened ~/T.OTL");
+        assert_eq!(*opened.borrow(), [format!("{dir}/T.OTL")]);
+        // An address goes as it is written.
+        keys(&mut app, "a-u down enter");
+        assert!(!app.refused);
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            &format!("file://{dir}/my%20file.txt")
+        );
+        // A file that is not there: said, and nothing is opened.
+        keys(&mut app, "a-u down down enter");
+        assert_eq!(app.message, format!("No such file: {dir}/gone.txt"));
+        assert!(app.refused);
+        assert_eq!(opened.borrow().len(), 2);
+        app.open("file:///no/such/file%20here");
+        assert_eq!(app.message, "No such file: file:///no/such/file%20here");
+        app.open("~/gone.txt");
+        assert_eq!(app.message, "No such file: ~/gone.txt");
+        assert_eq!(opened.borrow().len(), 2);
+        // A folder opens as a file does.
+        keys(&mut app, "a-u down down down enter");
+        assert_eq!(opened.borrow().last().unwrap(), &dir);
+        // A file on another computer cannot be looked for: it is handed over.
+        app.open("file://server/share/x");
+        assert_eq!(opened.borrow().last().unwrap(), "file://server/share/x");
+    }
+
+    /// A URL pasted on a headline can go into its note: otled asks.
+    #[test]
+    fn a_pasted_url_asks_where_it_goes() {
+        let (mut app, _scratch) = app("url-paste");
+        app.paste("https://a.example/x\n");
+        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
+        assert_eq!(
+            rows[0],
+            "═ Insert ═ URL: into the note? (Y/N)   ════ Line    1 Level  1 ═"
+        );
+        assert_eq!(cursor.1, 0);
+        // Nothing has gone anywhere yet, and no other key answers.
+        keys(&mut app, "x down");
+        assert!(app.asking.is_some() && !app.ed.changed());
+        // Y: to the note's end, on a line of its own.
+        keys(&mut app, "y");
+        assert!(app.asking.is_none());
+        assert_eq!(app.message, "Pasted the URL into the note");
+        assert_eq!(app.ed.urls(), ["https://a.example/x"]);
+        assert_eq!(app.ed.headlines()[0].text, b"A top");
+        app.paste("http://b.example");
+        keys(&mut app, "Y");
+        assert_eq!(app.ed.urls(), ["https://a.example/x", "http://b.example"]);
+        // N and esc: into the headline's text at the cursor, as any line.
+        app.paste("http://c.example");
+        keys(&mut app, "n");
+        assert_eq!(app.ed.headlines()[0].text, b"http://c.exampleA top");
+        app.paste("http://d.example");
+        keys(&mut app, "esc");
+        assert!(app.ed.headlines()[0]
+            .text
+            .starts_with(b"http://c.examplehttp://d.example"));
+        assert_eq!(app.ed.urls().len(), 2);
+        assert_eq!(app.message, "");
+        // One longer than a note's line is cut, and the status line says so.
+        let long = format!("https://e.example/{}", "x".repeat(500));
+        app.paste(&long);
+        keys(&mut app, "y");
+        assert_eq!(
+            app.message,
+            "Pasted the URL into the note, cut into 3 lines"
+        );
+        assert_eq!(app.ed.urls()[2], long);
+        // Text around a URL, or two of them, is a paste like any other.
+        app.paste("see http://f.example");
+        assert!(app.asking.is_none());
+        // With a note open nothing is asked: it goes in at the cursor.
+        keys(&mut app, "down f9");
+        app.paste("http://g.example");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), ["http://g.example"]);
+        app.paste(" http://h.example/x?tag=1");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls()[1], "http://h.example/x?tag=1");
+    }
+
+    /// A pasted web address with a query string, the part from its first `?`
+    /// on: the question offers to leave that out, and shows how it starts.
+    #[test]
+    fn a_pasted_url_can_go_in_without_its_query_string() {
+        let (mut app, _scratch) = app("url-query");
+        let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3";
+        app.paste(shop);
+        let row = draw(&mut app, 90, 6).rows[0].clone();
+        assert!(
+            row.contains("═ URL: into the note? (Y/N, S strips ?tag=abc...)   ═"),
+            "{row}"
+        );
+        // S: the URL up to the ? goes where Y would put the whole.
+        keys(&mut app, "x s");
+        assert!(app.asking.is_none());
+        assert_eq!(app.ed.urls(), ["https://shop.example/item/123"]);
+        assert_eq!(
+            app.message,
+            "Pasted the URL into the note; left out 22 characters"
+        );
+        assert!(!app.refused);
+        // Y and N take it whole.
+        app.paste(shop);
+        keys(&mut app, "y");
+        assert_eq!(app.ed.urls()[1], shop);
+        assert_eq!(app.message, "Pasted the URL into the note");
+        app.paste(shop);
+        keys(&mut app, "n");
+        assert!(app.ed.headlines()[0].text.starts_with(shop.as_bytes()));
+        // A short one shows whole, and a ? at the very end is one character.
+        app.paste("https://video.example/watch?v=abc");
+        let row = draw(&mut app, 90, 6).rows[0].clone();
+        assert!(row.contains("(Y/N, S strips ?v=abc)"), "{row}");
+        keys(&mut app, "esc");
+        app.paste("https://a.example/x?");
+        assert!(draw(&mut app, 90, 6).rows[0].contains("(Y/N, S strips ?)"));
+        keys(&mut app, "S");
+        assert_eq!(
+            app.message,
+            "Pasted the URL into the note; left out 1 character"
+        );
+        // Cut into lines, both are said.
+        app.paste(&format!(
+            "https://b.example/{}?utm_source=x",
+            "y".repeat(300)
+        ));
+        keys(&mut app, "s");
+        assert_eq!(
+            app.message,
+            "Pasted the URL into the note, cut into 2 lines; left out 13 characters"
+        );
+        // Without a ? the question is as it was, and S is no answer. Only a
+        // web address has a query string.
+        for whole in ["https://c.example/x", "file:///tmp/what?.txt"] {
+            app.paste(whole);
+            assert!(draw(&mut app, 90, 6).rows[0].contains("═ URL: into the note? (Y/N)   ═"));
+            keys(&mut app, "s");
+            assert!(app.asking.is_some());
+            keys(&mut app, "esc");
+        }
+        // A local path is asked about as a path.
+        app.paste("~/notes/what?.txt");
+        assert!(draw(&mut app, 90, 6).rows[0].contains("═ Path: into the note? (Y/N)   ═"));
+        keys(&mut app, "s y");
+        assert_eq!(app.message, "Pasted the path into the note");
+        assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
+    }
+
     /// `c-c` hands the text of the cursor's headline, or the open note, to the
     /// terminal for the host's clipboard, and says so.
     #[test]
@@ -1503,6 +2052,14 @@ mod tests {
             app.ed.headlines()[0].note.as_deref(),
             Some(&b"zero one\r\ntwo"[..])
         );
+        // A URL on a headline: otled asks, as for any pasted URL.
+        hold("https://a.example/x");
+        keys(&mut app, "c-v");
+        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+        // While it asks, the key reads nothing and pastes nothing.
+        hold("not this");
+        keys(&mut app, "c-v y");
+        assert_eq!(app.ed.urls(), ["https://a.example/x"]);
         // Nothing to paste, and why.
         hold(" \n");
         keys(&mut app, "c-v");

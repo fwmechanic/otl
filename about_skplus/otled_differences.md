@@ -18,6 +18,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `ca-=` | *Headline Open All Levels*, as `c-kp+` |
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
+| `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser |
 | `a-bksp` | in a note: take back the latest change to the note |
 | `as-bksp` | in a note: put back the change that `a-bksp` took back last |
 
@@ -195,8 +196,8 @@ taken the same way, and `c-c` hands the terminal a text for the clipboard.
   too long, nothing is pasted and the status line says why. Characters are
   taken as typed ones are (see "A headline's text"), and a tab becomes spaces
   up to the next tab stop, eight columns apart.
-- While a question is open or the list of keys is up, a paste does nothing,
-  and `c-v` does not read the clipboard.
+- While a question is open, or the list of keys or of URLs is up, a paste
+  does nothing, and `c-v` does not read the clipboard.
 - For `c-v` otled reads the clipboard itself, with the desktop's tool for
   it, `wl-paste` (Wayland): a terminal takes a text for the clipboard but
   does not hand the clipboard over. If the tool is not there, finds no
@@ -206,6 +207,70 @@ taken the same way, and `c-c` hands the terminal a text for the clipboard.
   the window shows, or all of the open note, its lines parted by a line
   feed. The status line says what was copied.
 
+## URLs
+
+To SKPlus a URL in a note is text like any other. otled finds them, shows
+where they are, and opens them. The file is the same: a note with a URL in it
+is an ordinary note.
+
+- A URL is a word in a note that starts with `http://` or `https://`, up to
+  the next space or the line's end. A period, a comma or a closing bracket
+  right behind it is not part of it, unless the bracket closes one that the
+  URL itself opens. A URL in a headline's text is not looked for.
+- A file on this computer is linked the same way, and "URL" below means
+  these too: a word that starts with `file://`, and a local path, which is a
+  word that starts with `/` or `~/` and has more after it. A path starts
+  only at the start of a word: at the line's start, behind a space, or
+  behind an opening bracket. So the slash in "and/or" or "1/2" starts none,
+  but any word that does start with a slash is taken for a path.
+  - A path with a space in it is found only up to the space. As a `file://`
+    address with `%20` for each space it is found whole.
+  - A relative path (`notes.txt`, `./x`) is no link: otled cannot know what
+    it is relative to.
+  - Whether the file is there is not looked at while drawing, only when it
+    is opened: a path on a share that does not answer cannot hold up the
+    screen.
+- A headline whose note holds a URL shows `↗` where the note's mark `≡` is,
+  in the same color; so does the status line of that note's window. In an
+  open note a URL is underlined.
+- `a-u` in the outline opens the URL in the note of the cursor's headline.
+  If the note has several, a list of them takes the outline's place: `up`
+  and `down` choose, `enter` opens the chosen one, `c-c` copies it to the
+  clipboard, `esc` goes back, and no other key does anything. In an open
+  note `a-u` opens the URL the cursor is on; if it is on none, it does what
+  it does in the outline. With no URL, the status line says so.
+- Opening hands the URL to `xdg-open`, which gives it to the desktop: an
+  address to the browser, a file to the program the desktop has for its
+  kind, a folder to the file manager. otled itself runs nothing and does
+  not wait, and the status line says which URL went. Nothing but an
+  `http://`, `https://` or `file://` address or a local path is ever handed
+  over.
+  - A local path is handed over whole, with the home folder for its `~`; an
+    address as it is written.
+  - A file that is not there is not handed over: the status line says "No
+    such file" and which. For a `file://` address the file is the path in
+    it, its `%20` and the like read as characters; one that names another
+    computer cannot be looked for and is handed over as it is.
+- A paste on a headline that is one URL and nothing else asks "URL: into the
+  note? (Y/N)", or "Path: into the note? (Y/N)" for a local path. `Y` puts
+  it at the end of the headline's note, on a line of its own; `N` or `esc`
+  puts it into the headline's text at the cursor, as any pasted line. With
+  a note's window open nothing is asked.
+- A pasted web address with a `?` in it has a third answer. What follows the
+  first `?` is its query string: in a shop's link mostly tracking, in many
+  others the address itself, so otled offers and does not decide. The
+  question shows how it starts, its first eight characters: "URL: into the
+  note? (Y/N, S strips ?tag=abc...)". `S` puts the URL up to the `?` where
+  `Y` would put the whole, and the status line says how many characters were
+  left out. A `file://` address and a path have no such answer.
+- A URL longer than a line of a note, 248 characters, is pasted all the
+  same, where any other word that long is refused: it goes on lines of its
+  own, cut after each 248 characters. otled reads it as one again, because
+  a URL that fills its line to the last column goes on with the next line,
+  up to that line's first space. SKPlus shows the same lines and leaves them
+  as they are. The cost: a URL of exactly 248 characters, followed by a line
+  that starts with text, is read as one with that line's first word.
+
 ## The screen
 
 - No frame, no key legend, no clock and no outline number: one status line
@@ -214,10 +279,10 @@ taken the same way, and `c-c` hands the terminal a text for the clipboard.
   file's name, the dot for a changed outline, Insert unless typing overwrites,
   and at the right "Line n Level n". Between them is what otled has to say or
   ask. In a narrow window the name gives way to that, then the line and level.
-- While the list of keys is in the outline's place (`f1`), the status line
-  holds only the dot and what the list is, with its keys: the file's name (or
-  the note's headline), Insert, and the line with its level or column say
-  nothing about a list, and are left out.
+- While a list is in the outline's place (the keys of `f1`, the URLs of
+  `a-u`), the status line holds only the dot and what the list is, with its
+  keys: the file's name (or the note's headline), Insert, and the line with
+  its level or column say nothing about a list, and are left out.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
   its question before it deletes hidden headlines) is on the status line,
   with the cursor after it. As in SKPlus, the next key only takes a "Cannot"

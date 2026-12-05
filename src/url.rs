@@ -1,0 +1,394 @@
+//! URLs in a note: what otled takes for one, where they are, and how one that
+//! is longer than a note's line is kept. SKPlus has none of this: to it a note
+//! with a URL in it is a note like any other.
+//!
+//! A "URL" here is anything in a note that otled can hand to the desktop to
+//! open: a web address, a `file://` address, or the path of a file on this
+//! computer.
+
+use crate::note::MAX_LINE_CHARS;
+use crate::outline::screen_char;
+use std::ops::Range;
+
+/// What an address starts with. Besides these only a local path (`path_at`)
+/// is ever taken for a link.
+const SCHEMES: [&[u8]; 3] = [b"http://", b"https://", b"file://"];
+
+/// What a local path starts with: at the root, or in the home folder.
+const PATHS: [&[u8]; 2] = [b"/", b"~/"];
+
+/// A URL found in a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Url {
+    pub text: String,
+    /// Where it is: the columns it has on each line it is on. More than one
+    /// line only for a URL that was cut (`cut`).
+    pub parts: Vec<(usize, Range<usize>)>,
+}
+
+/// The scheme a URL starts with at `at`, if one does. A URL does not start
+/// inside a word.
+fn scheme_at(line: &[u8], at: usize) -> Option<usize> {
+    if at > 0 && line[at - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    SCHEMES
+        .iter()
+        .find(|scheme| {
+            line[at..]
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+        .map(|scheme| scheme.len())
+}
+
+/// The start of a local path at `at`, if one starts there: `/` or `~/` at the
+/// start of a word, which is the line's start, behind a space, or behind an
+/// opening bracket. So the `/` of "and/or", of "1/2" and of "ftp://x" starts
+/// none.
+fn path_at(line: &[u8], at: usize) -> Option<usize> {
+    let word_starts = match at.checked_sub(1).map(|before| line[before]) {
+        None => true,
+        Some(before) => before <= b' ' || matches!(before, b'(' | b'[' | b'{' | b'<'),
+    };
+    let starts = |path: &&&[u8]| line[at..].starts_with(path);
+    PATHS
+        .iter()
+        .find(starts)
+        .filter(|_| word_starts)
+        .map(|path| path.len())
+}
+
+/// What a link starts with at `at`, if one starts there: its length.
+fn start_at(line: &[u8], at: usize) -> Option<usize> {
+    scheme_at(line, at).or_else(|| path_at(line, at))
+}
+
+/// Where the word that is at `from` ends: at a space or the line's end.
+fn word_end(line: &[u8], from: usize) -> usize {
+    line[from..]
+        .iter()
+        .position(|&b| b <= b' ' || b == 0x7f)
+        .map_or(line.len(), |n| from + n)
+}
+
+/// The URLs in a note's lines, in their order: each word that starts with
+/// http://, https:// or file://, and each local path (a word that starts with
+/// `/` or `~/`), up to the next space or the line's end. A period, a comma or
+/// a closing bracket right behind it is not part of it, unless the bracket
+/// closes one that the URL itself opens. Whether a path names a file that
+/// exists is not looked at here: that is found out when it is opened.
+///
+/// A URL that fills its line to the last column a line has goes on with the
+/// next line, up to that line's first space. That is how a URL longer than a
+/// line is kept (`cut`); a URL that just ends there takes the next line's
+/// first word with it.
+pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
+    let mut found = Vec::new();
+    let (mut row, mut col) = (0, 0);
+    while row < lines.len() {
+        let line = lines[row].as_ref();
+        let Some((start, scheme)) =
+            (col..line.len()).find_map(|at| start_at(line, at).map(|scheme| (at, scheme)))
+        else {
+            (row, col) = (row + 1, 0);
+            continue;
+        };
+        let mut parts = vec![(row, start..word_end(line, start))];
+        // On through the lines it fills.
+        loop {
+            let (last, on) = parts.last().expect("it has a part");
+            let line = lines[*last].as_ref();
+            let next = lines.get(last + 1).map(AsRef::as_ref);
+            let full = on.end == line.len() && line.len() >= MAX_LINE_CHARS;
+            match next.map(|next| word_end(next, 0)) {
+                Some(end) if full && end > 0 => parts.push((last + 1, 0..end)),
+                _ => break,
+            }
+        }
+        let mut text: Vec<u8> = Vec::new();
+        for (row, on) in &parts {
+            text.extend_from_slice(&lines[*row].as_ref()[on.clone()]);
+        }
+        // What is right behind it and not part of it.
+        while let Some(&end) = text.last() {
+            let open = match end {
+                b'.' | b',' => None,
+                b')' => Some(b'('),
+                b']' => Some(b'['),
+                b'}' => Some(b'{'),
+                b'>' => Some(b'<'),
+                _ => break,
+            };
+            let count = |byte: u8| text.iter().filter(|&&b| b == byte).count();
+            if open.is_some_and(|open| count(open) >= count(end)) {
+                break;
+            }
+            text.pop();
+            let (_, on) = parts.last_mut().expect("it has a part");
+            on.end -= 1;
+            if on.start == on.end {
+                parts.pop();
+            }
+        }
+        // Go on behind it. (Its start ends in a `/`, which is never taken
+        // away, so it has a part.)
+        let (last, on) = parts.last().expect("it has a part");
+        (row, col) = (*last, on.end);
+        if text.len() > scheme {
+            found.push(Url {
+                text: text.iter().map(|&b| screen_char(b)).collect(),
+                parts,
+            });
+        }
+    }
+    found
+}
+
+/// The URLs in a note as the file holds it, its lines ending in CR LF.
+pub fn urls_in_note(note: &[u8]) -> Vec<Url> {
+    let lines: Vec<&[u8]> = note
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    urls(&lines)
+}
+
+/// Whether a text is one URL and nothing else: a pasted one, or one that is
+/// to be opened.
+pub fn is_url(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    start_at(bytes, 0).is_some_and(|start| bytes.len() > start)
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Whether a URL is a web address, the kind that has a query string.
+pub fn is_web(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    SCHEMES[..2].iter().any(|scheme| {
+        bytes
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// The file on this computer that a URL names, as a path: a local path as it
+/// is, with `home` for its `~`, or the path of a `file://` address that names
+/// no other computer, its `%20` and the like read as the characters they
+/// stand for. `None` for a web address, and for a file on another computer.
+pub fn local_path(url: &str, home: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("~/") {
+        return Some(format!("{}/{rest}", home.trim_end_matches('/')));
+    }
+    if url.starts_with('/') {
+        return Some(url.to_string());
+    }
+    let address = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://"))?;
+    let rest = &url[address.len()..];
+    let path = match rest.find('/') {
+        Some(0) => rest,
+        Some(host) if rest[..host].eq_ignore_ascii_case("localhost") => &rest[host..],
+        _ => return None,
+    };
+    // A query or a fragment is no part of the file's name.
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        match (first, after) {
+            (b'%', [high, low, ..]) if hex(*high).is_some() && hex(*low).is_some() => {
+                let value = hex(*high).unwrap_or(0) * 16 + hex(*low).unwrap_or(0);
+                bytes.push(value as u8);
+                rest = &after[2..];
+            }
+            _ => {
+                bytes.push(first);
+                rest = after;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Where the query string of a web address starts: at its first `?`. It is
+/// what a shop's link is long by, and in other links it is the address
+/// itself, so otled only offers to leave it out.
+pub fn query_start(url: &str) -> Option<usize> {
+    url.find('?').filter(|_| is_web(url))
+}
+
+/// A URL as the lines a note can hold: cut after each `MAX_LINE_CHARS`
+/// characters, so that all its lines but the last are full and `urls` reads
+/// them as one again. SKPlus shows the same lines and leaves them as they are.
+pub fn cut(url: &[u8]) -> Vec<Vec<u8>> {
+    url.chunks(MAX_LINE_CHARS).map(<[u8]>::to_vec).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(lines: &[&str]) -> Vec<String> {
+        urls(lines).into_iter().map(|url| url.text).collect()
+    }
+
+    #[test]
+    fn a_url_is_a_word_that_starts_with_http() {
+        assert_eq!(found(&["https://a.example/x"]), ["https://a.example/x"]);
+        assert_eq!(
+            found(&["see http://a.example and HTTPS://B.example/q?x=1#top now"]),
+            ["http://a.example", "HTTPS://B.example/q?x=1#top"]
+        );
+        // Not inside a word, not without anything behind it, and no other kind
+        // of address.
+        assert!(found(&["xhttp://a.example", "http://", "https:// x"]).is_empty());
+        assert!(found(&["ftp://a.example mailto:a@b.example"]).is_empty());
+        assert!(found(&["", "no address here"]).is_empty());
+        // Where it is.
+        let url = &urls(&["", "at https://a.example."])[0];
+        assert_eq!(url.parts, [(1, 3..20)]);
+    }
+
+    #[test]
+    fn a_file_is_linked_by_its_address_or_its_path() {
+        assert_eq!(
+            found(&["see file:///etc/hosts and FILE://localhost/tmp/a%20b.txt now"]),
+            ["file:///etc/hosts", "FILE://localhost/tmp/a%20b.txt"]
+        );
+        assert_eq!(
+            found(&["/etc/hosts and ~/notes/todo.txt, (/tmp/x) </tmp/y>."]),
+            ["/etc/hosts", "~/notes/todo.txt", "/tmp/x", "/tmp/y"]
+        );
+        // A path is a word that starts with / or ~/ and has more after it.
+        assert!(found(&["and/or 1/2 a/b x~/y ~x/y ~ / ~/ file://"]).is_empty());
+        assert!(found(&["either / or", "/.", "(/)"]).is_empty());
+        // One with a space in it is found up to the space.
+        assert_eq!(found(&["/tmp/my file.txt"]), ["/tmp/my"]);
+        // The cost: any word that starts with a slash.
+        assert_eq!(found(&["the /s switch"]), ["/s"]);
+        // Where it is.
+        assert_eq!(urls(&["at ~/x."])[0].parts, [(0, 3..6)]);
+    }
+
+    #[test]
+    fn the_file_a_url_names() {
+        let path = |url: &str| local_path(url, "/home/me");
+        assert_eq!(path("/etc/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(
+            path("~/notes/a.txt").as_deref(),
+            Some("/home/me/notes/a.txt")
+        );
+        assert_eq!(
+            local_path("~/a", "/home/me/").as_deref(),
+            Some("/home/me/a")
+        );
+        assert_eq!(path("file:///etc/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(path("FILE://LocalHost/tmp/x").as_deref(), Some("/tmp/x"));
+        assert_eq!(
+            path("file:///tmp/my%20file%2Etxt#top").as_deref(),
+            Some("/tmp/my file.txt")
+        );
+        // A percent sign that stands for no character stays.
+        assert_eq!(path("file:///tmp/100%").as_deref(), Some("/tmp/100%"));
+        assert_eq!(path("file:///tmp/a%zzb").as_deref(), Some("/tmp/a%zzb"));
+        // Not a file on this computer.
+        assert_eq!(path("file://server/share/x"), None);
+        assert_eq!(path("https://a.example/x"), None);
+        assert_eq!(path("file://"), None);
+    }
+
+    #[test]
+    fn only_a_web_address_has_a_query_string() {
+        assert_eq!(query_start("https://a.example/x?tag=1&y=2#top"), Some(19));
+        assert_eq!(query_start("HTTP://a.example/?"), Some(17));
+        assert_eq!(query_start("https://a.example/x"), None);
+        assert_eq!(query_start("file:///tmp/what?.txt"), None);
+        assert_eq!(query_start("/tmp/what?.txt"), None);
+        assert!(is_web("https://a.example") && is_web("HTTP://a.example"));
+        assert!(!is_web("file:///x") && !is_web("/x") && !is_web("http"));
+    }
+
+    #[test]
+    fn what_is_right_behind_a_url_is_not_part_of_it() {
+        assert_eq!(
+            found(&["(https://a.example/x), <https://b.example>. [http://c.example]"]),
+            [
+                "https://a.example/x",
+                "https://b.example",
+                "http://c.example"
+            ]
+        );
+        assert_eq!(found(&["https://a.example/x.)."]), ["https://a.example/x"]);
+        // A bracket that the URL opens is closed by its own.
+        assert_eq!(
+            found(&["(https://a.example/wiki/Outline_(list))"]),
+            ["https://a.example/wiki/Outline_(list)"]
+        );
+        // Other characters stay.
+        assert_eq!(found(&["https://a.example/x?"]), ["https://a.example/x?"]);
+    }
+
+    #[test]
+    fn a_url_cut_into_full_lines_is_read_as_one() {
+        let long = format!("https://a.example/{}", "x".repeat(600));
+        let lines = cut(long.as_bytes());
+        assert_eq!(
+            lines.iter().map(Vec::len).collect::<Vec<_>>(),
+            [
+                MAX_LINE_CHARS,
+                MAX_LINE_CHARS,
+                long.len() - 2 * MAX_LINE_CHARS
+            ]
+        );
+        let all = urls(&lines);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].text, long);
+        assert_eq!(all[0].parts.len(), 3);
+        assert_eq!(all[0].parts[2], (2, 0..long.len() - 2 * MAX_LINE_CHARS));
+
+        // Text before it on its first line, and text after it on its last.
+        let mut note = vec![b"see ".to_vec(), b"more".to_vec()];
+        note[0].extend_from_slice(&long.as_bytes()[..MAX_LINE_CHARS - 4]);
+        note.insert(1, long.as_bytes()[MAX_LINE_CHARS - 4..].to_vec());
+        note[1].extend_from_slice(b" and so on");
+        assert_eq!(found_bytes(&note), [long.clone()]);
+
+        // A line that is not full ends it, and so does a next line that
+        // starts with a space or has nothing.
+        let short = &long[..MAX_LINE_CHARS - 1];
+        assert_eq!(found(&[short, "tail"]), [short]);
+        let full = &long[..MAX_LINE_CHARS];
+        assert_eq!(found(&[full, " tail"]), [full]);
+        assert_eq!(found(&[full, ""]), [full]);
+        assert_eq!(found(&[full]), [full]);
+        // The cost: a URL that just fills its line takes the next word along.
+        assert_eq!(found(&[full, "tail end"]), [format!("{full}tail")]);
+    }
+
+    fn found_bytes(lines: &[Vec<u8>]) -> Vec<String> {
+        urls(lines).into_iter().map(|url| url.text).collect()
+    }
+
+    #[test]
+    fn a_note_from_the_file_and_a_pasted_text() {
+        let note = b"first\r\nsee https://a.example/x\r\n\r\nhttp://b.example";
+        let all = urls_in_note(note);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].parts, [(1, 4..23)]);
+        assert_eq!(all[1].text, "http://b.example");
+        assert!(urls_in_note(b"").is_empty());
+
+        assert!(is_url("https://a.example/x?y=1"));
+        assert!(is_url("HTTP://a.example"));
+        assert!(!is_url("https://"));
+        assert!(!is_url("see https://a.example"));
+        assert!(!is_url("https://a.example and more"));
+        assert!(!is_url("https://a.example\nhttps://b.example"));
+        assert!(!is_url(""));
+        // A file's address and a local path are URLs here.
+        assert!(is_url("file:///etc/passwd") && is_url("/etc/passwd") && is_url("~/x"));
+        assert!(!is_url("/") && !is_url("~/") && !is_url("file://") && !is_url("~x"));
+        assert!(!is_url("/tmp/my file.txt") && !is_url("x/y"));
+    }
+}

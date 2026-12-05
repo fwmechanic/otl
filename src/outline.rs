@@ -11,7 +11,8 @@ use crate::format::{
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
 use crate::key::{Base, Key, KeyGroup};
-use crate::note::{self, History, Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
+use crate::note::{self, History, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
+use crate::url::{self, is_url, urls_in_note};
 use std::io;
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
@@ -132,6 +133,9 @@ pub enum Outcome {
     Copy,
     /// `c-v`: paste: give `Editor::paste` what the host's clipboard holds.
     Paste,
+    /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
+    /// `Editor::urls`.
+    Url,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
     /// In a note, `a-bksp` with no change to take back, and `as-bksp` with none
@@ -218,6 +222,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("F9, kp*", "Insert Attached Note"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
+            ("a-u", "Open the URL in the note"),
         ],
     },
     KeyGroup {
@@ -255,6 +260,9 @@ pub struct Row {
     /// The columns of the row's marks for a closed headline and for a note, where
     /// the window shows them.
     pub marks: Vec<usize>,
+    /// The headline's note holds a URL (`crate::url`). SKPlus knows nothing of
+    /// that; otled draws the note's mark as another character then.
+    pub link: bool,
 }
 
 /// A command of the outliner, by the handbook's name for it.
@@ -616,7 +624,12 @@ impl Editor {
                 pasted.push(line_bytes(line, col)?);
                 col = 0;
             }
-            let step = note.paste(&pasted);
+            // A URL too long for a line is cut into lines of its own.
+            let url = Some(text.trim()).filter(|text| is_url(text));
+            let step = match url.map(|url| line_bytes(url, 0)).transpose()? {
+                Some(url) if url.len() > MAX_LINE_CHARS => note.paste_long_url(&url),
+                _ => note.paste(&pasted),
+            };
             if note.edited() {
                 self.lines[self.cur].note = note.bytes();
                 self.changed = true;
@@ -640,9 +653,19 @@ impl Editor {
             let before = lines.iter().take_while(|line| blank(line)).count();
             lines.drain(..before);
         }
+        // A line for the note; a URL too long for a line as the lines it is
+        // cut into.
         let into_note = |lines: &[&str]| -> Result<Vec<Vec<u8>>, NotPasted> {
-            let line = |line: &&str| line_bytes(line.trim_end(), 0);
-            lines.iter().map(line).collect()
+            let mut out = Vec::new();
+            for line in lines {
+                let bytes = line_bytes(line.trim_end(), 0)?;
+                if is_url(line.trim()) && bytes.len() > MAX_LINE_CHARS {
+                    out.extend(url::cut(&line_bytes(line.trim(), 0)?));
+                } else {
+                    out.push(bytes);
+                }
+            }
+            Ok(out)
         };
         match lines[..] {
             [] | [""] => Ok(Pasted::Nothing),
@@ -674,6 +697,33 @@ impl Editor {
             }
             _ => self.paste_into_note(&into_note(&lines)?, None, false),
         }
+    }
+
+    /// A pasted URL goes to the end of the note of the cursor's headline, on a
+    /// line of its own, or on several if it is longer than a line (`url::cut`).
+    /// For the answer Y to the question the program asks when a URL is pasted
+    /// on a headline; not while a note's window is open.
+    pub fn paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
+        if self.notice.is_some() || self.note.is_some() || self.lines.is_empty() {
+            return Ok(Pasted::Nothing);
+        }
+        self.prefix = None;
+        self.paste_into_note(&url::cut(&line_bytes(url, 0)?), None, false)
+    }
+
+    /// The URLs in the open note, or else in the note of the cursor's headline.
+    pub fn urls(&self) -> Vec<String> {
+        let found = match (&self.note, self.lines.get(self.cur)) {
+            (Some(note), _) => note.urls(),
+            (None, Some(h)) => h.note.as_deref().map(urls_in_note).unwrap_or_default(),
+            (None, None) => Vec::new(),
+        };
+        found.into_iter().map(|url| url.text).collect()
+    }
+
+    /// The URL the cursor is on in the open note, if it is on one.
+    pub fn url_at_cursor(&self) -> Option<String> {
+        self.note.as_ref()?.url_at_cursor()
     }
 
     /// Pasted lines go to the end of the note of the cursor's headline, and
@@ -909,6 +959,10 @@ impl Editor {
             current: i == self.cur,
             bar_from: (start - 1).saturating_sub(self.left),
             marks: marks.into_iter().filter_map(shown).collect(),
+            link: h
+                .note
+                .as_deref()
+                .is_some_and(|note| !urls_in_note(note).is_empty()),
         }
     }
 
@@ -995,6 +1049,8 @@ impl Editor {
             // SKPlus has no such keys: it has no clipboard but its own.
             Base::Char('c') if ctrl => return Outcome::Copy,
             Base::Char('v') if ctrl => return Outcome::Paste,
+            // Nor has it anything to open a URL with.
+            Base::Char('u') if alt => return Outcome::Url,
             Base::Char('k' | 'q') if ctrl => {
                 self.prefix = Some(key);
                 return Outcome::Prefix;
@@ -1196,6 +1252,7 @@ impl Editor {
             Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
             Step::Copy => Outcome::Copy,
             Step::Paste => Outcome::Paste,
+            Step::Url => Outcome::Url,
             Step::NothingToUndo => Outcome::NothingToUndo,
             Step::NothingToRedo => Outcome::NothingToRedo,
             Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
@@ -2610,6 +2667,91 @@ mod tests {
         assert!(ed.note().is_some());
     }
 
+    /// A headline whose note holds a URL says so on its row, `a-u` asks for a
+    /// URL to be opened, and the editor gives the URLs there are.
+    #[test]
+    fn a_headline_knows_the_urls_of_its_note() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:plain enter text:noted f9 text:words esc enter text:linked f9",
+        );
+        ed.paste("see https://a.example/x.\nand http://b.example")
+            .unwrap();
+        // In the open note: all of them, and the one under the cursor.
+        assert_eq!(ed.urls(), ["https://a.example/x", "http://b.example"]);
+        assert_eq!(ed.url_at_cursor(), None);
+        assert_eq!(keys(&mut ed, "left a-u"), [Outcome::Done, Outcome::Url]);
+        assert_eq!(ed.url_at_cursor().as_deref(), Some("http://b.example"));
+        // In the outline: those of the cursor's headline, and none at a cursor.
+        assert_eq!(keys(&mut ed, "esc a-u"), [Outcome::Done, Outcome::Url]);
+        assert_eq!(ed.urls(), ["https://a.example/x", "http://b.example"]);
+        assert_eq!(ed.url_at_cursor(), None);
+        let links: Vec<bool> = ed.window().iter().map(|row| row.link).collect();
+        assert_eq!(links, [false, false, true]);
+        // To SKPlus, and so in the row's text, all notes have the same mark.
+        assert_eq!(ed.window()[1].text, "  \u{2261}noted");
+        assert_eq!(ed.window()[2].text, "  \u{2261}linked");
+        keys(&mut ed, "up");
+        assert!(ed.urls().is_empty());
+        keys(&mut ed, "up");
+        assert!(ed.urls().is_empty());
+    }
+
+    /// A URL sent to the note goes to its end on a line of its own; one longer
+    /// than a line is cut into lines, there and wherever else a paste takes it
+    /// to a note.
+    #[test]
+    fn a_pasted_url_goes_into_the_note() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:head");
+        let in_note = |lines| Pasted::InNote {
+            lines,
+            headline: false,
+            too_long: false,
+            beyond_skplus: false,
+        };
+        assert_eq!(ed.paste_url("https://a.example/x"), Ok(in_note(1)));
+        assert_eq!(note_of(&ed).unwrap(), "https://a.example/x");
+        assert_eq!(ed.paste_url("http://b.example"), Ok(in_note(1)));
+        assert_eq!(
+            note_of(&ed).unwrap(),
+            "https://a.example/x\r\nhttp://b.example"
+        );
+        assert_eq!(ed.headlines()[0].text, b"head");
+        assert!(ed.changed());
+
+        let long = format!("https://c.example/{}", "x".repeat(500));
+        assert_eq!(ed.paste_url(&long), Ok(in_note(3)));
+        assert_eq!(
+            ed.urls(),
+            ["https://a.example/x", "http://b.example", long.as_str()]
+        );
+        // The note's own undo takes it back, once its window is open.
+        keys(&mut ed, "f9 a-bksp esc");
+        assert_eq!(ed.urls().len(), 2);
+
+        // Pasted as any line, it is too long for the headline and goes to the
+        // note, cut the same way.
+        let too_long = Pasted::InNote {
+            lines: 3,
+            headline: false,
+            too_long: true,
+            beyond_skplus: false,
+        };
+        assert_eq!(ed.paste(&long), Ok(too_long));
+        assert_eq!(ed.urls().len(), 3);
+        // And in an open note it goes on lines of its own at the cursor.
+        keys(&mut ed, "f9 c-pgup");
+        assert_eq!(ed.paste(&long), Ok(IN_TEXT));
+        assert_eq!(ed.urls().len(), 4);
+        assert_eq!(ed.urls()[0], long);
+        // A word that long that is no URL is not pasted, as before.
+        assert_eq!(ed.paste(&"w".repeat(250)), Err(NotPasted::LineFull));
+        // Not while a note's window is open: there a paste goes to the cursor.
+        assert_eq!(ed.paste_url("https://d.example"), Ok(Pasted::Nothing));
+    }
+
     /// `c-c` copies out the text of the cursor's headline, or the open note.
     #[test]
     fn what_is_copied_out() {
@@ -2754,6 +2896,17 @@ mod tests {
                     ];
                     typed.push("(a paste)");
                     let _ = ed.paste(PASTES[(seed >> 20) as usize % PASTES.len()]);
+                }
+                // And a URL, one that fits a note's line or one that does not: as
+                // a paste, and as the answer Y sends it to the note.
+                if (seed >> 9) % 29 == 0 {
+                    let more = "x".repeat(if seed >> 21 & 1 == 0 { 3 } else { 600 });
+                    let url = format!("https://a.example/{more}");
+                    typed.push("(a URL)");
+                    let _ = match seed >> 23 & 1 {
+                        0 => ed.paste(&url),
+                        _ => ed.paste_url(&url),
+                    };
                 }
                 if let Err(what) = sound(&ed) {
                     panic!("{what} after {}", typed.join(" "));

@@ -8,6 +8,8 @@
 
 use crate::key::{Base, Key, KeyGroup};
 use crate::outline::{cp437_byte, screen_char};
+use crate::url::{self, Url};
+use std::ops::Range;
 
 /// SKPlus's window for a note: the size the recordings were made at.
 pub const SKPLUS_NOTE_ROWS: usize = 8;
@@ -53,6 +55,8 @@ pub(crate) enum Step {
     Copy,
     /// `c-v`: paste what the host's clipboard holds.
     Paste,
+    /// `a-u`: open a URL of the note.
+    Url,
     /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
     NothingToUndo,
     NothingToRedo,
@@ -119,6 +123,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("esc", "Close the note"),
             ("c-c", "Copy note to the clipboard"),
             ("c-v", "Paste from the clipboard"),
+            ("a-u", "Open the URL at the cursor, or the note's"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
             ("F1", "This list of keys"),
@@ -378,6 +383,37 @@ impl Note {
             .collect()
     }
 
+    /// The URLs in the note (`crate::url`), in their order.
+    pub fn urls(&self) -> Vec<Url> {
+        url::urls(&self.lines)
+    }
+
+    /// The URL the cursor is on, if it is on one.
+    pub fn url_at_cursor(&self) -> Option<String> {
+        let on = |url: &Url| {
+            let mut parts = url.parts.iter();
+            parts.any(|(row, cols)| *row == self.row && cols.contains(&self.col))
+        };
+        self.urls().into_iter().find(on).map(|url| url.text)
+    }
+
+    /// For each row of the window, the columns of it that show a part of a URL.
+    pub fn window_links(&self) -> Vec<Vec<Range<usize>>> {
+        let rows = self.lines.len().saturating_sub(self.top).min(self.rows);
+        let mut links = vec![Vec::new(); rows];
+        for (row, cols) in self.urls().into_iter().flat_map(|url| url.parts) {
+            let from = cols.start.max(self.left) - self.left;
+            let to = cols
+                .end
+                .min(self.left + self.cols)
+                .saturating_sub(self.left);
+            if (self.top..self.top + rows).contains(&row) && from < to {
+                links[row - self.top].push(from..to);
+            }
+        }
+        links
+    }
+
     // ---- keys ----
 
     /// Give the note a key; `first` is the `c-k` or `c-q` it completes, if any.
@@ -454,6 +490,7 @@ impl Note {
                 // SKPlus has no such keys: it has no clipboard but its own.
                 Base::Char('c') if ctrl => return Step::Copy,
                 Base::Char('v') if ctrl => return Step::Paste,
+                Base::Char('u') if alt => return Step::Url,
                 // Nor these two: its undo is *Delete Undo Line* alone.
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),
@@ -934,6 +971,24 @@ impl Note {
         self.edited = false;
         self.history.typing = None;
         self.change(|note| note.put_lines(pasted))
+    }
+
+    /// A pasted URL that is longer than a line can be goes in all the same, cut
+    /// into lines (`url::cut`) that are read as one URL again. They are lines of
+    /// their own: what is before the cursor on its line stays there, and what is
+    /// after it follows on a line of its own.
+    pub(crate) fn paste_long_url(&mut self, url: &[u8]) -> Step {
+        let line = &self.lines[self.row];
+        self.col = self.col.min(line.len());
+        let mut lines = Vec::new();
+        if self.col > 0 {
+            lines.push(Vec::new());
+        }
+        lines.extend(url::cut(url));
+        if self.col < line.len() {
+            lines.push(Vec::new());
+        }
+        self.paste(&lines)
     }
 
     /// The same at the note's end, on a line of its own: after a last line that
@@ -1487,6 +1542,89 @@ mod tests {
         keys(&mut kept, "end");
         assert_eq!(kept.paste(&pasted("\nnext")), Step::Done);
         assert_eq!(text(&kept), format!("{}\r\nnext", wide.trim_end()));
+    }
+
+    /// The URLs of a note, the one under the cursor, and where the window shows
+    /// them.
+    #[test]
+    fn a_note_s_urls() {
+        let mut lines =
+            note(b"see https://a.example/x.\r\nplain\r\nhttp://b.example and https://c.example");
+        let found: Vec<String> = lines.urls().into_iter().map(|url| url.text).collect();
+        assert_eq!(
+            found,
+            [
+                "https://a.example/x",
+                "http://b.example",
+                "https://c.example"
+            ]
+        );
+        // The cursor is on one from its first character to its last.
+        assert_eq!(lines.url_at_cursor(), None);
+        keys(&mut lines, "right right right right");
+        assert_eq!(
+            lines.url_at_cursor().as_deref(),
+            Some("https://a.example/x")
+        );
+        keys(&mut lines, "end left");
+        assert_eq!(lines.url_at_cursor(), None); // on the period behind it
+        keys(&mut lines, "left");
+        assert_eq!(
+            lines.url_at_cursor().as_deref(),
+            Some("https://a.example/x")
+        );
+        keys(&mut lines, "down down");
+        assert_eq!(lines.url_at_cursor().as_deref(), Some("https://c.example"));
+        // The window is 48 columns wide: of the last URL it shows the start.
+        assert_eq!(
+            lines.window_links(),
+            [vec![4..23], vec![], vec![0..16, 21..38]]
+        );
+        // Moved sideways and down, the columns are the window's.
+        let mut wide =
+            note(b"x\r\n0123456789 https://a.example/0123456789012345678901234567890123456789 end");
+        keys(&mut wide, "down end");
+        let left = wide.cursor_col();
+        assert!(left < 48 && wide.line_and_col().1 - 1 > left);
+        let shift = wide.line_and_col().1 - 1 - left;
+        assert_eq!(
+            wide.window_links(),
+            [vec![], vec![11usize.saturating_sub(shift)..69 - shift]]
+        );
+    }
+
+    /// A pasted URL longer than a line goes on lines of its own, cut so that it
+    /// is read as one, and one `a-bksp` takes it back.
+    #[test]
+    fn a_long_url_is_cut_into_lines() {
+        let long = format!("https://a.example/{}", "x".repeat(500));
+        let mut lines = note(b"");
+        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
+        let sizes = |note: &Note| note.lines().iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(&lines), [248, 248, long.len() - 496]);
+        assert_eq!(lines.urls().len(), 1);
+        assert_eq!(lines.urls()[0].text, long);
+        assert_eq!(lines.line_and_col(), (3, long.len() - 496 + 1));
+        assert_eq!(keys(&mut lines, "a-bksp"), [Step::Done]);
+        assert_eq!(text(&lines), "");
+
+        // In the middle of a line: what is before the cursor stays, what is
+        // after it follows on a line of its own.
+        let mut lines = note(b"before after");
+        keys(&mut lines, "c-f");
+        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
+        assert_eq!(sizes(&lines), [7, 248, 248, long.len() - 496, 5]);
+        assert_eq!(lines.lines()[0], b"before ");
+        assert_eq!(lines.lines()[4], b"after");
+        assert_eq!(lines.urls()[0].text, long);
+        // At a line's start it goes before the line, at its end after it.
+        let mut lines = note(b"text");
+        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
+        assert_eq!(sizes(&lines), [248, 248, long.len() - 496, 4]);
+        let mut lines = note(b"text");
+        keys(&mut lines, "end");
+        assert_eq!(lines.paste_long_url(long.as_bytes()), Step::Done);
+        assert_eq!(sizes(&lines), [4, 248, 248, long.len() - 496]);
     }
 
     /// A paste from the outline goes to the note's end, on a line of its own.
