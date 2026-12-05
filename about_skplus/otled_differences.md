@@ -18,6 +18,8 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `ca-=` | *Headline Open All Levels*, as `c-kp+` |
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
+| `a-bksp` | in a note: take back the latest change to the note |
+| `as-bksp` | in a note: put back the change that `a-bksp` took back last |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -121,13 +123,28 @@ counts these as changes too, though they change nothing:
   `note-wrap-short-then-long-word`, `note-wrap-wide-end-space`,
   `note-wrap-wide-end-space-text`). In otled the cursor stays behind the
   space, and the next word is cut off to a line of its own.
-- A note from a file is shown and kept as it is, whatever its length. SKPlus
-  cuts a note of more than 8192 bytes to that when it opens the note's window,
-  and saves it so (`note-over-8192-bytes`); a line of 250 characters or more
-  it breaks in two, saying "Line too long - CR inserted". In otled such a
-  note or line can lose text but not gain any.
+- A note takes up to 65,535 bytes, which is all the file can hold. SKPlus's
+  Notepad holds 8192: it cuts a longer note to that when it opens the note's
+  window, and saves it so (`note-over-8192-bytes`). otled says so on the
+  status line when a key takes a note beyond 8192 bytes.
+- A line from a file is shown and kept as it is, whatever its length. SKPlus
+  breaks a line of 250 characters or more in two, saying "Line too long - CR
+  inserted". In otled such a line can lose text but not gain any.
 - A character that a line or the note has no room for is refused, and the
   status line says why.
+- A note has an undo of otled's own beside *Delete Undo Line* (`c-q l`),
+  which is all that SKPlus's Notepad has and which takes back neither a
+  deleted line nor two lines joined. `a-bksp` takes back the
+  latest change to the note, and pressed again the one before it, back to
+  the first change made since otled started; `as-bksp` puts back what was
+  taken back, until the note is changed in another way. One change is what
+  one key did, or the characters typed one after another with no other key
+  between them. The cursor goes where it was before the change, or after
+  it. Each note keeps its changes while otled runs, also while its window is
+  closed; they go with the note when its headline is joined to another.
+  What `c-q l` put back is a change like any other, and after
+  `a-bksp` or `as-bksp` it has nothing to put back. A headline has no such
+  undo: there `c-q l` is all, as in SKPlus.
 
 ## The screen
 
@@ -307,9 +324,9 @@ Not what one expects:
 - A note has its own insert and overwrite mode: `ins` in the outline does not
   reach it, and `ins` in a note stays for the next note
   (`note-open-own-insert-mode`, `note-reopen-overwrite`).
-- A line of a note takes 248 characters and a note 8192 bytes, which are
-  SKPlus's limits (`note-line-248`, `note-over-8192-bytes`). otled keeps to
-  them so that SKPlus can open what it saves.
+- A line of a note takes 248 characters, which is SKPlus's limit
+  (`note-line-248`). otled keeps to it so that SKPlus's Notepad shows the
+  line as it was saved.
 - `pgdn` and `pgup` are not each other's opposite. A window that cannot go
   down by a whole page stays and the cursor goes to the last headline; going
   up it moves as far as it can and the cursor keeps its row

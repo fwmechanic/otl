@@ -11,7 +11,7 @@ use crate::format::{
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
 use crate::key::{Base, Key, KeyGroup};
-use crate::note::{self, Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
+use crate::note::{self, History, Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use std::io;
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
@@ -29,6 +29,9 @@ pub struct Headline {
     term: u8,
     pub no_indent: bool,
     pub marked: bool,
+    /// The changes made to the note while otled runs, for its undo: they stay
+    /// here while the note's window is closed.
+    note_history: History,
 }
 
 impl Headline {
@@ -43,6 +46,7 @@ impl Headline {
             term: TEXT_END,
             no_indent,
             marked: false,
+            note_history: History::default(),
         }
     }
 }
@@ -89,12 +93,18 @@ pub enum Outcome {
     Help,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
+    /// In a note, `a-bksp` with no change to take back, and `as-bksp` with none
+    /// to put back.
+    NothingToUndo,
+    NothingToRedo,
     /// A character was typed and the headline has no room for it.
     Full,
     /// A key in a note would have made a line longer than a line can be, or the
     /// note longer than a note can be.
     NoteLineFull,
     NoteFull,
+    /// A key in a note made the note longer than SKPlus's Notepad holds.
+    NoteBeyondSkplus,
     /// A character was typed that code page 437, and so an .OTL file, does not have.
     NoSuchChar(char),
     /// Not a command of this version.
@@ -358,6 +368,7 @@ impl Editor {
                 term: r.term,
                 no_indent: r.flags.no_indent,
                 marked: r.flags.marked,
+                note_history: History::default(),
             });
         }
         let mut ed = Editor::with(lines);
@@ -903,13 +914,23 @@ impl Editor {
     /// *Note*: open the window on the note of the cursor's headline, or on a new
     /// one if it has none.
     fn open_note(&mut self) {
-        let h = &self.lines[self.cur];
-        self.note = Some(Note::open(
+        let h = &mut self.lines[self.cur];
+        let mut note = Note::open(
             h.note.as_deref(),
             self.note_rows,
             self.note_cols,
             self.note_overwrite,
-        ));
+        );
+        note.set_history(std::mem::take(&mut h.note_history));
+        self.note = Some(note);
+    }
+
+    /// The note's window closes. What its undo can take back stays with the
+    /// headline.
+    fn close_note(&mut self) {
+        if let Some(mut note) = self.note.take() {
+            self.lines[self.cur].note_history = note.take_history();
+        }
     }
 
     /// *Go to Previous Attached Note* and *Next*: the cursor goes to the nearest
@@ -959,17 +980,20 @@ impl Editor {
                 Outcome::Prefix
             }
             Step::Close => {
-                self.note = None;
+                self.close_note();
                 Outcome::Done
             }
             Step::PreviousNote | Step::NextNote => {
-                self.note = None;
+                self.close_note();
                 self.other_note(step == Step::NextNote);
                 Outcome::Done
             }
             Step::Help => Outcome::Help,
             Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
+            Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
+            Step::NothingToUndo => Outcome::NothingToUndo,
+            Step::NothingToRedo => Outcome::NothingToRedo,
             Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
             Step::Unknown(key) => Outcome::Unknown(key),
         }
@@ -1403,7 +1427,10 @@ impl Editor {
         while first.text.last() == Some(&b' ') {
             first.text.pop();
         }
-        first.note = first.note.take().or(second.note);
+        if first.note.is_none() && second.note.is_some() {
+            first.note = second.note;
+            first.note_history = second.note_history;
+        }
         first.marked |= second.marked;
         self.changed = true;
     }
@@ -1475,6 +1502,7 @@ impl Editor {
         } else {
             let mut head = h.clone();
             head.note = None;
+            head.note_history = History::default();
             head.text.truncate(pos);
             while head.text.last() == Some(&b' ') {
                 head.text.pop();
@@ -2064,6 +2092,92 @@ mod tests {
         assert_eq!(texts, [b"a", b"b"]);
     }
 
+    fn note_of(ed: &Editor) -> Option<String> {
+        let note = ed.current().unwrap().note.clone()?;
+        Some(String::from_utf8(note).unwrap())
+    }
+
+    /// A note's undo is otled's own (`a-bksp`, `as-bksp`). It takes back what
+    /// was done in a window that has closed since, and a paste made from the
+    /// outline; the changes go where the note goes.
+    #[test]
+    fn a_note_keeps_its_changes_while_otled_runs() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:first f9 text:one enter text:two esc");
+        assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
+        // The two keys are commands in a note's window only.
+        for key in ["a-bksp", "as-bksp"] {
+            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
+        }
+        assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
+        // In the window again: the typing, the line break, the typing before it.
+        assert_eq!(keys(&mut ed, "f9 a-bksp"), [Outcome::Done, Outcome::Done]);
+        assert_eq!(note_of(&ed).unwrap(), "one\r\n");
+        keys(&mut ed, "a-bksp a-bksp");
+        assert_eq!(note_of(&ed), None);
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
+        // Closed without a note and opened again, the changes are put back.
+        keys(&mut ed, "esc f9 as-bksp as-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "one\r\n");
+        keys(&mut ed, "as-bksp");
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+        assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
+        keys(&mut ed, "esc");
+
+        // From one note's window to another's and back.
+        keys(&mut ed, "end enter text:second f9 text:x c-q w a-bksp");
+        assert_eq!(ed.cur, 0);
+        assert_eq!(note_of(&ed).unwrap(), "one\r\n");
+        keys(&mut ed, "c-q z a-bksp");
+        assert_eq!((ed.cur, note_of(&ed)), (1, None));
+        keys(&mut ed, "as-bksp esc");
+        assert_eq!(note_of(&ed).unwrap(), "x");
+
+        // A headline cut in two: the note and its changes stay with the lower
+        // part, and the upper part has neither.
+        keys(&mut ed, "home right right right enter");
+        assert_eq!(ed.headlines()[1].text, b"sec");
+        assert_eq!(ed.headlines()[2].text, b"ond");
+        assert_eq!(keys(&mut ed, "f9 a-bksp")[1], Outcome::Done);
+        assert_eq!(note_of(&ed), None);
+        keys(&mut ed, "as-bksp esc");
+        assert_eq!(note_of(&ed).unwrap(), "x");
+        assert_eq!(keys(&mut ed, "up f9 a-bksp esc")[2], Outcome::NothingToUndo);
+        // Joined again, the upper part has the note and its changes.
+        keys(&mut ed, "end c-t");
+        assert_eq!(ed.headlines()[1].text, b"second");
+        assert_eq!(note_of(&ed).unwrap(), "x");
+        assert_eq!(keys(&mut ed, "f9 a-bksp esc")[1], Outcome::Done);
+        assert_eq!(note_of(&ed), None);
+    }
+
+    /// A note of the most bytes the file can hold is saved whole and comes back
+    /// whole, and its window takes keys.
+    #[test]
+    fn a_note_as_long_as_the_file_can_hold() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "a");
+        let long: Vec<u8> = b"sixty-two characters to a line, with the line's end counted..\r\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_NOTE_BYTES)
+            .collect();
+        ed.lines[0].note = Some(long.clone());
+        let mut back = Editor::from_otl(&ed.to_otl()).expect("the file loads");
+        assert_eq!(back.headlines()[0].note.as_deref(), Some(&long[..]));
+        // One character fewer, and one fits again; a second does not.
+        let outcomes = keys(&mut back, "f9 del x y esc");
+        assert_eq!(outcomes[2..4], [Outcome::Done, Outcome::NoteFull]);
+        let note = back.headlines()[0].note.clone().expect("the note is there");
+        assert_eq!(note.len(), MAX_NOTE_BYTES);
+        assert!(note.starts_with(b"xixty-two"));
+        assert_eq!(
+            Editor::from_otl(&back.to_otl()).unwrap().headlines()[0].note,
+            Some(note)
+        );
+    }
+
     /// The outline stays sound whatever is typed: levels that follow from each
     /// other, the cursor on a headline that shows, inside the window, at a place
     /// in its text, and a file that reads back as the same outline. The same for
@@ -2071,12 +2185,13 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 55] = [
-            "up", "down", "left", "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn",
-            "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab",
-            "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-",
-            "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z",
-            "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d",
+        const KEYS: [&str; 58] = [
+            "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup",
+            "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left",
+            "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l",
+            "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "ins", "c-i", "a", "space", "x", "esc",
+            "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p",
+            "p", "c-d",
         ];
         let mut seed: u32 = 1988;
         for round in 0..300 {
@@ -2160,7 +2275,18 @@ mod tests {
                 note.bytes() == lines[ed.cur].note,
                 "the headline does not have what the note's window shows",
             )?;
+            check(
+                note.history_fits(),
+                "the open note's undo is another text's",
+            )?;
         }
+        // What a note's undo would take back is what was done to that note.
+        let fits = |h: &Headline| {
+            let mut note = Note::open(h.note.as_deref(), 2, 2, false);
+            note.set_history(h.note_history.clone());
+            note.history_fits()
+        };
+        check(lines.iter().all(fits), "a note's undo is another text's")?;
         let fits = |h: &Headline| h.note.as_ref().is_none_or(|n| n.len() <= MAX_NOTE_BYTES);
         check(lines.iter().all(fits), "a note too long")?;
         // Read back, the open word has what `open` says in its bit 0.

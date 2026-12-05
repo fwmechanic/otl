@@ -4,7 +4,7 @@ use crate::file::OutlineFile;
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
-use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES};
+use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{screen_char, Editor, Outcome, MARK_CLOSED, MARK_NOTE};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
@@ -307,11 +307,16 @@ impl App {
             Outcome::Abandon => self.leaving = true,
             Outcome::Help => self.help = Some(0),
             Outcome::NoPrevious => self.refuse("No previous position"),
+            Outcome::NothingToUndo => self.refuse("No change to take back"),
+            Outcome::NothingToRedo => self.refuse("Nothing to put back"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
             )),
             Outcome::NoteFull => self.refuse(format!("A note holds {MAX_NOTE_BYTES} bytes")),
+            Outcome::NoteBeyondSkplus => self.say(format!(
+                "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
+            )),
             Outcome::NoSuchChar(c) => {
                 self.refuse(format!("An .OTL file cannot hold the character {c}"))
             }
@@ -851,7 +856,7 @@ mod tests {
             .any(|row| row.contains("esc") && row.contains("Close the note")));
         assert!(rows
             .iter()
-            .any(|row| row.contains("c-q l") && row.contains("Delete Undo Line")));
+            .any(|row| row.contains("a-bksp") && row.contains("Undo last change to the note")));
         // The note is as it was, and still open.
         keys(&mut app, "x");
         let Drawn { rows, cursor, .. } = draw(&mut app, 120, 40);
@@ -1191,6 +1196,51 @@ mod tests {
         }
         assert_eq!(app.message, "A line of a note holds 248 characters");
         assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
+    }
+
+    /// A note's undo says when it has nothing to take back or to put back, and
+    /// nothing when it did its work.
+    #[test]
+    fn a_note_s_undo_says_when_it_has_nothing() {
+        let (mut app, _scratch) = app("note-undo");
+        // In the outline the key is no command.
+        keys(&mut app, "a-bksp");
+        assert_eq!(app.message, "a-bksp is not a command in this version");
+        assert!(app.refused);
+        keys(&mut app, "f9 a-bksp");
+        assert_eq!(app.message, "No change to take back");
+        assert!(app.refused && !app.ed.changed());
+        keys(&mut app, "x y a-bksp");
+        assert_eq!(app.message, "");
+        assert!(app.ed.changed());
+        assert_eq!(app.ed.current().unwrap().note, None);
+        keys(&mut app, "as-bksp");
+        assert_eq!(app.message, "");
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"xy"[..]));
+        keys(&mut app, "as-bksp");
+        assert_eq!(app.message, "Nothing to put back");
+        assert!(app.refused);
+    }
+
+    #[test]
+    fn a_note_beyond_what_skplus_holds_is_said_once() {
+        let (mut app, _scratch) = app("note-beyond-skplus");
+        keys(&mut app, "f9");
+        let mut said = 0;
+        // Lines of 60 characters, until the note has some 9000 bytes.
+        for n in 0..9000 {
+            keys(&mut app, if n % 61 == 60 { "enter" } else { "x" });
+            if !app.message.is_empty() {
+                assert_eq!(
+                    app.message,
+                    "Over 8192 bytes: SKPlus would cut the note there"
+                );
+                assert!(!app.refused, "the key was taken: it is no refusal");
+                said += 1;
+            }
+        }
+        assert_eq!(said, 1);
+        assert!(app.ed.headlines()[0].note.as_ref().unwrap().len() > 9000);
     }
 
     #[test]

@@ -21,10 +21,13 @@ pub const MARGIN: usize = 65;
 /// when it opens the note ("Line too long - CR inserted").
 pub const MAX_LINE_CHARS: usize = 248;
 
-/// The most bytes a note has, CR LF between its lines counted. It is what
-/// SKPlus's Notepad holds: of a longer note it keeps the first 8192 bytes once
-/// the note's window has been opened. (The file could hold 65535.)
-pub const MAX_NOTE_BYTES: usize = 8192;
+/// The most bytes a note has, CR LF between its lines counted: all that the
+/// file can hold, which stores a note's length in two bytes.
+pub const MAX_NOTE_BYTES: usize = 65_535;
+
+/// What SKPlus's Notepad holds: of a longer note it keeps the first 8192 bytes
+/// once the note's window has been opened there.
+pub const SKPLUS_NOTE_BYTES: usize = 8192;
 
 const LINE_END: &[u8] = b"\r\n";
 
@@ -44,6 +47,11 @@ pub(crate) enum Step {
     /// The key would have made a line, or the note, longer than it can be.
     LineFull,
     NoteFull,
+    /// The key was taken, and the note is now longer than SKPlus's Notepad holds.
+    BeyondSkplus,
+    /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
+    NothingToUndo,
+    NothingToRedo,
     NoSuchChar(char),
     Unknown(Key),
 }
@@ -95,7 +103,11 @@ pub const KEYS: &[KeyGroup] = &[
     },
     KeyGroup {
         title: "Undo",
-        commands: &[("c-q l", "Delete Undo Line")],
+        commands: &[
+            ("c-q l", "Delete Undo Line"),
+            ("a-bksp", "Undo last change to the note"),
+            ("as-bksp", "Redo it"),
+        ],
     },
     KeyGroup {
         title: "Notes",
@@ -139,6 +151,75 @@ enum Command {
     RestoreLine,
 }
 
+/// One change to a note, for otled's own undo: the lines it found, the lines it
+/// left in their place, and the cursor's line and column before and after.
+#[derive(Debug, Clone)]
+struct Change {
+    /// The first line that changed.
+    at: usize,
+    before: Vec<Vec<u8>>,
+    after: Vec<Vec<u8>>,
+    from: (usize, usize),
+    to: (usize, usize),
+}
+
+/// The changes made to one note while otled runs, the latest last, and those
+/// taken back since the latest: what `a-bksp` takes back and `as-bksp` puts
+/// back. SKPlus has neither. A note's headline keeps them while the note's
+/// window is closed.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct History {
+    done: Vec<Change>,
+    undone: Vec<Change>,
+    /// Set while one typed character follows another, to how many changes there
+    /// were when the first was typed: all of them make one change, the one
+    /// after those.
+    typing: Option<usize>,
+}
+
+/// Two notes, or two headlines, are the same whatever changes led to them.
+impl PartialEq for History {
+    fn eq(&self, _: &History) -> bool {
+        true
+    }
+}
+
+impl History {
+    /// A change is made: `old` were the lines and `from` the cursor's place
+    /// before it, `new` and `to` after. It joins the typing that is going on, if
+    /// any, and nothing is left to put back.
+    fn record(
+        &mut self,
+        mut old: Vec<Vec<u8>>,
+        mut from: (usize, usize),
+        new: &[Vec<u8>],
+        to: (usize, usize),
+    ) {
+        if self.typing.is_some_and(|start| self.done.len() > start) {
+            // Back to the lines as they were before the first typed character.
+            let typed = self.done.pop().expect("there is a change");
+            old.splice(typed.at..typed.at + typed.after.len(), typed.before);
+            from = typed.from;
+        }
+        let at = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let same_end = old[at..]
+            .iter()
+            .rev()
+            .zip(new[at..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        old.truncate(old.len() - same_end);
+        self.done.push(Change {
+            at,
+            before: old.split_off(at),
+            after: new[at..new.len() - same_end].to_vec(),
+            from,
+            to,
+        });
+        self.undone.clear();
+    }
+}
+
 /// The text of one note, cut into its lines, with the cursor and the window on it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
@@ -170,6 +251,7 @@ pub struct Note {
     /// Line* (`c-q l`) puts back. See `key` for the keys after which the line as
     /// it is then takes its place.
     kept: Vec<u8>,
+    history: History,
 }
 
 impl Note {
@@ -182,6 +264,7 @@ impl Note {
             .collect();
         let mut note = Note {
             kept: lines[0].clone(),
+            history: History::default(),
             lines,
             row: 0,
             col: 0,
@@ -204,6 +287,27 @@ impl Note {
     pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
         let text = self.lines.join(LINE_END);
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The changes made to the note so far, for its headline to keep while the
+    /// window is closed, and the same given back when it opens again.
+    pub(crate) fn take_history(&mut self) -> History {
+        self.history.typing = None;
+        std::mem::take(&mut self.history)
+    }
+
+    pub(crate) fn set_history(&mut self, history: History) {
+        self.history = history;
+    }
+
+    /// The changes are this note's: the latest left the lines that are there,
+    /// and so did taking back the one that can be put back.
+    #[cfg(test)]
+    pub(crate) fn history_fits(&self) -> bool {
+        let has =
+            |at: usize, lines: &[Vec<u8>]| self.lines.get(at..at + lines.len()) == Some(lines);
+        let (done, undone) = (self.history.done.last(), self.history.undone.last());
+        done.is_none_or(|c| has(c.at, &c.after)) && undone.is_none_or(|c| has(c.at, &c.before))
     }
 
     fn size(&self) -> usize {
@@ -269,8 +373,12 @@ impl Note {
     pub(crate) fn key(&mut self, first: Option<Key>, key: Key) -> Step {
         use Command::*;
         self.edited = false;
+        // Any key but a typed character ends a stretch of typing.
+        let typing = self.history.typing.take();
         let none = !key.ctrl && !key.alt && !key.shift;
         let ctrl = key.ctrl && !key.alt && !key.shift;
+        let alt = !key.ctrl && key.alt && !key.shift;
+        let alt_shift = !key.ctrl && key.alt && key.shift;
         let command = match first {
             // The second key counts the same with or without Ctrl.
             Some(first) => {
@@ -330,6 +438,9 @@ impl Note {
                 Base::Char('y') if ctrl => DeleteLine,
                 Base::Esc if none => return Step::Close,
                 Base::F(1) if none => return Step::Help,
+                // SKPlus has no such keys: its undo is *Delete Undo Line* alone.
+                Base::Backspace if alt => return self.undo(),
+                Base::Backspace if alt_shift => return self.redo(),
                 Base::Char('k' | 'q') if ctrl => return Step::Prefix,
                 // The key that opened the window does nothing in it.
                 Base::F(9) if none => return Step::Done,
@@ -338,6 +449,7 @@ impl Note {
                     let Some(byte) = cp437_byte(c) else {
                         return Step::NoSuchChar(c);
                     };
+                    self.history.typing = typing.or(Some(self.history.done.len()));
                     return self.change(|note| note.put(byte));
                 }
                 _ => return Step::Unknown(key),
@@ -394,9 +506,13 @@ impl Note {
     /// A key that took the cursor to another line, or changed more than the
     /// cursor's line, leaves nothing for *Delete Undo Line* to put back.
     fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
+        // The copy to go back to has no need of the changes made so far.
+        let history = std::mem::take(&mut self.history);
         let before = self.clone();
+        self.history = history;
         change(self);
-        if self.lines != before.lines {
+        let changed = self.lines != before.lines;
+        if changed {
             // Lines that were too long when the note was opened stay as they are.
             let longest = |lines: &[Vec<u8>]| lines.iter().map(Vec::len).max().unwrap_or(0);
             let full = if longest(&self.lines) > MAX_LINE_CHARS.max(longest(&before.lines)) {
@@ -407,7 +523,9 @@ impl Note {
                 None
             };
             if let Some(full) = full {
+                let history = std::mem::take(&mut self.history);
                 *self = before;
+                self.history = history;
                 return full;
             }
             self.changed = true;
@@ -422,6 +540,79 @@ impl Note {
                 .all(|(row, (now, was))| row == self.row || now == was);
         if !line_alone {
             self.keep_line();
+        }
+        let beyond = before.size() <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES;
+        if changed {
+            let (from, to) = ((before.row, before.col), (self.row, self.col));
+            self.history.record(before.lines, from, &self.lines, to);
+        }
+        if beyond {
+            return Step::BeyondSkplus;
+        }
+        Step::Done
+    }
+
+    /// `a-bksp`: take back the latest change to the note. The cursor goes where
+    /// it was before that change.
+    fn undo(&mut self) -> Step {
+        let Some(change) = self.history.done.pop() else {
+            return Step::NothingToUndo;
+        };
+        let size = self.size();
+        if !self.put_back(change.at, &change.after, &change.before, change.from) {
+            return Step::NothingToUndo;
+        }
+        self.history.undone.push(change);
+        self.after_put_back(size)
+    }
+
+    /// `as-bksp`: make again the change that `a-bksp` took back last. The cursor
+    /// goes where it was after that change.
+    fn redo(&mut self) -> Step {
+        let Some(change) = self.history.undone.pop() else {
+            return Step::NothingToRedo;
+        };
+        let size = self.size();
+        if !self.put_back(change.at, &change.before, &change.after, change.to) {
+            return Step::NothingToRedo;
+        }
+        self.history.done.push(change);
+        self.after_put_back(size)
+    }
+
+    /// The lines `there` from line `at` on give way to the lines `back`, and the
+    /// cursor goes to `cursor`. If the note does not have those lines there, it
+    /// is not the note the changes were made to: they are all forgotten, and
+    /// nothing happens.
+    fn put_back(
+        &mut self,
+        at: usize,
+        there: &[Vec<u8>],
+        back: &[Vec<u8>],
+        cursor: (usize, usize),
+    ) -> bool {
+        let end = at + there.len();
+        if self.lines.get(at..end) != Some(there) {
+            self.history = History::default();
+            return false;
+        }
+        self.lines.splice(at..end, back.iter().cloned());
+        (self.row, self.col) = cursor;
+        true
+    }
+
+    /// The note is as it was before a change, or after it again: that is a
+    /// change of the text like any other, and `size` was the note's size before
+    /// it. *Delete Undo Line* has nothing to put back then, and a previous
+    /// position stays within the note.
+    fn after_put_back(&mut self, size: usize) -> Step {
+        self.changed = true;
+        self.edited = true;
+        self.previous.0 = self.previous.0.min(self.lines.len() - 1);
+        self.keep_line();
+        self.follow();
+        if size <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES {
+            return Step::BeyondSkplus;
         }
         Step::Done
     }
@@ -1018,8 +1209,9 @@ mod tests {
         assert_eq!(text(&para), format!("{address}\r\nmid next line"));
     }
 
-    /// A line takes 248 characters and a note 8192 bytes, as in SKPlus's
-    /// Notepad; a key that would go beyond is refused and changes nothing.
+    /// A line takes 248 characters, as in SKPlus's Notepad, and a note 65535
+    /// bytes, as the file does; a key that would go beyond is refused and changes
+    /// nothing.
     #[test]
     fn what_a_note_holds() {
         let mut line = note(b"");
@@ -1049,8 +1241,13 @@ mod tests {
         );
         assert_eq!(two.lines.len(), 1);
 
-        // 128 lines of 62 characters are 8190 bytes with the CR LF between them.
-        let full = [&[b'z'; 62][..]; 128].join(&b"\r\n"[..]);
+        // A line of 61 characters and 1023 of 62 are 65533 bytes with the CR LF
+        // between them.
+        let mut full = vec![b'z'; 61];
+        for _ in 0..1023 {
+            full.extend_from_slice(b"\r\n");
+            full.extend_from_slice(&[b'z'; 62]);
+        }
         let mut big = note(&full);
         assert_eq!(keys(&mut big, "text:ab"), [Step::Done, Step::Done]);
         assert_eq!(
@@ -1065,16 +1262,136 @@ mod tests {
             [Step::Done, Step::Done, Step::Done]
         );
         assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
+    }
 
-        // A note that is longer already, from a file SKPlus did not write, can
-        // lose text but not gain any.
-        let mut longer = note(&[&b"line\r\n"[..]; 2000].concat());
-        assert_eq!(keys(&mut longer, "text:x"), [Step::NoteFull]);
+    /// A note takes more than SKPlus's Notepad holds, and the key that takes it
+    /// beyond that says so, each time.
+    #[test]
+    fn a_note_longer_than_skplus_holds() {
+        // 128 lines of 62 characters are 8190 bytes with the CR LF between them.
+        let mut big = note(&[&[b'z'; 62][..]; 128].join(&b"\r\n"[..]));
         assert_eq!(
-            keys(&mut longer, "del text:x"),
-            [Step::Done, Step::NoteFull]
+            keys(&mut big, "text:abcd"),
+            [Step::Done, Step::Done, Step::BeyondSkplus, Step::Done]
         );
-        assert!(text(&longer).starts_with("ine\r\nline"));
+        assert_eq!(text(&big).len(), SKPLUS_NOTE_BYTES + 2);
+        // Back to less than SKPlus holds, and beyond it again.
+        assert_eq!(
+            keys(&mut big, "bksp bksp bksp"),
+            [Step::Done, Step::Done, Step::Done]
+        );
+        assert_eq!(text(&big).len(), SKPLUS_NOTE_BYTES - 1);
+        assert_eq!(keys(&mut big, "enter"), [Step::BeyondSkplus]);
+        // A key that only moves the cursor in a longer note says nothing.
+        assert_eq!(
+            keys(&mut big, "down up end"),
+            [Step::Done, Step::Done, Step::Done]
+        );
+        // Taking the line break back and putting it back counts the same.
+        assert_eq!(
+            keys(&mut big, "a-bksp as-bksp"),
+            [Step::Done, Step::BeyondSkplus]
+        );
+        // Nor does a key in a note that was longer when its window opened.
+        let mut longer = note(&[&b"line\r\n"[..]; 2000].concat());
+        assert_eq!(keys(&mut longer, "text:x del"), [Step::Done, Step::Done]);
+        assert!(text(&longer).starts_with("xine\r\nline"));
+    }
+
+    /// otled's own undo: `a-bksp` takes back the latest change to the note and
+    /// then the one before it, `as-bksp` puts them back. A stretch of typing is
+    /// one change.
+    #[test]
+    fn a_change_is_taken_back_and_put_back() {
+        let mut n = note(b"one\r\ntwo\r\nthree");
+        assert_eq!(
+            keys(&mut n, "a-bksp as-bksp"),
+            [Step::NothingToUndo, Step::NothingToRedo]
+        );
+        assert!(!n.changed());
+        // Typing with a space in it, a deleted line, and two lines joined.
+        keys(&mut n, "end text:abc space text:def down c-y up end del");
+        assert_eq!(text(&n), "oneabc defthree");
+        assert_eq!(keys(&mut n, "a-bksp"), [Step::Done]);
+        assert_eq!(text(&n), "oneabc def\r\nthree");
+        assert_eq!(n.line_and_col(), (1, 11));
+        assert!(n.edited());
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "oneabc def\r\ntwo\r\nthree");
+        assert_eq!(n.line_and_col(), (2, 11));
+        // All that was typed goes at once, and the cursor is where the typing began.
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "one\r\ntwo\r\nthree");
+        assert_eq!(n.line_and_col(), (1, 4));
+        assert_eq!(keys(&mut n, "a-bksp"), [Step::NothingToUndo]);
+        assert!(!n.edited());
+        // Put back one by one, the cursor where each change left it.
+        keys(&mut n, "as-bksp");
+        assert_eq!(text(&n), "oneabc def\r\ntwo\r\nthree");
+        assert_eq!(n.line_and_col(), (1, 11));
+        keys(&mut n, "as-bksp as-bksp");
+        assert_eq!(text(&n), "oneabc defthree");
+        assert_eq!(keys(&mut n, "as-bksp"), [Step::NothingToRedo]);
+
+        // A new change, and there is nothing to put back any more.
+        keys(&mut n, "a-bksp a-bksp home text:x");
+        assert_eq!(text(&n), "oneabc def\r\nxtwo\r\nthree");
+        assert_eq!(keys(&mut n, "as-bksp"), [Step::NothingToRedo]);
+
+        // Another key between two characters parts the typing in two.
+        let mut n = note(b"one");
+        keys(&mut n, "text:ab left text:c");
+        assert_eq!(text(&n), "acbone");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "abone");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "one");
+        // So does a key that does nothing, and a space that only moves the
+        // cursor does not.
+        let mut n = note(b"");
+        keys(&mut n, "text:ab f9 text:c space space text:d");
+        assert_eq!(text(&n), "abc  d");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "ab");
+
+        // Typing that wrapped its line is still one change. The cursor goes
+        // where the first character went in: behind the space before it, which
+        // only moved the cursor.
+        let mut n = note(&[b'w'; 60]);
+        keys(&mut n, "end space text:abcdefgh space text:ij");
+        assert_eq!(n.lines.len(), 2);
+        keys(&mut n, "a-bksp");
+        assert_eq!(n.lines, [vec![b'w'; 60]]);
+        assert_eq!(n.line_and_col(), (1, 62));
+
+        // What *Delete Undo Line* put back is a change like any other, and after
+        // `a-bksp` it has nothing to put back.
+        let mut n = note(b"one\r\ntwo");
+        keys(&mut n, "text:ab c-q l");
+        assert_eq!(text(&n), "one\r\ntwo");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "abone\r\ntwo");
+        keys(&mut n, "c-q l");
+        assert_eq!(text(&n), "abone\r\ntwo");
+
+        // A note that was emptied comes back, and its changes can be handed on.
+        let mut n = note(b"one");
+        keys(&mut n, "c-y");
+        assert_eq!(n.bytes(), None);
+        let history = n.take_history();
+        let mut again = note(b"");
+        again.set_history(history);
+        keys(&mut again, "a-bksp");
+        assert_eq!(text(&again), "one");
+        // Changes made to another text are not taken back: nothing happens.
+        let history = again.take_history();
+        let mut other = note(b"two\r\nlines");
+        other.set_history(history);
+        assert_eq!(
+            keys(&mut other, "as-bksp a-bksp"),
+            [Step::NothingToRedo, Step::NothingToUndo]
+        );
+        assert_eq!(text(&other), "two\r\nlines");
     }
 
     /// No run of random keys leaves a note that is not sound, or one that grew
@@ -1082,7 +1399,10 @@ mod tests {
     /// note as it was given, and put back again.
     #[test]
     fn no_keys_break_a_note() {
-        const KEYS: [&str; 46] = [
+        const KEYS: [&str; 49] = [
+            "a-bksp",
+            "a-bksp",
+            "as-bksp",
             "c-q",
             "l",
             "c-home",
@@ -1147,11 +1467,15 @@ mod tests {
                 note.set_size(3, 9);
             }
             let mut typed = Vec::new();
-            for n in 0..300 {
+            // What the note may have grown to: each key adds a few characters at
+            // most (a tab the most).
+            let mut room = given.len();
+            for _ in 0..300 {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
                 typed.push(key);
                 keys(&mut note, key);
+                room += 100;
                 let said = typed.join(" ");
                 assert!(
                     note.previous.0 < note.lines.len(),
@@ -1176,12 +1500,19 @@ mod tests {
                 assert!(note.top <= note.row && note.left <= note.col, "{said}");
                 let longest = note.lines.iter().map(Vec::len).max().unwrap();
                 assert!(longest <= MAX_LINE_CHARS, "a line too long after {said}");
-                // Each key adds a few characters at most (a tab the most).
-                assert!(
-                    note.size() <= given.len() + 100 * (n + 1),
-                    "it grew too fast after {said}"
-                );
+                assert!(note.size() <= room, "it grew too fast after {said}");
             }
+            let said = typed.join(" ");
+            while keys(&mut note, "as-bksp") != [Step::NothingToRedo] {}
+            let end = note.lines.clone();
+            while keys(&mut note, "a-bksp") != [Step::NothingToUndo] {}
+            assert_eq!(
+                note.lines.join(LINE_END),
+                given,
+                "not all was taken back after {said}"
+            );
+            while keys(&mut note, "as-bksp") != [Step::NothingToRedo] {}
+            assert_eq!(note.lines, end, "not all was put back after {said}");
         }
     }
 }
