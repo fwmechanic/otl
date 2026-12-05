@@ -521,6 +521,19 @@ RECORDED = {
     "col-past-end-overwrite": ("edit", "down down end up ins text:Z"),
     # a character at a time
     "char-right": ("edit", "right right right"),
+    # SKPlus types its own time and date; otled types them as k_edit does.
+    "date-at-cursor": ("edit", "right right right c-q t"),
+    "date-at-end": ("edit", "c-q u"),
+    "date-overwrite": ("edit", "right right right ins c-q t"),
+    "date-no-room": ("limit", "c-q t"),
+    "date-past-end": ("edit", "down down end up c-q t"),
+    "date-empty": ("empty", "c-q t"),
+    "date-at-end-deep": ("shape", "c-q u"),
+    "date-at-end-hidden": ("all-closed", "c-q u"),
+    "date-at-end-empty": ("empty", "c-q u"),
+    "date-undo": ("edit", "text:Z c-q t c-q l"),
+    "date-at-end-previous": ("edit", "down c-q u c-q p"),
+    "date-at-end-undo": ("edit", "text:Z c-q u c-q p c-q l"),
     "char-right-left": ("edit", "right right right left"),
     "char-left-at-start": ("edit", "down left"),
     "char-left-at-file-start": ("edit", "left"),
@@ -1412,6 +1425,7 @@ RECORDED = {
 RECORDED_IN_NOTE = {
     # opening
     "note-open": ("note-lines", "f9"),
+    "note-date": ("note-lines", "f9 c-q t"),
     "note-open-keypad": ("note-lines", "kp*"),
     "note-open-new": ("note-lines", "down f9"),
     "note-reopen": ("note-lines", "f9 down right esc f9"),

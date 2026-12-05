@@ -1,0 +1,6 @@
+right
+right
+right
+ins
+c-q
+t

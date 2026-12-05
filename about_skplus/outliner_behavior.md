@@ -1059,6 +1059,34 @@ What each does:
   headline of 252, which is 255 long afterward; `replace-too-long-full`: one
   more in a headline of 254). See "The most a headline holds".
 
+## The time and date
+
+- *Insert Time & Date at Cursor* (`c-q t`) puts SKPlus's time and date into
+  the headline at the cursor, as `12:54pm Dec 05,2026`: 19 characters, no
+  space behind them. What follows the cursor moves right, in overwrite mode
+  too, and the cursor goes behind the date (`date-at-cursor`,
+  `date-overwrite`).
+- With the cursor beyond the text's end, spaces fill the text up to it
+  (`date-past-end`).
+- What was typed in the headline before is final, and so is the date:
+  *Delete Undo Headline* right after takes neither back (`date-undo`).
+- A headline without room for the date gets it all the same, and is cut off
+  behind its 255th character, one more than a headline holds
+  (`date-no-room`: 252 characters and the date leave 255).
+- *Insert Time & Date at End of File* (`c-q u`) makes a new headline of the
+  top level at the outline's end, whatever the level of the last one and
+  whether or not that one shows, with the date for its text and the cursor
+  behind it (`date-at-end`, `date-at-end-deep`, `date-at-end-hidden`). The
+  previous position stays what it was (`date-at-end-previous`), and what was
+  typed in the headline the cursor left is final (`date-at-end-undo`).
+- In an outline without a headline neither command does anything
+  (`date-empty`, `date-at-end-empty`).
+- In a note's window `c-q t` puts the date into the note at the cursor
+  (`note-date`).
+- The recorder writes `--:--xm` for the first time of day in each row of
+  `screen.txt`, since SKPlus's clock differs in every run; the replay types
+  the time and date that the saved file has.
+
 ## Boxes over the window
 
 - A command that cannot be done where the cursor is says so in a box over the

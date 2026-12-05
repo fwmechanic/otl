@@ -10,6 +10,7 @@ use otl::outline::{
 };
 use otl::search;
 use otl::url::{self, is_url};
+use otl::versions::local;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier, Style};
@@ -20,7 +21,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// A question on the status line, answered with Y or N.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +83,23 @@ fn xdg_open(url: &str) -> io::Result<()> {
 /// What reads the host's clipboard for `c-v`: its text, or why there is none
 /// to paste, for the status line.
 type Clipboard = Box<dyn FnMut() -> Result<String, String>>;
+
+/// The time and date as `c-d` types them: `20261205_1146 Sat `, with a space
+/// behind for what is typed next. That is what k_edit's `dttag` types; SKPlus
+/// has a form of its own (`11:46am Dec 05,2026`).
+fn date_text(time: SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let tm = local(time);
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02} {} ",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        DAYS[tm.tm_wday.rem_euclid(7) as usize]
+    )
+}
 
 /// How long the desktop's tool has to hand the clipboard over.
 #[cfg_attr(test, allow(dead_code))]
@@ -355,6 +373,8 @@ pub struct App {
     home: String,
     /// What reads the host's clipboard: the desktop, through wl-paste.
     clipboard: Clipboard,
+    /// The clock for the time and date that `c-d` types; the tests set it.
+    now: fn() -> SystemTime,
     leaving: bool,
 }
 
@@ -406,6 +426,7 @@ impl App {
             clipboard: Box::new(wl_paste),
             #[cfg(test)]
             clipboard: Box::new(|| panic!("a test would have read the clipboard")),
+            now: SystemTime::now,
             leaving: false,
         }
     }
@@ -617,8 +638,14 @@ impl App {
             return;
         }
         self.message.clear();
-        match self.ed.key(key) {
-            Outcome::Done | Outcome::Prefix => {}
+        // The time and date come from this program's clock.
+        let outcome = match self.ed.key(key) {
+            Outcome::Date => self.ed.date(&date_text((self.now)())),
+            Outcome::DateAtEnd => self.ed.date_at_end(&date_text((self.now)())),
+            outcome => outcome,
+        };
+        match outcome {
+            Outcome::Done | Outcome::Prefix | Outcome::Date | Outcome::DateAtEnd => {}
             Outcome::Save => self.save(false),
             Outcome::Leave if self.ed.changed() => self.save(true),
             Outcome::Leave => self.leaving = true,
@@ -1351,16 +1378,50 @@ mod tests {
         // The cursor is after what is said, as with a question; no bar shows.
         assert_eq!(cursor, (41, 0));
         assert!(bar.is_empty());
-        // The groups run down the first column and on into a second.
-        assert!(
-            rows[1].starts_with("Moving") && rows[1].ends_with("Headlines"),
-            "{}",
-            rows[1]
+        // The groups run down the first column and on into a second. A group
+        // that the first has no room for is whole in the second.
+        let second = " ".repeat(47);
+        assert_eq!(rows[1], format!("Moving{second}Headlines"));
+        assert_eq!(
+            rows[2],
+            "  up, c-e        Go to Previous Headline               kp+, a-=       Headline Open One Level"
         );
-        assert!(
-            rows[2].starts_with("  up, c-e        Go to Previous Headline"),
-            "{}",
-            rows[2]
+        assert_eq!(rows[10], "  c-q p          Go to Previous Position");
+        assert_eq!(
+            rows[11],
+            "  c-q b          Go to Start of Block                Notes"
+        );
+        assert_eq!(rows[15..18], [
+            "  left, c-s      Go to Previous Character              a-u            Open the URL in the note",
+            "  right, a-d     Go to Next Character",
+            "  c-a            Go to Previous Word                 Searching",
+        ]);
+        assert_eq!(
+            rows[21..24],
+            [
+                "                                                       c-l            Search Again",
+                "Inserting",
+                "  ins, a-v       Options Insert Mode                 Block",
+            ]
+        );
+        assert_eq!(rows[25..27], [
+            "  c-d, c-q t     Insert Time & Date at Cursor          F7, c-k b      Block Mark Start",
+            "  c-q u          Insert Time & Date at End of File     F8, c-k k      Block Mark End",
+        ]);
+        assert_eq!(rows[30..33], [
+            "Deleting                                               c-k y          Block Delete",
+            "  bksp, c-h      Delete Previous Character",
+            "  del, c-g       Delete Character                    Clipboard",
+        ]);
+        assert_eq!(rows[33..37], [
+            "  c-t            Delete Word                           c-c            Copy headline to the clipboard",
+            "  c-q y          Delete Rest of Headline               c-v            Paste from the clipboard",
+            "  c-y            Delete Headline",
+            "  c-q l          Delete Undo Headline                File",
+        ]);
+        assert_eq!(
+            rows[40],
+            "                                                       F1             This list of keys"
         );
         // Every command is there, under its keys.
         let all = rows.join("\n");
@@ -2323,6 +2384,50 @@ mod tests {
             assert_eq!(app.message, "Not opened: not an address or a path");
         }
         assert_eq!(opened.borrow().len(), 4);
+    }
+
+    /// A file on this computer is a link too, by its `file://` address or by
+    /// its path. Whether it is there is looked at when it is opened.
+    /// `c-d` types the time and date as k_edit does, by this machine's clock:
+    /// into a headline, into a note, and with `c-q u` as a new headline at the
+    /// outline's end.
+    #[test]
+    fn c_d_types_the_time_and_date() {
+        let (mut app, _scratch) = app("date");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        // `date` knows this machine's clock by another road.
+        let date = Command::new("date")
+            .env("LC_ALL", "C")
+            .args(["--date=@1784517945", "+%Y%m%d_%H%M %a "])
+            .output()
+            .unwrap();
+        let date = String::from_utf8(date.stdout).unwrap();
+        let date = date.trim_end_matches('\n');
+        assert_eq!(date.len(), "20260720_0325 Mon ".len());
+        let text =
+            |app: &App, n: usize| String::from_utf8(app.ed.headlines()[n].text.clone()).unwrap();
+        keys(&mut app, "right c-d");
+        assert_eq!(text(&app, 0), format!("A{date} top"));
+        let row = &draw(&mut app, 60, 6).rows[1];
+        assert!(row.ends_with(&format!("A{date} top")), "{row}");
+        assert_eq!(app.message, "");
+        // SKPlus's own key for it does the same, and nothing is typed over.
+        keys(&mut app, "home ins c-q t");
+        assert_eq!(text(&app, 0), format!("{date}A{date} top"));
+        // At the outline's end, as a headline of its own.
+        let headlines = app.ed.headlines().len();
+        keys(&mut app, "c-q u");
+        assert_eq!(app.ed.headlines().len(), headlines + 1);
+        assert_eq!(text(&app, headlines), date.trim_end());
+        assert_eq!(app.ed.line_and_level(), Some((headlines + 1, 1)));
+        // In a note, at the cursor; the note's undo takes it back.
+        keys(&mut app, "f9 c-d");
+        assert_eq!(app.ed.note().unwrap().window()[0], date.trim_end());
+        keys(&mut app, "a-bksp");
+        assert_eq!(app.ed.note().unwrap().window()[0], "");
+        // What SKPlus has on c-d is on a-d.
+        keys(&mut app, "esc c-pgup home a-d a-d");
+        assert_eq!(draw(&mut app, 60, 6).cursor, (5, 1));
     }
 
     #[test]

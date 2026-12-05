@@ -36,6 +36,8 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
 | `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
 | `a-v` | nothing | *Options Insert Mode*, as SKPlus's `c-v` |
+| `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
+| `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
 
 - Copy and paste are on the keys they have everywhere else. `pgdn` and `ins`
   are what they are in SKPlus; only the second key for each has moved.
@@ -47,6 +49,12 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 - As the second key of `c-k` or `c-q` the two are what they are in SKPlus,
   with Ctrl or without: `c-q c-c` is *Go to End of File*, `c-k c-c` *Block
   Copy*, `c-k c-v` *Block Transfer*.
+- `c-d` types the time and date, as it does in the user's own editor
+  (k_edit), in a headline and in a note. `right` is what it is in SKPlus,
+  and `a-d` does all that SKPlus's `c-d` does: in a headline it makes the
+  changes final, which `right` does not. The recordings that press `c-d` are
+  replayed with `a-d`. As the second key, `c-q c-d` is still *Go to End of
+  Line*.
 
 ## The file
 
@@ -95,6 +103,22 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
   taken as the plain ones.
+
+## The time and date
+
+- *Insert Time & Date at Cursor* (`c-d`, `c-q t`) and *Insert Time & Date at
+  End of File* (`c-q u`) are SKPlus's commands in all but the text they
+  type. SKPlus types `12:54pm Dec 05,2026`; otled types `20261205_1254 Sat `,
+  the date, the time and the weekday by this machine's clock, with a space
+  behind for what is typed next. That is what k_edit's `dttag` types.
+- At a headline's end, and in a headline of its own, the space is not in
+  the text, since a headline's text does not end in spaces; the cursor is
+  behind it all the same.
+- A headline without room for all of it gets none of it, and the status
+  line says that a headline holds 254 characters. SKPlus puts its date in
+  and cuts the headline off behind its 255th character (`date-no-room`).
+- In a note the date goes in as a paste of one line does, and the note's
+  undo takes it back.
 
 ## What counts as a change
 

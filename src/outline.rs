@@ -302,6 +302,12 @@ pub enum Outcome {
     /// `a-u`: open a URL: the one `Editor::url_at_cursor` gives, or else one of
     /// `Editor::urls`.
     Url,
+    /// `c-d` or `c-q t`: type the time and date at the cursor: give
+    /// `Editor::date` the text, which the host's clock has.
+    Date,
+    /// `c-q u`: the time and date as a new headline at the outline's end: give
+    /// `Editor::date_at_end` the text.
+    DateAtEnd,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
     /// In a note, `a-bksp` with no change to take back, and `as-bksp` with none
@@ -353,7 +359,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-w", "Scroll Up"),
             ("c-z", "Scroll Down"),
             ("left, c-s", "Go to Previous Character"),
-            ("right, c-d", "Go to Next Character"),
+            ("right, a-d", "Go to Next Character"),
             ("c-a", "Go to Previous Word"),
             ("c-f", "Go to Next Word"),
             ("home, c-q s", "Go to Start of Line"),
@@ -365,6 +371,8 @@ pub const KEYS: &[KeyGroup] = &[
         commands: &[
             ("ins, a-v", "Options Insert Mode"),
             ("c-i", "Insert Tab"),
+            ("c-d, c-q t", "Insert Time & Date at Cursor"),
+            ("c-q u", "Insert Time & Date at End of File"),
             ("enter, c-m", "Insert Headline Current Level"),
             ("a-enter", "Insert Headline Deeper Level"),
         ],
@@ -982,6 +990,73 @@ impl Editor {
         }
     }
 
+    /// *Insert Time & Date at Cursor* (`c-d`, `c-q t`): the text, which the
+    /// program has from its clock, goes into the headline at the cursor, or
+    /// into the open note. Nothing is typed over, whatever the typing mode,
+    /// and what was typed before is final, and so is this: *Delete Undo
+    /// Headline* takes neither back. A headline that has no room for all of
+    /// it gets none of it (SKPlus puts it in and cuts the headline off behind
+    /// its 255th character).
+    pub fn date(&mut self, text: &str) -> Outcome {
+        if self.notice.is_some() || self.prompt.is_some() {
+            return Outcome::Done;
+        }
+        if self.note.is_none() {
+            if self.lines.is_empty() {
+                return Outcome::Done;
+            }
+            if self.pos().max(self.text().len()) + text.chars().count() > MAX_TEXT_CHARS {
+                return Outcome::Full;
+            }
+            self.make_final();
+        }
+        let outcome = match self.paste(text) {
+            Err(NotPasted::NoSuchChar(c)) => Outcome::NoSuchChar(c),
+            Err(NotPasted::LineFull) => Outcome::NoteLineFull,
+            Err(NotPasted::NoteFull) => Outcome::NoteFull,
+            Ok(Pasted::AtCursor {
+                beyond_skplus: true,
+            }) => Outcome::NoteBeyondSkplus,
+            Ok(_) => Outcome::Done,
+        };
+        if self.note.is_none() {
+            self.make_final();
+        }
+        outcome
+    }
+
+    /// *Insert Time & Date at End of File* (`c-q u`): a new headline of the top
+    /// level at the outline's end, with the text; the cursor goes behind it.
+    /// The previous position stays what it was. An outline without a headline
+    /// gets none, as in SKPlus. Not while a note's window is open.
+    pub fn date_at_end(&mut self, text: &str) -> Outcome {
+        let busy = self.notice.is_some() || self.prompt.is_some() || self.note.is_some();
+        if busy || self.lines.is_empty() {
+            return Outcome::Done;
+        }
+        let mut bytes = match line_bytes(text, 0) {
+            Ok(bytes) => bytes,
+            Err(NotPasted::NoSuchChar(c)) => return Outcome::NoSuchChar(c),
+            Err(_) => return Outcome::Done,
+        };
+        bytes.truncate(MAX_TEXT_CHARS);
+        // A headline's text does not end in spaces; the cursor can be behind them.
+        let behind = bytes.len();
+        while bytes.last() == Some(&b' ') {
+            bytes.pop();
+        }
+        self.prefix = None;
+        self.make_final();
+        let mut new = Headline::empty(0, self.lines[self.lines.len() - 1].no_indent);
+        new.text = bytes;
+        self.lines.push(new);
+        self.changed = true;
+        self.jump_to(self.lines.len() - 1);
+        self.set_pos(behind);
+        self.keep_last_column_clear();
+        Outcome::Done
+    }
+
     /// A pasted URL goes to the end of the note of the cursor's headline, on a
     /// line of its own, or on several if it is longer than a line (`url::cut`).
     /// For the answer Y to the question the program asks when a URL is pasted
@@ -1317,7 +1392,8 @@ impl Editor {
             Base::Left if none => PreviousChar,
             Base::Char('s') if ctrl => PreviousChar,
             Base::Right if none => NextChar,
-            Base::Char('d') if ctrl => NextChar,
+            // SKPlus has this on `c-d`, which here types the time and date.
+            Base::Char('d') if alt => NextChar,
             Base::Char('a') if ctrl => PreviousWord,
             Base::Char('f') if ctrl => NextWord,
             Base::Home if none => StartOfLine,
@@ -1365,6 +1441,8 @@ impl Editor {
             Base::Char('v') if ctrl => return Outcome::Paste,
             // Nor has it anything to open a URL with.
             Base::Char('u') if alt => return Outcome::Url,
+            // *Insert Time & Date at Cursor*, which SKPlus has on `c-q t` only.
+            Base::Char('d') if ctrl => return Outcome::Date,
             Base::Char('k' | 'q') if ctrl => {
                 self.prefix = Some(key);
                 return Outcome::Prefix;
@@ -1375,8 +1453,8 @@ impl Editor {
         };
         // Characters and these six keys leave the changes to a headline open to
         // *Delete Undo Headline*. Every other command makes them final before it
-        // does anything, also `c-s`, `c-d` and `c-g`, which otherwise do what
-        // `left`, `right` and `del` do.
+        // does anything, also `c-s`, `a-d` (SKPlus's `c-d`) and `c-g`, which
+        // otherwise do what `left`, `right` and `del` do.
         let plain = matches!(
             key.base,
             Base::Left | Base::Right | Base::Home | Base::End | Base::Insert | Base::Delete
@@ -1425,6 +1503,8 @@ impl Editor {
             (Base::Char('q'), 'f') => Command::SearchFind,
             (Base::Char('q'), 'a') => Command::SearchReplace,
             (Base::Char('q'), 'o') => Command::SearchOptions,
+            (Base::Char('q'), 't') => return Outcome::Date,
+            (Base::Char('q'), 'u') => return Outcome::DateAtEnd,
             _ => return Outcome::Unknown(key),
         };
         // SKPlus takes no more keys after this; see `previous`.
@@ -2233,6 +2313,7 @@ impl Editor {
             Step::Copy => Outcome::Copy,
             Step::Paste => Outcome::Paste,
             Step::Url => Outcome::Url,
+            Step::Date => Outcome::Date,
             // The outline's search, from the note's cursor on.
             Step::Find => {
                 self.prompt = Some(Prompt::Find(Field::offer(&self.search.text)));
@@ -3288,7 +3369,7 @@ mod tests {
             let (want, got) = (screen.line_and_col, note.line_and_col());
             wrong.push(format!("line and col: SKPlus {want:?}, here {got:?}"));
         }
-        let mut rows: Vec<String> = note.window();
+        let mut rows: Vec<String> = note.window().iter().map(|r| time_masked(r)).collect();
         rows.resize(SKPLUS_NOTE_ROWS, String::new());
         if let Some(n) = (0..rows.len()).find(|&n| rows[n] != screen.rows[n]) {
             let (want, got) = (&screen.rows[n], &rows[n]);
@@ -3315,15 +3396,66 @@ mod tests {
     }
 
     /// otled's key for a key of a recording. The recordings hold SKPlus's keys,
-    /// and two of its commands are on other keys here: `c-c` and `c-v` are the
-    /// keys of the host's clipboard, and what SKPlus does on them is on `a-c`
-    /// and `a-v` (about_skplus/otled_differences.md, "Keys that SKPlus has for
-    /// something else"). The second key of `c-k` or `c-q` is the same in both.
+    /// and three of its commands are on other keys here: `c-c` and `c-v` are
+    /// the keys of the host's clipboard and `c-d` types the time and date, and
+    /// what SKPlus does on them is on `a-c`, `a-v` and `a-d`
+    /// (about_skplus/otled_differences.md, "Keys that SKPlus has for something
+    /// else"). The second key of `c-k` or `c-q` is the same in both.
     fn otled_key(key: Key, second: bool) -> Key {
-        let moved = matches!(key.base, Base::Char('c' | 'v')) && key.ctrl && !key.alt;
+        let moved = matches!(key.base, Base::Char('c' | 'v' | 'd')) && key.ctrl && !key.alt;
         match moved && !second {
             true => Key::new(key.base, false, true, false),
             false => key,
+        }
+    }
+
+    /// The time and date that SKPlus typed in a recording, as the file it saved
+    /// has them (`12:54pm Dec 05,2026`). The replay types the same, so that all
+    /// else can be compared; what otled's own program types is its own. (No
+    /// recording yet has an hour of one digit.)
+    fn skplus_date(saved: &[u8]) -> Option<String> {
+        let ed = Editor::from_otl(saved).ok()?;
+        let texts = ed
+            .lines
+            .iter()
+            .flat_map(|h| [Some(&h.text), h.note.as_ref()])
+            .flatten();
+        for text in texts {
+            for t in text.windows(19) {
+                let digit = |n: usize| t[n].is_ascii_digit();
+                let shaped = (t[0] == b' ' || digit(0)) && digit(1) && t[2] == b':';
+                let time = shaped && digit(3) && digit(4) && matches!(&t[5..8], b"am " | b"pm ");
+                if time && t[11] == b' ' && t[14] == b',' && (15..19).all(digit) {
+                    return Some(String::from_utf8_lossy(t).into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    /// A row with its first time of day as the recorder leaves it in screen.txt,
+    /// `--:--xm`: SKPlus's clock differs in every run.
+    fn time_masked(row: &str) -> String {
+        let chars: Vec<char> = row.chars().collect();
+        let at = chars.windows(7).position(|t| {
+            matches!(t[0], ' ' | '1')
+                && t[1].is_ascii_digit()
+                && t[2] == ':'
+                && t[3].is_ascii_digit()
+                && t[4].is_ascii_digit()
+                && matches!(t[5], 'a' | 'p')
+                && t[6] == 'm'
+        });
+        match at {
+            Some(at) => {
+                let (before, after) = (&chars[..at], &chars[at + 7..]);
+                before
+                    .iter()
+                    .chain("--:--xm".chars().collect::<Vec<_>>().iter())
+                    .chain(after)
+                    .collect()
+            }
+            None => row.to_string(),
         }
     }
 
@@ -3382,6 +3514,15 @@ mod tests {
                     }
                     // What the program does once the file is written.
                     Outcome::Save => ed.set_changed(false),
+                    // The program types the time and date; here they are the
+                    // ones SKPlus typed, if it typed any.
+                    Outcome::Date | Outcome::DateAtEnd => {
+                        let text = skplus_date(&read("out.OTL")).unwrap_or_default();
+                        match outcome {
+                            Outcome::Date => ed.date(&text),
+                            _ => ed.date_at_end(&text),
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -3420,7 +3561,11 @@ mod tests {
             let (want, got) = (screen.line_and_level, ed.line_and_level());
             wrong.push(format!("line and level: SKPlus {want:?}, here {got:?}"));
         }
-        let mut rows: Vec<String> = ed.window().into_iter().map(|r| r.text).collect();
+        let mut rows: Vec<String> = ed
+            .window()
+            .into_iter()
+            .map(|r| time_masked(&r.text))
+            .collect();
         rows.resize(SKPLUS_ROWS, String::new());
         for (n, (want, got)) in screen.rows.iter().zip(&rows).enumerate() {
             // The box covers the start of the window's first two rows.
@@ -3916,6 +4061,70 @@ mod tests {
         assert!(ed.changed()); // by the x typed at the start only
         assert_eq!(ed.headlines().len(), 1);
         assert_eq!(ed.headlines()[0].text, b"x");
+    }
+
+    /// The time and date: the keys ask the program for them, and `Editor::date`
+    /// and `Editor::date_at_end` put its text in. What SKPlus does with its own
+    /// is in the recordings (`date-...`, `note-date`).
+    #[test]
+    fn the_date_goes_in_where_the_keys_say() {
+        let texts = |ed: &Editor| -> Vec<String> {
+            let lines = ed.headlines().iter();
+            lines
+                .map(|h| String::from_utf8(h.text.clone()).unwrap())
+                .collect()
+        };
+        let date = "20261205_1146 Sat ";
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abc enter text:def c-pgup right");
+        ed.set_changed(false);
+        // The keys only ask; nothing has changed yet.
+        assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
+        assert_eq!(keys(&mut ed, "c-q t"), [Outcome::Prefix, Outcome::Date]);
+        assert_eq!(
+            keys(&mut ed, "c-q u"),
+            [Outcome::Prefix, Outcome::DateAtEnd]
+        );
+        assert!(!ed.changed());
+        // At the cursor, which goes behind it; in overwrite mode too.
+        keys(&mut ed, "ins");
+        assert_eq!(ed.date(date), Outcome::Done);
+        assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
+        assert_eq!(ed.cursor_col(), 3 + 1 + date.len());
+        assert!(ed.changed());
+        // It is final at once: Delete Undo Headline does not take it back.
+        keys(&mut ed, "c-q l");
+        assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
+        // A headline without room for all of it gets none of it.
+        keys(&mut ed, "ins down end");
+        keys(
+            &mut ed,
+            &format!("text:{}", "x".repeat(MAX_TEXT_CHARS - 3 - date.len() + 1)),
+        );
+        ed.set_changed(false);
+        assert_eq!(ed.date(date), Outcome::Full);
+        assert!(!ed.changed());
+        // At a headline's end the text keeps no space, and the cursor is behind it.
+        keys(&mut ed, "bksp");
+        assert_eq!(ed.date(date), Outcome::Done);
+        assert_eq!(ed.headlines()[1].text.len(), MAX_TEXT_CHARS - 1);
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS);
+        // At the end: a new headline of the top level, the cursor behind the text.
+        keys(&mut ed, "c-pgup");
+        assert_eq!(ed.date_at_end(date), Outcome::Done);
+        assert_eq!(texts(&ed)[2], date.trim_end());
+        assert_eq!(ed.line_and_level(), Some((3, 1)));
+        assert_eq!(ed.cursor_col(), 3 + date.len());
+        // In a note, at the cursor; not as a headline at the end while it is open.
+        keys(&mut ed, "c-pgup f9 text:on space");
+        assert_eq!(keys(&mut ed, "c-d"), [Outcome::Date]);
+        assert_eq!(ed.date(date), Outcome::Done);
+        assert_eq!(ed.note().unwrap().window()[0], "on 20261205_1146 Sat");
+        assert_eq!(ed.note().unwrap().line_and_col(), (1, 22));
+        assert_eq!(ed.date_at_end(date), Outcome::Done);
+        assert_eq!(texts(&ed).len(), 3);
+        // (An outline without a headline gets none: `date-empty`,
+        // `date-at-end-empty`.)
     }
 
     /// An outline for the searches in notes: "apple pie" with a note of three
@@ -4568,14 +4777,14 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 78] = [
+        const KEYS: [&str; 80] = [
             "c-q", "f", "o", "c-l", "c-l", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7",
             "f8", "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left",
             "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter",
             "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down",
             "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-",
             "ins", "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home",
-            "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d",
+            "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t", "u",
         ];
         let mut seed: u32 = 1988;
         for round in 0..300 {
@@ -4593,7 +4802,12 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
                 typed.push(key);
-                ed.key(Key::parse(key).unwrap());
+                // The time and date are the program's to give.
+                match ed.key(Key::parse(key).unwrap()) {
+                    Outcome::Date => ed.date("20261205_1146 Sat "),
+                    Outcome::DateAtEnd => ed.date_at_end("20261205_1146 Sat "),
+                    outcome => outcome,
+                };
                 // Now and then a paste: of one line, of several, of what no file holds.
                 if (seed >> 10) % 23 == 0 {
                     const PASTES: [&str; 5] = [
@@ -5039,6 +5253,10 @@ mod tests {
             &["box", "file", "line and level", "rows", "bar", "changed"],
         ),
         ("replace-ask-q", &["box", "file"]),
+        // SKPlus puts its time and date into a headline that has no room for
+        // them, and cuts the headline off behind its 255th character, one more
+        // than a headline holds. Here none of it goes in.
+        ("date-no-room", &["file", "rows", "changed", "cursor"]),
         // SKPlus's Search Replace starts at once on `enter` in its first field
         // when it has a replacement from last time; here it asks for both.
         ("replace-remembered", &["file", "rows", "cursor"]),

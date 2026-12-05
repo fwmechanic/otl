@@ -57,6 +57,8 @@ pub(crate) enum Step {
     Paste,
     /// `a-u`: open a URL of the note.
     Url,
+    /// `c-d` or `c-q t`: type the time and date at the cursor.
+    Date,
     /// `c-q f`, `c-q a` and `c-l`: the outline's *Search Find*, *Search
     /// Replace* and *Search Again*, which start at the note's cursor; and
     /// `c-q o`, its *Search Options*.
@@ -91,7 +93,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-w", "Scroll Up"),
             ("c-z", "Scroll Down"),
             ("left, c-s", "Go to Previous Character"),
-            ("right, c-d", "Go to Next Character"),
+            ("right, a-d", "Go to Next Character"),
             ("c-a", "Go to Previous Word"),
             ("c-f", "Go to Next Word"),
             ("home, c-q s", "Go to Start of Line"),
@@ -102,6 +104,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Inserting",
         commands: &[
             ("ins, a-v", "Options Insert Mode"),
+            ("c-d, c-q t", "Insert Time & Date at Cursor"),
             ("enter, c-m", "New Line"),
             ("tab, c-i", "Tab, to under the line above"),
         ],
@@ -504,6 +507,7 @@ impl Note {
                     (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
                     (Base::Char('q'), 'l') => RestoreLine,
+                    (Base::Char('q'), 't') => return Step::Date,
                     (Base::Char('q'), 'f') => return Step::Find,
                     (Base::Char('q'), 'a') => return Step::Replace,
                     (Base::Char('q'), 'o') => return Step::Options,
@@ -520,7 +524,9 @@ impl Note {
                 Base::Left if none => Left,
                 Base::Char('s') if ctrl => Left,
                 Base::Right if none => Right,
-                Base::Char('d') if ctrl => Right,
+                // SKPlus has this on `c-d`, which here types the time and date.
+                Base::Char('d') if alt => Right,
+                Base::Char('d') if ctrl => return Step::Date,
                 Base::Char('a') if ctrl => WordLeft,
                 Base::Char('f') if ctrl => WordRight,
                 Base::Home if none => LineStart,
