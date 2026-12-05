@@ -1,9 +1,10 @@
 //! The terminal: raw mode, the kitty keyboard protocol, keys as the library names
-//! them, and the terminal's own two colors.
+//! them, the terminal's own two colors, and the host's clipboard through it.
 
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind, KeyEventState,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
 use otl::key::{Base, Key};
@@ -53,6 +54,9 @@ impl Session {
             | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
         execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))
             .map_err(|e| format!("cannot set up the keyboard: {e}"))?;
+        // A paste then arrives whole and marked as one, not as typed keys.
+        execute!(io::stdout(), EnableBracketedPaste)
+            .map_err(|e| format!("cannot set up pasting: {e}"))?;
         Ok(session)
     }
 
@@ -135,8 +139,35 @@ fn color_in(answer: &[u8], start: &[u8]) -> Option<Rgb> {
     parts.next().is_none().then_some(rgb)
 }
 
+/// Put a text on the host's clipboard, through the terminal (OSC 52). Whether the
+/// terminal did so it does not say; WezTerm does.
+pub fn copy_out(text: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    out.write_all(copy_sequence(text).as_bytes())?;
+    out.flush()
+}
+
+/// What tells a terminal to put `text` on the clipboard: the text in base64.
+fn copy_sequence(text: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("\x1b]52;c;");
+    for three in text.as_bytes().chunks(3) {
+        let n = three.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - three.len()));
+        for i in 0..4 {
+            if i <= three.len() {
+                out.push(DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out.push('\x07');
+    out
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         if self.own_screen {
             let _ = execute!(
@@ -241,6 +272,21 @@ mod tests {
         assert_eq!(name(KeyCode::Char('='), ctrl | alt, none), "ca-=");
         assert_eq!(name(KeyCode::F(2), plain, none), "F2");
         assert_eq!(name(KeyCode::CapsLock, plain, none), "none");
+    }
+
+    /// What puts a text on the clipboard holds it in base64, whatever its length
+    /// leaves over.
+    #[test]
+    fn a_text_for_the_clipboard_is_in_base64() {
+        assert_eq!(copy_sequence(""), "\x1b]52;c;\x07");
+        assert_eq!(copy_sequence("M"), "\x1b]52;c;TQ==\x07");
+        assert_eq!(copy_sequence("Ma"), "\x1b]52;c;TWE=\x07");
+        assert_eq!(copy_sequence("Man"), "\x1b]52;c;TWFu\x07");
+        assert_eq!(
+            copy_sequence("≡ a note\nline 2"),
+            "\x1b]52;c;4omhIGEgbm90ZQpsaW5lIDI=\x07"
+        );
+        assert_eq!(copy_sequence("\u{fb}\u{ff}"), "\x1b]52;c;w7vDvw==\x07");
     }
 
     #[test]

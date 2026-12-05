@@ -27,6 +27,25 @@ The keypad's Enter is Enter, with any modifier: Alt with it is *Insert
 Headline Deeper Level*, as `a-enter` is. In SKPlus the keypad's Enter does
 what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
+## Keys that SKPlus has for something else
+
+| Key | In SKPlus | In otled |
+|-----|-----------|----------|
+| `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard |
+| `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
+| `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
+| `a-v` | nothing | *Options Insert Mode*, as SKPlus's `c-v` |
+
+- Copy and paste are on the keys they have everywhere else. `pgdn` and `ins`
+  are what they are in SKPlus; only the second key for each has moved.
+- `a-c` and `a-v` do all that SKPlus's `c-c` and `c-v` do, also where a
+  letter key does not do what the named key does: in a note `a-c` sets the
+  previous position, which `pgdn` does not, and in a headline `a-v` makes
+  the changes final, which `ins` does not. The recordings that press `c-c`
+  or `c-v` are replayed with `a-c` and `a-v` in their place.
+- As the second key of `c-k` or `c-q` the two are what they are in SKPlus,
+  with Ctrl or without: `c-q c-c` is *Go to End of File*.
+
 ## The file
 
 - The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
@@ -134,17 +153,58 @@ counts these as changes too, though they change nothing:
   status line says why.
 - A note has an undo of otled's own beside *Delete Undo Line* (`c-q l`),
   which is all that SKPlus's Notepad has and which takes back neither a
-  deleted line nor two lines joined. `a-bksp` takes back the
+  deleted line, nor two lines joined, nor a paste. `a-bksp` takes back the
   latest change to the note, and pressed again the one before it, back to
   the first change made since otled started; `as-bksp` puts back what was
   taken back, until the note is changed in another way. One change is what
-  one key did, or the characters typed one after another with no other key
-  between them. The cursor goes where it was before the change, or after
-  it. Each note keeps its changes while otled runs, also while its window is
-  closed; they go with the note when its headline is joined to another.
-  What `c-q l` put back is a change like any other, and after
+  one key did, a paste, or the characters typed one after another with no
+  other key between them. The cursor goes where it was before the change,
+  or after it. Each note keeps its changes while otled runs, also while its
+  window is closed, so a paste made from the outline is taken back with
+  `f9` and `a-bksp`; they go with the note when its headline is joined to
+  another. What `c-q l` put back is a change like any other, and after
   `a-bksp` or `as-bksp` it has nothing to put back. A headline has no such
   undo: there `c-q l` is all, as in SKPlus.
+
+## The host's clipboard
+
+SKPlus has a clipboard of its own and none of the host's. otled reaches the
+host's: `c-v` pastes what it holds, a paste that the terminal sends (the
+mouse, or a key of the terminal's) arrives whole and marked as one and is
+taken the same way, and `c-c` hands the terminal a text for the clipboard.
+
+- A paste of one line goes into the text of the cursor's headline at the
+  cursor, inserted whatever the typing mode. A line break at its end does not
+  count, nor do empty lines around it.
+- A paste of several lines goes into the note of the cursor's headline, at
+  the note's end and on a line of its own, for a headline is one line; a
+  headline without a note gets one. If the headline has no text, the first
+  line becomes its text and the rest goes into the note. The outline stays on
+  the screen, and the status line says what went where.
+- A line that the headline has no room for goes into the note as well: a
+  single line, or a first line together with the rest.
+- With a note's window open, all of a paste goes into the note at the cursor
+  and nothing is added: what was before the cursor on its line stays before
+  the pasted text, and what was after it follows.
+- In a note, a line that pasted text made longer than the margin is cut at
+  its spaces, as typed text is, and a word is never cut: a web address stays
+  whole. The lines of a paste are not joined into paragraphs, and each keeps
+  the spaces it starts with.
+- A paste is taken whole or not at all. If a character is not in code page
+  437, a word is longer than a line of a note can be, or the note would get
+  too long, nothing is pasted and the status line says why. Characters are
+  taken as typed ones are (see "A headline's text"), and a tab becomes spaces
+  up to the next tab stop, eight columns apart.
+- While a question is open or the list of keys is up, a paste does nothing,
+  and `c-v` does not read the clipboard.
+- For `c-v` otled reads the clipboard itself, with the desktop's tool for
+  it, `wl-paste` (Wayland): a terminal takes a text for the clipboard but
+  does not hand the clipboard over. If the tool is not there, finds no
+  desktop, has no text to give or gives no answer within two seconds,
+  nothing is pasted and the status line says why.
+- `c-c` copies the text of the cursor's headline, all of it and not only what
+  the window shows, or all of the open note, its lines parted by a line
+  feed. The status line says what was copied.
 
 ## The screen
 
@@ -266,7 +326,8 @@ Looks like a mistake:
   there (`previous-window-one-below`, `previous-window-one-below-down`).
 - `left`, `right`, `home`, `end`, `ins` and `del` leave a headline's changes
   open to `c-q l`; the letter keys that do the same things (`c-s`, `c-d`,
-  `c-q s`, `c-q d`, `c-v`, `c-g`) make them final
+  `c-q s`, `c-q d`, `c-g`, and SKPlus's `c-v`, which is `a-v` here) make
+  them final
   (`undo-after-moving-in-line`, `undo-after-wordstar-left`,
   `undo-after-delete-char`, `undo-after-wordstar-delete`).
 - After "Cannot promote here" and the like, the next key only takes the

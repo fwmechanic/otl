@@ -5,14 +5,17 @@ use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
-use otl::outline::{screen_char, Editor, Outcome, MARK_CLOSED, MARK_NOTE};
+use otl::outline::{screen_char, Editor, NotPasted, Outcome, Pasted, MARK_CLOSED, MARK_NOTE};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
-use std::io;
+use std::io::{self, Read};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// A question on the status line, answered with Y or N.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +24,59 @@ enum Asking {
     Abandon,
     /// A save when the file is no longer what otled read or wrote; then leave or not.
     Overwrite { leave: bool },
+}
+
+/// What reads the host's clipboard for `c-v`: its text, or why there is none
+/// to paste, for the status line.
+type Clipboard = Box<dyn FnMut() -> Result<String, String>>;
+
+/// How long the desktop's tool has to hand the clipboard over.
+#[cfg_attr(test, allow(dead_code))]
+const CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
+
+/// The text on the host's clipboard, through `wl-paste`, the Wayland desktop's
+/// tool for it. A terminal takes a text for the clipboard but does not hand
+/// the clipboard over (WezTerm answers no OSC 52 query). The tool reads from
+/// the program that owns the clipboard, which may never answer: it gets
+/// `CLIPBOARD_WAIT` and no more.
+#[cfg_attr(test, allow(dead_code))]
+fn wl_paste() -> Result<String, String> {
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("wl-paste: {e}"))?;
+    let (mut out, mut err) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(out), Some(err)) => (out, err),
+        _ => return Err("wl-paste: no pipe".to_string()),
+    };
+    let (done, read) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut text, mut why) = (Vec::new(), Vec::new());
+        let all = out.read_to_end(&mut text).is_ok() && err.read_to_end(&mut why).is_ok();
+        let _ = done.send((all, text, why));
+    });
+    let answer = read.recv_timeout(CLIPBOARD_WAIT);
+    if answer.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("wl-paste: {e}"))?;
+    match answer {
+        Ok((true, text, _)) if status.success() => {
+            String::from_utf8(text).map_err(|_| "the clipboard holds no text".to_string())
+        }
+        // What the tool says: "Nothing is copied", or that it found no desktop.
+        Ok((_, _, why)) => {
+            let why = String::from_utf8_lossy(&why);
+            Err(format!(
+                "wl-paste: {}",
+                why.lines().next().unwrap_or("failed")
+            ))
+        }
+        Err(_) => Err("wl-paste got no answer".to_string()),
+    }
 }
 
 /// The mark of a closed headline as it is drawn. The library has SKPlus's own
@@ -198,6 +254,10 @@ pub struct App {
     /// when it was last drawn.
     help: Option<usize>,
     help_pages: usize,
+    /// A text that `c-c` copied, on its way to the host's clipboard.
+    copied: Option<String>,
+    /// What reads the host's clipboard: the desktop, through wl-paste.
+    clipboard: Clipboard,
     leaving: bool,
 }
 
@@ -235,6 +295,12 @@ impl App {
             asking: None,
             help: None,
             help_pages: 1,
+            copied: None,
+            // No test ever reaches the desktop: each gives its own clipboard.
+            #[cfg(not(test))]
+            clipboard: Box::new(wl_paste),
+            #[cfg(test)]
+            clipboard: Box::new(|| panic!("a test would have read the clipboard")),
             leaving: false,
         }
     }
@@ -254,13 +320,32 @@ impl App {
     fn run(&mut self, terminal: &mut Terminal<impl Backend<Error = io::Error>>) -> io::Result<()> {
         while !self.leaving {
             terminal.draw(|frame| self.draw(frame))?;
-            if let Event::Key(ev) = event::read()? {
-                if let Some(key) = term::key_of(&ev) {
-                    self.key(key);
+            match event::read()? {
+                Event::Key(ev) => {
+                    if let Some(key) = term::key_of(&ev) {
+                        self.key(key);
+                    }
                 }
+                Event::Paste(text) => self.paste(&text),
+                _ => {}
+            }
+            if let Some(text) = self.copied.take() {
+                term::copy_out(&text)?;
             }
         }
         Ok(())
+    }
+
+    /// A paste from the host's clipboard: one that the terminal sent, or what
+    /// `c-v` read there. While a question is open or the list of keys is up,
+    /// it does nothing.
+    fn paste(&mut self, text: &str) {
+        if self.help.is_some() || self.asking.is_some() || self.ed.notice().is_some() {
+            return;
+        }
+        self.message.clear();
+        let pasted = self.ed.paste(text);
+        self.say_pasted(pasted);
     }
 
     /// What the status line asks while `asking` is open.
@@ -268,6 +353,61 @@ impl App {
         match asking {
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+        }
+    }
+
+    /// What became of a paste, on the status line.
+    fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>) {
+        let lines = |n: usize| {
+            if n == 1 {
+                "1 line".to_string()
+            } else {
+                format!("{n} lines")
+            }
+        };
+        let beyond = |beyond: bool| match beyond {
+            true => format!(" (over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut it there)"),
+            false => String::new(),
+        };
+        match pasted {
+            Ok(Pasted::Nothing) => {}
+            Ok(Pasted::AtCursor { beyond_skplus }) => {
+                if beyond_skplus {
+                    self.say(format!(
+                        "Over {SKPLUS_NOTE_BYTES} bytes: SKPlus would cut the note there"
+                    ));
+                }
+            }
+            Ok(Pasted::InNote {
+                lines: n,
+                headline,
+                too_long,
+                beyond_skplus,
+            }) => {
+                let n = lines(n);
+                let what = match (headline, too_long) {
+                    (true, _) => format!("Pasted: the headline, and {n} into its note"),
+                    (false, true) => format!("Too long for the headline: pasted {n} into its note"),
+                    (false, false) => format!("Pasted {n} into the note"),
+                };
+                self.say(what + &beyond(beyond_skplus));
+            }
+            Err(NotPasted::NoSuchChar(c)) => {
+                let c = if c.is_control() {
+                    format!("U+{:04X}", u32::from(c))
+                } else {
+                    c.to_string()
+                };
+                self.refuse(format!(
+                    "Not pasted: an .OTL file cannot hold the character {c}"
+                ));
+            }
+            Err(NotPasted::LineFull) => self.refuse(format!(
+                "Not pasted: a word is longer than a note's line, {MAX_LINE_CHARS} characters"
+            )),
+            Err(NotPasted::NoteFull) => {
+                self.refuse(format!("Not pasted: a note holds {MAX_NOTE_BYTES} bytes"))
+            }
         }
     }
 
@@ -306,6 +446,22 @@ impl App {
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
             Outcome::Help => self.help = Some(0),
+            Outcome::Copy => match self.ed.copy() {
+                Some(copied) => {
+                    match copied.note_lines {
+                        Some(1) => self.say("Copied the note: 1 line"),
+                        Some(n) => self.say(format!("Copied the note: {n} lines")),
+                        None => self.say("Copied the headline"),
+                    }
+                    self.copied = Some(copied.text);
+                }
+                None => self.refuse("Nothing to copy"),
+            },
+            Outcome::Paste => match (self.clipboard)() {
+                Ok(text) if text.trim().is_empty() => self.refuse("Nothing to paste"),
+                Ok(text) => self.paste(&text),
+                Err(why) => self.refuse(format!("Not pasted: {why}")),
+            },
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
@@ -801,12 +957,19 @@ mod tests {
     fn a_list_of_keys_too_long_for_the_window_has_pages() {
         let (mut app, _scratch) = app("pages");
         keys(&mut app, "f1");
-        // 20 rows for the list, one column wide: three pages.
+        // 20 rows for the list, one column wide: four pages.
         let mut seen = Vec::new();
-        let turns = [(1, "pgdn"), (2, "pgdn"), (3, "pgdn"), (3, "pgup"), (2, "x")];
+        let turns = [
+            (1, "pgdn"),
+            (2, "pgdn"),
+            (3, "pgdn"),
+            (4, "pgdn"),
+            (4, "pgup"),
+            (3, "x"),
+        ];
         for (page, next) in turns {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
-            let said = format!("Keys, page {page} of 3: pgdn or pgup; any other key goes back");
+            let said = format!("Keys, page {page} of 4: pgdn or pgup; any other key goes back");
             assert!(rows[0].contains(&said), "{}", rows[0]);
             if seen.len() < page {
                 seen.push(rows[1..].join("\n"));
@@ -814,7 +977,7 @@ mod tests {
             keys(&mut app, next);
         }
         assert!(app.help.is_none());
-        // Between them the three pages have every command once.
+        // Between them the four pages have every command once.
         let seen = seen.join("\n");
         for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
             let lines = seen.lines().filter(|line| line.contains(name)).count();
@@ -822,7 +985,7 @@ mod tests {
         }
         // No page starts with an empty row or ends with a title.
         keys(&mut app, "f1");
-        for _ in 0..3 {
+        for _ in 0..4 {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
             assert_ne!(rows[1], "");
             let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
@@ -830,7 +993,7 @@ mod tests {
             keys(&mut app, "pgdn");
         }
         // On the first page pgup stays there, on the last pgdn does.
-        assert_eq!(app.help, Some(2));
+        assert_eq!(app.help, Some(3));
         keys(&mut app, "pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
     }
@@ -1196,6 +1359,166 @@ mod tests {
         }
         assert_eq!(app.message, "A line of a note holds 248 characters");
         assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
+    }
+
+    /// A paste says what went where when the outline does not show it, and what
+    /// cannot go in is refused whole, with the reason.
+    #[test]
+    fn a_paste_says_what_went_where() {
+        let (mut app, _scratch) = app("paste");
+        // One line goes into the text: it shows, and nothing is said.
+        app.paste("X");
+        assert_eq!(app.message, "");
+        assert_eq!(app.ed.headlines()[0].text, b"XA top");
+        // Several lines on a headline with text go into its note.
+        app.paste("one\ntwo\nthree");
+        assert_eq!(app.message, "Pasted 3 lines into the note");
+        assert!(!app.refused);
+        let Drawn { rows, .. } = draw(&mut app, 80, 6);
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ • Insert ═ Pasted 3 lines into the note ═"),
+            "{}",
+            rows[0]
+        );
+        // The headline has the mark of a note now.
+        assert_eq!(rows[1], "  ≡XA top");
+        // The next key takes the message away, as any.
+        keys(&mut app, "end");
+        assert_eq!(app.message, "");
+        keys(&mut app, "enter");
+        // On a headline without text the first line is its text.
+        app.paste("Title\nbody");
+        assert_eq!(
+            app.message,
+            "Pasted: the headline, and 1 line into its note"
+        );
+        assert_eq!(app.ed.headlines()[1].text, b"Title");
+        // A line too long for the headline.
+        app.paste(&"word ".repeat(60));
+        assert_eq!(
+            app.message,
+            "Too long for the headline: pasted 5 lines into its note"
+        );
+        assert!(!app.refused);
+        // What cannot go in.
+        let note = app.ed.headlines()[1].note.clone();
+        for (text, said) in [
+            ("a€", "Not pasted: an .OTL file cannot hold the character €"),
+            (
+                "a\u{1b}[0m",
+                "Not pasted: an .OTL file cannot hold the character U+001B",
+            ),
+            (
+                &"w".repeat(300)[..],
+                "Not pasted: a word is longer than a note's line, 248 characters",
+            ),
+            (
+                &"words and words\n".repeat(5000)[..],
+                "Not pasted: a note holds 65535 bytes",
+            ),
+        ] {
+            app.paste(text);
+            assert_eq!(app.message, said);
+            assert!(app.refused);
+        }
+        assert_eq!(app.ed.headlines()[1].text, b"Title");
+        assert_eq!(app.ed.headlines()[1].note, note);
+        // Beyond what SKPlus's Notepad holds, it says so with the rest.
+        app.paste(&"words and words\n".repeat(500));
+        assert_eq!(
+            app.message,
+            "Pasted 500 lines into the note (over 8192 bytes: SKPlus would cut it there)"
+        );
+        // While the list of keys is up, or a question is open, a paste does nothing.
+        let before = app.ed.to_otl();
+        keys(&mut app, "f1");
+        app.paste("zzz");
+        assert_eq!(app.help, Some(0));
+        keys(&mut app, "x c-k q");
+        assert_eq!(app.asking, Some(Asking::Abandon));
+        app.paste("y");
+        assert_eq!(app.asking, Some(Asking::Abandon));
+        assert!(!app.leaving);
+        assert_eq!(app.ed.to_otl(), before);
+        // With a note's window open it goes in at the cursor, and shows.
+        keys(&mut app, "n f9");
+        app.paste("in the note\n");
+        assert_eq!(app.message, "");
+        assert!(draw(&mut app, 80, 6).rows[1].starts_with("in the note"));
+    }
+
+    /// `c-c` hands the text of the cursor's headline, or the open note, to the
+    /// terminal for the host's clipboard, and says so.
+    #[test]
+    fn c_c_copies_out_and_says_so() {
+        let (mut app, _scratch) = app("copy");
+        keys(&mut app, "c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("A top"));
+        assert_eq!(app.message, "Copied the headline");
+        assert!(!app.refused && !app.ed.changed());
+        // A note without text: nothing to copy.
+        keys(&mut app, "f9 c-c");
+        assert_eq!(app.copied, None);
+        assert_eq!(app.message, "Nothing to copy");
+        assert!(app.refused);
+        keys(&mut app, "x c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("x"));
+        assert_eq!(app.message, "Copied the note: 1 line");
+        keys(&mut app, "enter y c-c");
+        assert_eq!(app.copied.take().as_deref(), Some("x\ny"));
+        assert_eq!(app.message, "Copied the note: 2 lines");
+        // A headline without text.
+        keys(&mut app, "esc end enter c-c");
+        assert_eq!(app.copied, None);
+        assert_eq!(app.message, "Nothing to copy");
+    }
+
+    /// `c-v` pastes what the host's clipboard holds, as a paste that the
+    /// terminal sends is pasted, and says why when there is nothing to paste.
+    #[test]
+    fn c_v_pastes_what_the_clipboard_holds() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let (mut app, _scratch) = app("paste-key");
+        let holds = Rc::new(RefCell::new(Ok("X".to_string())));
+        let clipboard = holds.clone();
+        app.clipboard = Box::new(move || clipboard.borrow().clone());
+        let hold = |text: &str| *holds.borrow_mut() = Ok(text.to_string());
+        // One line goes into the headline's text, and nothing is said.
+        keys(&mut app, "c-v");
+        assert_eq!(app.ed.headlines()[0].text, b"XA top");
+        assert_eq!(app.message, "");
+        // Several lines go into its note.
+        hold("one\ntwo\n");
+        keys(&mut app, "c-v");
+        assert_eq!(app.message, "Pasted 2 lines into the note");
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"one\r\ntwo"[..])
+        );
+        // In the open note, at the cursor.
+        hold("zero ");
+        keys(&mut app, "f9 c-pgup c-v esc");
+        assert_eq!(
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"zero one\r\ntwo"[..])
+        );
+        // Nothing to paste, and why.
+        hold(" \n");
+        keys(&mut app, "c-v");
+        assert_eq!(app.message, "Nothing to paste");
+        assert!(app.refused);
+        *holds.borrow_mut() = Err("wl-paste: Nothing is copied".to_string());
+        let before = app.ed.to_otl();
+        keys(&mut app, "c-v");
+        assert_eq!(app.message, "Not pasted: wl-paste: Nothing is copied");
+        assert!(app.refused);
+        assert_eq!(app.ed.to_otl(), before);
+        // While a list is up the clipboard is not read.
+        app.clipboard = Box::new(|| panic!("read while a list is up"));
+        keys(&mut app, "f1 c-v");
+        assert!(app.help.is_none());
+        assert_eq!(app.ed.to_otl(), before);
     }
 
     /// A note's undo says when it has nothing to take back or to put back, and

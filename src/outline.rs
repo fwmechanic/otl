@@ -76,6 +76,43 @@ impl Notice {
     }
 }
 
+/// What became of a paste (`Editor::paste`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pasted {
+    /// There was nothing to paste, nothing to paste it on, or a question open.
+    Nothing,
+    /// It went in at the cursor: into a headline's text, or into the open note.
+    /// `beyond_skplus`: the note is now longer than SKPlus's Notepad holds.
+    AtCursor { beyond_skplus: bool },
+    /// It went to the end of the note of the cursor's headline, as so many
+    /// lines. `headline`: its first line became the headline's text instead.
+    /// `too_long`: a line went there because the headline has no room for it.
+    InNote {
+        lines: usize,
+        headline: bool,
+        too_long: bool,
+        beyond_skplus: bool,
+    },
+}
+
+/// Why nothing of a paste was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotPasted {
+    /// It has a character that code page 437, and so an .OTL file, does not have.
+    NoSuchChar(char),
+    /// A word of it is longer than a line of a note can be.
+    LineFull,
+    /// The note would be longer than a note can be.
+    NoteFull,
+}
+
+/// What `c-c` copies out: the text, and for a note how many lines it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    pub text: String,
+    pub note_lines: Option<usize>,
+}
+
 /// What a key led to, for the program that owns the terminal and the file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -91,6 +128,10 @@ pub enum Outcome {
     Abandon,
     /// `f1`: show the list of keys (`Editor::key_list`).
     Help,
+    /// `c-c`: copy out, to the host's clipboard, what `Editor::copy` gives.
+    Copy,
+    /// `c-v`: paste: give `Editor::paste` what the host's clipboard holds.
+    Paste,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
     /// In a note, `a-bksp` with no change to take back, and `as-bksp` with none
@@ -122,7 +163,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("up, c-e", "Go to Previous Headline"),
             ("down, c-x", "Go to Next Headline"),
             ("pgup, c-r", "Go to Previous Screen"),
-            ("pgdn, c-c", "Go to Next Screen"),
+            ("pgdn, a-c", "Go to Next Screen"),
             ("c-home, c-q e", "Go to Start of Window"),
             ("c-end, c-q x", "Go to End of Window"),
             ("c-pgup, c-q r", "Go to Start of File"),
@@ -141,7 +182,7 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Inserting",
         commands: &[
-            ("ins, c-v", "Options Insert Mode"),
+            ("ins, a-v", "Options Insert Mode"),
             ("c-i", "Insert Tab"),
             ("enter, c-m", "Insert Headline Current Level"),
             ("a-enter", "Insert Headline Deeper Level"),
@@ -177,6 +218,13 @@ pub const KEYS: &[KeyGroup] = &[
             ("F9, kp*", "Insert Attached Note"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
+        ],
+    },
+    KeyGroup {
+        title: "Clipboard",
+        commands: &[
+            ("c-c", "Copy headline to the clipboard"),
+            ("c-v", "Paste from the clipboard"),
         ],
     },
     KeyGroup {
@@ -496,7 +544,7 @@ impl Editor {
         self.changed = changed;
     }
 
-    /// Typing replaces characters (`ins` or `c-v` turns it on and off). The
+    /// Typing replaces characters (`ins` or `a-v` turns it on and off). The
     /// outline and the notes each have their own mode; this is the one of the
     /// window that is open.
     pub fn overwrite(&self) -> bool {
@@ -533,6 +581,155 @@ impl Editor {
             Some(_) => note::KEYS,
             None => KEYS,
         }
+    }
+
+    // ---- the host's clipboard ----
+
+    /// A paste from the host's clipboard, which SKPlus does not have. It is taken
+    /// whole or not at all.
+    ///
+    /// With a note's window open, all of it goes into the note at the cursor.
+    /// In the outline, one line goes into the text of the cursor's headline at
+    /// the cursor, inserted whatever the typing mode. Several lines go to the
+    /// end of that headline's note, on a line of their own, for a headline is one
+    /// line; but if the headline has no text yet, the first line becomes its
+    /// text and the rest goes into the note. A line the headline has no room
+    /// for goes into the note as well. Empty lines before and after the text
+    /// are left out there.
+    ///
+    /// Characters are taken as typed ones are (`cp437_byte`), and a tab becomes
+    /// spaces up to the next tab stop.
+    pub fn paste(&mut self, text: &str) -> Result<Pasted, NotPasted> {
+        if self.notice.is_some() {
+            return Ok(Pasted::Nothing);
+        }
+        // A two-key command that was half typed is forgotten.
+        self.prefix = None;
+        let mut lines = split_lines(text);
+        if let Some(note) = self.note.as_mut() {
+            if text.is_empty() {
+                return Ok(Pasted::Nothing);
+            }
+            let mut col = note.line_and_col().1 - 1;
+            let mut pasted = Vec::new();
+            for line in lines {
+                pasted.push(line_bytes(line, col)?);
+                col = 0;
+            }
+            let step = note.paste(&pasted);
+            if note.edited() {
+                self.lines[self.cur].note = note.bytes();
+                self.changed = true;
+            }
+            return match step {
+                Step::LineFull => Err(NotPasted::LineFull),
+                Step::NoteFull => Err(NotPasted::NoteFull),
+                step => Ok(Pasted::AtCursor {
+                    beyond_skplus: step == Step::BeyondSkplus,
+                }),
+            };
+        }
+        if self.lines.is_empty() {
+            return Ok(Pasted::Nothing);
+        }
+        let blank = |line: &str| line.trim().is_empty();
+        if lines.len() > 1 {
+            while lines.last().is_some_and(|line| blank(line)) {
+                lines.pop();
+            }
+            let before = lines.iter().take_while(|line| blank(line)).count();
+            lines.drain(..before);
+        }
+        let into_note = |lines: &[&str]| -> Result<Vec<Vec<u8>>, NotPasted> {
+            let line = |line: &&str| line_bytes(line.trim_end(), 0);
+            lines.iter().map(line).collect()
+        };
+        match lines[..] {
+            [] | [""] => Ok(Pasted::Nothing),
+            [line] => {
+                let (pos, len) = (self.pos(), self.text().len());
+                let pasted = line_bytes(line, pos)?;
+                if pos.max(len) + pasted.len() > MAX_TEXT_CHARS {
+                    return self.paste_into_note(&into_note(&lines)?, None, true);
+                }
+                self.change(|text| {
+                    if pos > text.len() {
+                        text.resize(pos, b' ');
+                    }
+                    text.splice(pos..pos, pasted.iter().copied());
+                });
+                self.col += pasted.len();
+                self.keep_last_column_clear();
+                Ok(Pasted::AtCursor {
+                    beyond_skplus: false,
+                })
+            }
+            [first, ref rest @ ..] if self.text().iter().all(|&b| b == b' ') => {
+                let headline = line_bytes(first.trim(), 0)?;
+                if headline.len() > MAX_TEXT_CHARS {
+                    return self.paste_into_note(&into_note(&lines)?, None, true);
+                }
+                let before = rest.iter().take_while(|line| blank(line)).count();
+                self.paste_into_note(&into_note(&rest[before..])?, Some(headline), false)
+            }
+            _ => self.paste_into_note(&into_note(&lines)?, None, false),
+        }
+    }
+
+    /// Pasted lines go to the end of the note of the cursor's headline, and
+    /// `headline`, if there is one, becomes that headline's text.
+    fn paste_into_note(
+        &mut self,
+        lines: &[Vec<u8>],
+        headline: Option<Vec<u8>>,
+        too_long: bool,
+    ) -> Result<Pasted, NotPasted> {
+        // The note's undo takes the paste back like any other change.
+        let h = &mut self.lines[self.cur];
+        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols, false);
+        note.set_history(std::mem::take(&mut h.note_history));
+        let (step, added) = note.paste_at_end(lines);
+        h.note_history = note.take_history();
+        let beyond_skplus = match step {
+            Step::LineFull => return Err(NotPasted::LineFull),
+            Step::NoteFull => return Err(NotPasted::NoteFull),
+            step => step == Step::BeyondSkplus,
+        };
+        h.note = note.bytes();
+        self.changed = true;
+        let pasted = Pasted::InNote {
+            lines: added,
+            headline: headline.is_some(),
+            too_long,
+            beyond_skplus,
+        };
+        if let Some(headline) = headline {
+            let len = headline.len();
+            self.change(|text| *text = headline);
+            self.set_pos(len);
+            self.keep_last_column_clear();
+        }
+        Ok(pasted)
+    }
+
+    /// What `c-c` copies out: the open note, all of it, or else the text of the
+    /// cursor's headline, as the screen shows their characters. `None` if there
+    /// is no text.
+    pub fn copy(&self) -> Option<Copied> {
+        let shown = |bytes: &[u8]| -> String { bytes.iter().map(|&b| screen_char(b)).collect() };
+        if let Some(note) = &self.note {
+            note.bytes()?;
+            let lines: Vec<String> = note.lines().iter().map(|line| shown(line)).collect();
+            return Some(Copied {
+                text: lines.join("\n"),
+                note_lines: Some(lines.len()),
+            });
+        }
+        let text = shown(&self.lines.get(self.cur)?.text);
+        (!text.trim().is_empty()).then_some(Copied {
+            text,
+            note_lines: None,
+        })
     }
 
     // ---- reading the outline's shape ----
@@ -743,7 +940,9 @@ impl Editor {
             Base::PageUp if none => PreviousScreen,
             Base::Char('r') if ctrl => PreviousScreen,
             Base::PageDown if none => NextScreen,
-            Base::Char('c') if ctrl => NextScreen,
+            // SKPlus has these two commands on `c-c` and `c-v`, which here are
+            // the clipboard's keys.
+            Base::Char('c') if alt => NextScreen,
             Base::PageUp if ctrl => StartOfFile,
             Base::PageDown if ctrl => EndOfFile,
             Base::Home if ctrl => StartOfWindow,
@@ -759,7 +958,7 @@ impl Editor {
             Base::Home if none => StartOfLine,
             Base::End if none => EndOfLine,
             Base::Insert if none => InsertMode,
-            Base::Char('v') if ctrl => InsertMode,
+            Base::Char('v') if alt => InsertMode,
             // Not the tab key, which is Headline Demote.
             Base::Char('i') if ctrl => InsertTab,
             Base::Backspace if none => DeletePreviousChar,
@@ -793,6 +992,9 @@ impl Editor {
             }
             Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
+            // SKPlus has no such keys: it has no clipboard but its own.
+            Base::Char('c') if ctrl => return Outcome::Copy,
+            Base::Char('v') if ctrl => return Outcome::Paste,
             Base::Char('k' | 'q') if ctrl => {
                 self.prefix = Some(key);
                 return Outcome::Prefix;
@@ -992,6 +1194,8 @@ impl Editor {
             Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
             Step::BeyondSkplus => Outcome::NoteBeyondSkplus,
+            Step::Copy => Outcome::Copy,
+            Step::Paste => Outcome::Paste,
             Step::NothingToUndo => Outcome::NothingToUndo,
             Step::NothingToRedo => Outcome::NothingToRedo,
             Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
@@ -1770,6 +1974,35 @@ pub fn cp437_byte(c: char) -> Option<u8> {
     }
 }
 
+/// The lines of a pasted text: they part at CR LF, at LF and at CR.
+fn split_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['\r', '\n']) {
+        lines.push(&rest[..at]);
+        let end = if rest[at..].starts_with("\r\n") { 2 } else { 1 };
+        rest = &rest[at + end..];
+    }
+    lines.push(rest);
+    lines
+}
+
+/// A pasted line as bytes of code page 437, each character taken as a typed one
+/// is. A tab becomes spaces up to the next tab stop; the line starts in column
+/// `col`, from 0.
+fn line_bytes(line: &str, col: usize) -> Result<Vec<u8>, NotPasted> {
+    let mut bytes = Vec::new();
+    for c in line.chars() {
+        if c == '\t' {
+            let stop = ((col + bytes.len()) / TAB + 1) * TAB;
+            bytes.resize(stop - col, b' ');
+        } else {
+            bytes.push(cp437_byte(c).ok_or(NotPasted::NoSuchChar(c))?);
+        }
+    }
+    Ok(bytes)
+}
+
 /// The character SKPlus's screen shows for a byte of a headline.
 pub fn screen_char(b: u8) -> char {
     match b {
@@ -1949,6 +2182,19 @@ mod tests {
         wrong
     }
 
+    /// otled's key for a key of a recording. The recordings hold SKPlus's keys,
+    /// and two of its commands are on other keys here: `c-c` and `c-v` are the
+    /// keys of the host's clipboard, and what SKPlus does on them is on `a-c`
+    /// and `a-v` (about_skplus/otled_differences.md, "Keys that SKPlus has for
+    /// something else"). The second key of `c-k` or `c-q` is the same in both.
+    fn otled_key(key: Key, second: bool) -> Key {
+        let moved = matches!(key.base, Base::Char('c' | 'v')) && key.ctrl && !key.alt;
+        match moved && !second {
+            true => Key::new(key.base, false, true, false),
+            false => key,
+        }
+    }
+
     /// Replay one recorded case; say what differs from SKPlus, if anything. Each
     /// difference starts with what it is in, then a colon: `key`, `window` (the
     /// outline's or a note's), `box`, `file`, `line and level` (for a note `line
@@ -1962,6 +2208,8 @@ mod tests {
             Err(_) => Editor::new(),
         };
         let mut wrong = Vec::new();
+        // Whether the next key is the second of `c-k` or `c-q`.
+        let mut second = false;
         for token in String::from_utf8(read("keys.txt")).unwrap().lines() {
             if token.starts_with("sleep:") {
                 continue; // a pause the recorder needed, after a save
@@ -1975,7 +2223,9 @@ mod tests {
                 None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
             };
             for key in keys {
-                match ed.key(key) {
+                let outcome = ed.key(otled_key(key, second));
+                second = outcome == Outcome::Prefix;
+                match outcome {
                     Outcome::Unknown(key) => {
                         wrong.push(format!("key: the editor does not know {key}"))
                     }
@@ -2092,9 +2342,68 @@ mod tests {
         assert_eq!(texts, [b"a", b"b"]);
     }
 
+    const IN_TEXT: Pasted = Pasted::AtCursor {
+        beyond_skplus: false,
+    };
+
+    fn in_note(lines: usize, headline: bool, too_long: bool) -> Pasted {
+        Pasted::InNote {
+            lines,
+            headline,
+            too_long,
+            beyond_skplus: false,
+        }
+    }
+
     fn note_of(ed: &Editor) -> Option<String> {
         let note = ed.current().unwrap().note.clone()?;
         Some(String::from_utf8(note).unwrap())
+    }
+
+    /// A paste of one line goes into the headline's text at the cursor, as if
+    /// typed in insert mode.
+    #[test]
+    fn a_paste_of_one_line_goes_into_the_text() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:ac left");
+        assert!(!ed.changed() || ed.headlines()[0].text == b"ac");
+        assert_eq!(ed.paste("b"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"abc");
+        assert!(ed.changed());
+        // The cursor is behind what was pasted.
+        keys(&mut ed, "text:X");
+        assert_eq!(ed.headlines()[0].text, b"abXc");
+        // A line break at its end does not count, nor do empty lines around it.
+        assert_eq!(ed.paste("12\n"), Ok(IN_TEXT));
+        assert_eq!(ed.paste("\r\n\r\n34\r\n\r\n"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"abX1234c");
+        // Typing overwrites: a paste inserts all the same.
+        keys(&mut ed, "ins");
+        assert_eq!(ed.paste("-"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"abX1234-c");
+        // Delete Undo Headline takes it back with what was typed.
+        keys(&mut ed, "c-q l");
+        assert_eq!(ed.headlines()[0].text, b"");
+        assert_eq!(note_of(&ed), None);
+
+        // Characters are taken as typed ones are, and a tab goes to the next stop.
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:ab");
+        assert_eq!(ed.paste("\t“é” – ►"), Ok(IN_TEXT));
+        assert_eq!(
+            ed.headlines()[0].text,
+            [&b"ab      \""[..], &[0x82], b"\" - ", &[0x10]].concat()
+        );
+        // Beyond the text's end, the gap is filled with spaces.
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:a right right");
+        assert_eq!(ed.paste("z"), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text, b"a  z");
+        // Nothing to paste.
+        for nothing in ["", "\n", "\r\n\n"] {
+            assert_eq!(ed.paste(nothing), Ok(Pasted::Nothing), "{nothing:?}");
+        }
+        assert_eq!(ed.headlines()[0].text, b"a  z");
     }
 
     /// A note's undo is otled's own (`a-bksp`, `as-bksp`). It takes back what
@@ -2124,6 +2433,16 @@ mod tests {
         assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
         keys(&mut ed, "esc");
 
+        // A paste from the outline is one change of the note.
+        ed.changed = false;
+        assert_eq!(ed.paste("a\nb"), Ok(in_note(2, false, false)));
+        assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo\r\na\r\nb");
+        keys(&mut ed, "f9 a-bksp");
+        assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
+        assert_eq!(ed.note().unwrap().line_and_col(), (2, 4));
+        assert!(ed.changed());
+        keys(&mut ed, "esc");
+
         // From one note's window to another's and back.
         keys(&mut ed, "end enter text:second f9 text:x c-q w a-bksp");
         assert_eq!(ed.cur, 0);
@@ -2149,6 +2468,220 @@ mod tests {
         assert_eq!(note_of(&ed).unwrap(), "x");
         assert_eq!(keys(&mut ed, "f9 a-bksp esc")[1], Outcome::Done);
         assert_eq!(note_of(&ed), None);
+    }
+
+    /// A paste of several lines goes into the note of the cursor's headline; into
+    /// a headline without text goes the first line.
+    #[test]
+    fn a_paste_of_several_lines_goes_into_the_note() {
+        // The headline has no text: the first line is its text, the rest the note.
+        let mut ed = Editor::new();
+        assert_eq!(
+            ed.paste("\n  The title \n\nbody one  \n  body two\n\n"),
+            Ok(in_note(2, true, false))
+        );
+        assert_eq!(ed.headlines()[0].text, b"The title");
+        assert_eq!(note_of(&ed).unwrap(), "body one\r\n  body two");
+        assert!(ed.changed());
+        // The cursor is at the end of the text.
+        keys(&mut ed, "text:!");
+        assert_eq!(ed.headlines()[0].text, b"The title!");
+        // The headline has text: all lines go to the end of its note, on a line
+        // of their own.
+        assert_eq!(ed.paste("more\n\nand more"), Ok(in_note(3, false, false)));
+        assert_eq!(ed.headlines()[0].text, b"The title!");
+        assert_eq!(
+            note_of(&ed).unwrap(),
+            "body one\r\n  body two\r\nmore\r\n\r\nand more"
+        );
+        // The outline stays: no note's window is open.
+        assert!(ed.note().is_none());
+        // A headline without a note gets one.
+        keys(&mut ed, "enter text:second");
+        assert_eq!(ed.paste("a\nb"), Ok(in_note(2, false, false)));
+        assert_eq!(note_of(&ed).unwrap(), "a\r\nb");
+        assert_eq!(ed.headlines()[1].text, b"second");
+
+        // A line the headline has no room for goes into the note: a single one,
+        let words = "word ".repeat(60);
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:title");
+        assert_eq!(ed.paste(&words), Ok(in_note(5, false, true)));
+        assert_eq!(ed.headlines()[0].text, b"title");
+        let note = note_of(&ed).unwrap();
+        let lines: Vec<&str> = note.split("\r\n").collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[..4].iter().all(|line| line.len() == 64), "{lines:?}");
+        assert_eq!(lines.join(" "), words.trim_end());
+        // or a first line, with the rest.
+        let mut ed = Editor::new();
+        assert_eq!(
+            ed.paste(&format!("{words}\nrest")),
+            Ok(in_note(6, false, true))
+        );
+        assert_eq!(ed.headlines()[0].text, b"");
+        assert!(note_of(&ed).unwrap().ends_with("word word\r\nrest"));
+        // One line that fits what room there is goes into the text.
+        let mut ed = Editor::new();
+        assert_eq!(ed.paste(&"x".repeat(254)), Ok(IN_TEXT));
+        assert_eq!(ed.headlines()[0].text.len(), 254);
+        assert_eq!(note_of(&ed), None);
+    }
+
+    /// A paste is taken whole or not at all.
+    #[test]
+    fn a_paste_that_cannot_go_in_changes_nothing() {
+        let untouched = |ed: &Editor| {
+            assert_eq!(ed.headlines()[0].text, b"");
+            assert_eq!(note_of(ed), None);
+            assert!(!ed.changed());
+        };
+        let mut ed = Editor::new();
+        // A character no .OTL file can hold, in whichever line.
+        assert_eq!(ed.paste("x€y"), Err(NotPasted::NoSuchChar('€')));
+        assert_eq!(
+            ed.paste("title\nbody\nmore € here"),
+            Err(NotPasted::NoSuchChar('€'))
+        );
+        assert_eq!(ed.paste("a\u{1}b"), Err(NotPasted::NoSuchChar('\u{1}')));
+        untouched(&ed);
+        // A word too long for a line of a note.
+        let word = "w".repeat(255);
+        assert_eq!(ed.paste(&word), Err(NotPasted::LineFull));
+        assert_eq!(
+            ed.paste(&format!("title\n{word}")),
+            Err(NotPasted::LineFull)
+        );
+        untouched(&ed);
+        // More than a note holds: 1009 lines of 63 characters, after the first.
+        let much = format!("{}\n", "m".repeat(63)).repeat(1010);
+        assert_eq!(ed.paste(&much), Err(NotPasted::NoteFull));
+        untouched(&ed);
+        // A little less goes in, and is beyond what SKPlus holds.
+        let less = &much[..64 * 1000];
+        assert_eq!(
+            ed.paste(less),
+            Ok(Pasted::InNote {
+                lines: 999,
+                headline: true,
+                too_long: false,
+                beyond_skplus: true
+            })
+        );
+        // While SKPlus's box is up, a paste does nothing, and the box stays.
+        let mut ed = Editor::new();
+        keys(&mut ed, "c-left");
+        assert!(ed.notice().is_some());
+        assert_eq!(ed.paste("text"), Ok(Pasted::Nothing));
+        assert!(ed.notice().is_some());
+        untouched(&ed);
+        // Nor in an outline without headlines.
+        let mut ed = editor("empty-type");
+        assert_eq!(ed.paste("text"), Ok(Pasted::Nothing));
+        assert_eq!(ed.paste("two\nlines"), Ok(Pasted::Nothing));
+        assert!(ed.headlines().is_empty());
+        // A half-typed command is forgotten, and the paste goes in.
+        let mut ed = Editor::new();
+        keys(&mut ed, "c-q");
+        assert_eq!(ed.paste("y"), Ok(IN_TEXT));
+        assert_eq!(ed.prefix(), None);
+        assert_eq!(ed.headlines()[0].text, b"y");
+    }
+
+    /// With a note's window open, a paste goes into the note at the cursor.
+    #[test]
+    fn a_paste_into_an_open_note() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:h f9 text:ab left");
+        assert_eq!(ed.paste("1\n\t2"), Ok(IN_TEXT));
+        assert_eq!(note_of(&ed).unwrap(), "a1\r\n        2b");
+        assert_eq!(ed.note().unwrap().line_and_col(), (2, 10));
+        assert!(ed.changed());
+        // A tab in the first line goes by the cursor's column.
+        keys(&mut ed, "c-pgup right");
+        assert_eq!(ed.paste("\t"), Ok(IN_TEXT));
+        assert_eq!(note_of(&ed).unwrap(), "a       1\r\n        2b");
+        // What cannot go in changes nothing.
+        assert_eq!(ed.paste("x€"), Err(NotPasted::NoSuchChar('€')));
+        assert_eq!(ed.paste(&"w".repeat(250)), Err(NotPasted::LineFull));
+        assert_eq!(note_of(&ed).unwrap(), "a       1\r\n        2b");
+        assert_eq!(ed.headlines()[0].text, b"h");
+        // The note's window stays open.
+        assert!(ed.note().is_some());
+    }
+
+    /// `c-c` copies out the text of the cursor's headline, or the open note.
+    #[test]
+    fn what_is_copied_out() {
+        let mut ed = Editor::new();
+        assert_eq!(keys(&mut ed, "c-c"), [Outcome::Copy]);
+        assert_eq!(ed.copy(), None);
+        keys(&mut ed, "text:caf");
+        ed.paste("é ► x").unwrap();
+        let copied = ed.copy().unwrap();
+        assert_eq!(
+            (copied.text.as_str(), copied.note_lines),
+            ("café ► x", None)
+        );
+        // In a note: all of it, its lines parted by a line feed.
+        assert_eq!(keys(&mut ed, "f9 c-c"), [Outcome::Done, Outcome::Copy]);
+        assert_eq!(ed.copy(), None);
+        keys(&mut ed, "text:one enter text:tw");
+        ed.paste("ö").unwrap();
+        let copied = ed.copy().unwrap();
+        assert_eq!(
+            (copied.text.as_str(), copied.note_lines),
+            ("one\ntwö", Some(2))
+        );
+        // Copying changes nothing, and leaves a headline's changes open to
+        // Delete Undo Headline.
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:abc c-c c-q l");
+        assert_eq!(ed.headlines()[0].text, b"");
+        assert_eq!(ed.copy(), None);
+    }
+
+    /// `c-v` asks for a paste, in the outline and in a note. What SKPlus has on
+    /// `c-c` and `c-v` is on `a-c` and `a-v`.
+    #[test]
+    fn the_clipboard_s_keys() {
+        use Outcome::{Done, Paste, Prefix};
+        let mut ed = editor("view-close-all");
+        assert_eq!(keys(&mut ed, "c-v"), [Paste]);
+        assert_eq!(keys(&mut ed, "f9 c-v esc"), [Done, Paste, Done]);
+        // The second key of a two-key command is what it was, with Ctrl too:
+        // End of File, and no copy.
+        assert_eq!(keys(&mut ed, "c-q c-c"), [Prefix, Done]);
+        assert_eq!(ed.line_and_level().map(|at| at.0), Some(7));
+        assert!(!ed.changed());
+
+        // Go to Next Screen and Options Insert Mode, on their keys here.
+        let after = |pressed: &str| {
+            let mut ed = editor("view-close-all");
+            ed.set_size(3, 40);
+            keys(&mut ed, pressed);
+            (ed.line_and_level(), ed.overwrite())
+        };
+        assert_eq!(after("a-c"), after("pgdn"));
+        assert_ne!(after("a-c"), after("up"));
+        assert_eq!(after("a-v"), after("ins"));
+        assert!(after("a-v").1);
+        // And in a note.
+        let in_note = |pressed: &str| {
+            let mut ed = Editor::new();
+            ed.set_size(3, 40);
+            keys(
+                &mut ed,
+                "f9 a enter b enter c enter d enter e enter f c-pgup",
+            );
+            keys(&mut ed, pressed);
+            let note = ed.note().unwrap();
+            (note.line_and_col(), note.overwrite())
+        };
+        assert_eq!(in_note("a-c"), in_note("pgdn"));
+        assert_ne!(in_note("a-c"), in_note("up"));
+        assert_eq!(in_note("a-v"), in_note("ins"));
+        assert!(in_note("a-v").1);
     }
 
     /// A note of the most bytes the file can hold is saved whole and comes back
@@ -2210,6 +2743,18 @@ mod tests {
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
                 typed.push(key);
                 ed.key(Key::parse(key).unwrap());
+                // Now and then a paste: of one line, of several, of what no file holds.
+                if (seed >> 10) % 23 == 0 {
+                    const PASTES: [&str; 5] = [
+                        "pasted",
+                        "a line\nand another\n\n  and a third",
+                        "tab\there",
+                        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+                        "not this: €",
+                    ];
+                    typed.push("(a paste)");
+                    let _ = ed.paste(PASTES[(seed >> 20) as usize % PASTES.len()]);
+                }
                 if let Err(what) = sound(&ed) {
                     panic!("{what} after {}", typed.join(" "));
                 }
@@ -2482,7 +3027,7 @@ mod tests {
         assert_eq!(ed.headlines()[1].text, b"sho   rt");
         assert_eq!(ed.cursor_col(), 5);
         assert_eq!(
-            keys(&mut ed, "c-q c-d c-v text:Z"),
+            keys(&mut ed, "c-q c-d a-v text:Z"),
             [Outcome::Prefix, Outcome::Done, Outcome::Done, Outcome::Done]
         );
         assert_eq!(ed.headlines()[1].text, b"sho   rtZ");

@@ -49,6 +49,10 @@ pub(crate) enum Step {
     NoteFull,
     /// The key was taken, and the note is now longer than SKPlus's Notepad holds.
     BeyondSkplus,
+    /// `c-c`: copy the note out, to the host's clipboard.
+    Copy,
+    /// `c-v`: paste what the host's clipboard holds.
+    Paste,
     /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
     NothingToUndo,
     NothingToRedo,
@@ -67,7 +71,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("up, c-e", "Go to Previous Line"),
             ("down, c-x", "Go to Next Line"),
             ("pgup, c-r", "Go to Previous Screen"),
-            ("pgdn, c-c", "Go to Next Screen"),
+            ("pgdn, a-c", "Go to Next Screen"),
             ("c-home, c-q e", "Go to Start of Window"),
             ("c-end, c-q x", "Go to End of Window"),
             ("c-pgup, c-q r", "Go to Start of Note"),
@@ -86,7 +90,7 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Inserting",
         commands: &[
-            ("ins, c-v", "Options Insert Mode"),
+            ("ins, a-v", "Options Insert Mode"),
             ("enter, c-m", "New Line"),
             ("tab, c-i", "Tab, to under the line above"),
         ],
@@ -113,6 +117,8 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Notes",
         commands: &[
             ("esc", "Close the note"),
+            ("c-c", "Copy note to the clipboard"),
+            ("c-v", "Paste from the clipboard"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
             ("F1", "This list of keys"),
@@ -314,6 +320,11 @@ impl Note {
         self.lines.iter().map(Vec::len).sum::<usize>() + LINE_END.len() * (self.lines.len() - 1)
     }
 
+    /// The note's lines, as bytes of code page 437.
+    pub(crate) fn lines(&self) -> &[Vec<u8>] {
+        &self.lines
+    }
+
     pub(crate) fn set_size(&mut self, rows: usize, cols: usize) {
         self.rows = rows.max(2);
         self.cols = cols.max(2);
@@ -417,7 +428,9 @@ impl Note {
                 Base::PageUp if none => PageUp,
                 Base::Char('r') if ctrl => PageUp,
                 Base::PageDown if none => PageDown,
-                Base::Char('c') if ctrl => PageDown,
+                // SKPlus has these two commands on `c-c` and `c-v`, which
+                // here are the clipboard's keys.
+                Base::Char('c') if alt => PageDown,
                 Base::PageUp if ctrl => Start,
                 Base::PageDown if ctrl => End,
                 Base::Home if ctrl => WindowStart,
@@ -425,7 +438,7 @@ impl Note {
                 Base::Char('w') if ctrl => ScrollUp,
                 Base::Char('z') if ctrl => ScrollDown,
                 Base::Insert if none => InsertMode,
-                Base::Char('v') if ctrl => InsertMode,
+                Base::Char('v') if alt => InsertMode,
                 Base::Enter if none => NewLine,
                 Base::Char('m') if ctrl => NewLine,
                 Base::Tab if none => Tab,
@@ -438,7 +451,10 @@ impl Note {
                 Base::Char('y') if ctrl => DeleteLine,
                 Base::Esc if none => return Step::Close,
                 Base::F(1) if none => return Step::Help,
-                // SKPlus has no such keys: its undo is *Delete Undo Line* alone.
+                // SKPlus has no such keys: it has no clipboard but its own.
+                Base::Char('c') if ctrl => return Step::Copy,
+                Base::Char('v') if ctrl => return Step::Paste,
+                // Nor these two: its undo is *Delete Undo Line* alone.
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),
                 Base::Char('k' | 'q') if ctrl => return Step::Prefix,
@@ -457,11 +473,12 @@ impl Note {
         };
         // The previous position is the cursor's place before a command that came
         // by a letter key, the second key of `c-q` included. The same command
-        // by an arrow or another named key leaves it alone, and so do `c-v`,
-        // `c-i` and `c-m`.
+        // by an arrow or another named key leaves it alone, and so do `a-v`,
+        // `c-i` and `c-m`. (In SKPlus the letter keys are all Ctrl keys; here
+        // its `c-c` and `c-v` are `a-c` and `a-v`.)
         let by_letter = match (first, key.base) {
             (Some(_), _) => true,
-            (None, Base::Char(c)) => ctrl && !matches!(c, 'v' | 'i' | 'm'),
+            (None, Base::Char(c)) => (ctrl || alt) && !matches!(c, 'v' | 'i' | 'm'),
             _ => false,
         };
         let top = self.top;
@@ -906,6 +923,73 @@ impl Note {
         self.left = 0;
     }
 
+    /// Text from the host's clipboard goes in at the cursor, whatever the typing
+    /// mode. `pasted` are its lines: the first goes behind what is before the
+    /// cursor on its line, and what was after the cursor follows the last. A
+    /// line that pasted text made longer than the margin is cut into lines
+    /// there, as `wrap` cuts a paragraph, but lines are never joined: the text
+    /// keeps its own. The cursor ends behind the pasted text. If a line or the
+    /// note comes out longer than it can be, nothing is pasted.
+    pub(crate) fn paste(&mut self, pasted: &[Vec<u8>]) -> Step {
+        self.edited = false;
+        self.history.typing = None;
+        self.change(|note| note.put_lines(pasted))
+    }
+
+    /// The same at the note's end, on a line of its own: after a last line that
+    /// has text the pasted text starts a new one. Also how many lines it came to.
+    pub(crate) fn paste_at_end(&mut self, pasted: &[Vec<u8>]) -> (Step, usize) {
+        let last = self.lines.len() - 1;
+        (self.row, self.col) = (last, self.lines[last].len());
+        let own_line = self.lines[last].is_empty();
+        let mut lines = Vec::new();
+        if !own_line {
+            lines.push(Vec::new());
+        }
+        lines.extend_from_slice(pasted);
+        let step = self.paste(&lines);
+        (step, self.lines.len() - last - usize::from(!own_line))
+    }
+
+    fn put_lines(&mut self, pasted: &[Vec<u8>]) {
+        let Some(last) = pasted.len().checked_sub(1) else {
+            return;
+        };
+        let row = self.row;
+        let line = &mut self.lines[row];
+        if self.col > line.len() && pasted.iter().any(|p| !p.is_empty()) {
+            line.resize(self.col, b' ');
+        }
+        let tail = line.split_off(self.col.min(line.len()));
+        let head = std::mem::take(line);
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for (i, piece) in pasted.iter().enumerate() {
+            let mut text = if i == 0 { head.clone() } else { Vec::new() };
+            text.extend_from_slice(piece);
+            // The cursor's place: behind the last piece.
+            let mark = (i == last).then_some(text.len());
+            if i == last {
+                text.extend_from_slice(&tail);
+            }
+            // Only a line that got pasted text is cut at the margin.
+            let (lines, place) = if piece.is_empty() {
+                (vec![text], mark.map(|col| (0, col)))
+            } else {
+                cut_at_margin(text, mark)
+            };
+            if let Some((line, col)) = place {
+                (self.row, self.col) = (row + out.len() + line, col);
+            }
+            out.extend(lines);
+        }
+        // A previous position on a later line moves down with its line.
+        if self.previous.0 > row {
+            self.previous.0 += out.len() - 1;
+        }
+        self.lines.splice(row..=row, out);
+        self.left = 0;
+    }
+
     /// `tab` goes by the nearest line above that is not empty: to the column
     /// where that line's next word starts, or to its end after its last word.
     /// With the cursor at that line's end or beyond it, it goes to the first
@@ -1053,6 +1137,46 @@ fn cut_place(text: &[u8], indent: usize) -> Option<(usize, usize)> {
         .position(|&b| b != b' ')
         .map_or(text.len(), |n| at + n);
     Some((at, after))
+}
+
+/// A line cut into lines at the margin, each starting with as many spaces as the
+/// line does. Spaces that would be all of a last line are left out. `mark`, a
+/// place in the line, comes back as the line and the column it is in then.
+fn cut_at_margin(mut text: Vec<u8>, mark: Option<usize>) -> (Vec<Vec<u8>>, Option<(usize, usize)>) {
+    let indent = text.iter().take_while(|&&b| b == b' ').count();
+    let mut out = Vec::new();
+    let mut mark = mark;
+    let mut place = None;
+    while text.len() > MARGIN {
+        let Some((at, after)) = cut_place(&text, indent) else {
+            break;
+        };
+        if after == text.len() {
+            text.truncate(at);
+            while text.last() == Some(&b' ') {
+                text.pop();
+            }
+            break;
+        }
+        let mut rest = vec![b' '; indent];
+        rest.extend_from_slice(&text[after..]);
+        if let Some(pos) = mark {
+            if pos > at {
+                mark = Some(indent + pos.saturating_sub(after));
+            } else {
+                place = Some((out.len(), pos));
+                mark = None;
+            }
+        }
+        text.truncate(at);
+        out.push(text);
+        text = rest;
+    }
+    if let Some(pos) = mark {
+        place = Some((out.len(), pos.min(text.len())));
+    }
+    out.push(text);
+    (out, place)
 }
 
 /// A letter or a digit: what the commands that go by words take for part of one.
@@ -1264,6 +1388,143 @@ mod tests {
         assert_eq!(text(&big).len(), MAX_NOTE_BYTES);
     }
 
+    fn pasted(text: &str) -> Vec<Vec<u8>> {
+        text.split('\n')
+            .map(|line| line.as_bytes().to_vec())
+            .collect()
+    }
+
+    /// A paste goes in at the cursor: its first line behind what is before the
+    /// cursor, what was after the cursor behind its last.
+    #[test]
+    fn a_paste_goes_in_at_the_cursor() {
+        let mut lines = note(b"alpha omega\r\nlast");
+        keys(&mut lines, &"right ".repeat(6));
+        assert_eq!(lines.paste(&pasted("beta ")), Step::Done);
+        assert_eq!(text(&lines), "alpha beta omega\r\nlast");
+        assert_eq!(lines.line_and_col(), (1, 12));
+        assert!(lines.changed() && lines.edited());
+        assert_eq!(lines.paste(&pasted("one\ntwo\n  three ")), Step::Done);
+        assert_eq!(
+            text(&lines),
+            "alpha beta one\r\ntwo\r\n  three omega\r\nlast"
+        );
+        assert_eq!(lines.line_and_col(), (3, 9));
+        // A text that ends in a line break leaves what follows on its own line.
+        keys(&mut lines, "c-pgup");
+        assert_eq!(lines.paste(&pasted("top\n")), Step::Done);
+        assert!(text(&lines).starts_with("top\r\nalpha beta one\r\n"));
+        assert_eq!(lines.line_and_col(), (2, 1));
+        // Typing overwrites: a paste inserts all the same.
+        keys(&mut lines, "ins");
+        assert_eq!(lines.paste(&pasted("X")), Step::Done);
+        assert!(text(&lines).starts_with("top\r\nXalpha beta one\r\n"));
+        // Beyond a line's end the gap is filled with spaces.
+        let mut gap = note(b"a");
+        keys(&mut gap, "right right right");
+        assert_eq!(gap.paste(&pasted("z")), Step::Done);
+        assert_eq!(text(&gap), "a  z");
+        // Short lines stay as they are: a paste is not filled like a paragraph.
+        let mut short = note(b"");
+        assert_eq!(short.paste(&pasted("one\ntwo\n\nthree")), Step::Done);
+        assert_eq!(text(&short), "one\r\ntwo\r\n\r\nthree");
+        // Nothing pasted, nothing changed.
+        assert_eq!(short.paste(&pasted("")), Step::Done);
+        assert!(!short.edited());
+        // A previous position on a later line moves down with its line.
+        let mut three = note(b"a\r\nb\r\nc");
+        keys(&mut three, "c-pgdn c-q p");
+        assert_eq!(three.paste(&pasted("x\ny\n")), Step::Done);
+        keys(&mut three, "c-q p");
+        assert_eq!(three.line_and_col(), (5, 2));
+    }
+
+    /// A line that pasted text made longer than the margin is cut at its spaces;
+    /// a word is never cut.
+    #[test]
+    fn a_pasted_line_is_cut_at_the_margin() {
+        let long =
+            "aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeeeeeeee fffffffff ggggggggg hhhhhhhhh";
+        let mut cut = note(b"");
+        assert_eq!(cut.paste(&pasted(long)), Step::Done);
+        assert_eq!(
+            text(&cut),
+            "aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeeeeeeee fffffffff\r\nggggggggg hhhhhhhhh"
+        );
+        assert_eq!(cut.line_and_col(), (2, 20));
+        // The lines it is cut into start with the spaces the line starts with.
+        let mut indented = note(b"");
+        indented.paste(&pasted(&format!("    {long}")));
+        assert_eq!(
+            text(&indented),
+            "    aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeeeeeeee fffffffff\r\n    ggggggggg hhhhhhhhh"
+        );
+        // A word longer than the margin stays whole, a web address for one.
+        let url = format!("https://example.com/{}", "x".repeat(80));
+        let mut web = note(b"");
+        assert_eq!(
+            web.paste(&pasted(&format!("see {url} for more"))),
+            Step::Done
+        );
+        assert_eq!(text(&web), format!("see\r\n{url}\r\nfor more"));
+        // Spaces at the end of a long line make no line of their own.
+        let mut spaces = note(b"");
+        spaces.paste(&pasted(&format!(
+            "{}{}",
+            "word ".repeat(13),
+            " ".repeat(10)
+        )));
+        assert_eq!(text(&spaces), "word ".repeat(13).trim_end());
+        // Text before the cursor counts: the line is cut as a whole.
+        let mut after = note(&[b'y'; 60]);
+        keys(&mut after, "end");
+        assert_eq!(after.paste(&pasted(" one two")), Step::Done);
+        assert_eq!(text(&after), format!("{} one\r\ntwo", "y".repeat(60)));
+        assert_eq!(after.line_and_col(), (2, 4));
+        // A line that got no pasted text is left as it is, however long.
+        let wide = "xx ".repeat(30);
+        let mut kept = note(wide.trim_end().as_bytes());
+        keys(&mut kept, "end");
+        assert_eq!(kept.paste(&pasted("\nnext")), Step::Done);
+        assert_eq!(text(&kept), format!("{}\r\nnext", wide.trim_end()));
+    }
+
+    /// A paste from the outline goes to the note's end, on a line of its own.
+    #[test]
+    fn a_paste_at_the_note_s_end() {
+        let mut lines = note(b"");
+        assert_eq!(lines.paste_at_end(&pasted("one\ntwo")), (Step::Done, 2));
+        assert_eq!(text(&lines), "one\r\ntwo");
+        assert_eq!(lines.paste_at_end(&pasted("three")), (Step::Done, 1));
+        assert_eq!(text(&lines), "one\r\ntwo\r\nthree");
+        // After a last line that is empty it starts there.
+        let mut open = note(b"one\r\n");
+        assert_eq!(open.paste_at_end(&pasted("two\nthree")), (Step::Done, 2));
+        assert_eq!(text(&open), "one\r\ntwo\r\nthree");
+        // The lines are counted as they are after the cutting.
+        let words = "word ".repeat(30);
+        let mut cut = note(b"start");
+        assert_eq!(cut.paste_at_end(&pasted(words.trim_end())), (Step::Done, 3));
+        assert_eq!(text(&cut).lines().count(), 4);
+        // A word too long for a line, or more than the note holds: nothing.
+        let mut full = vec![b'z'; 61];
+        for _ in 0..1023 {
+            full.extend_from_slice(b"\r\n");
+            full.extend_from_slice(&[b'z'; 62]);
+        }
+        let mut big = note(&full);
+        assert_eq!(big.paste_at_end(&pasted("ab")).0, Step::NoteFull);
+        assert_eq!(
+            big.paste_at_end(&pasted(&"w".repeat(249))).0,
+            Step::LineFull
+        );
+        assert_eq!(text(&big).len(), full.len());
+        assert!(!big.changed());
+        // Beyond what SKPlus's Notepad holds, it says so.
+        let mut near = note(&[&[b'z'; 62][..]; 128].join(&b"\r\n"[..]));
+        assert_eq!(near.paste_at_end(&pasted("abc")), (Step::BeyondSkplus, 1));
+    }
+
     /// A note takes more than SKPlus's Notepad holds, and the key that takes it
     /// beyond that says so, each time.
     #[test]
@@ -1300,7 +1561,7 @@ mod tests {
 
     /// otled's own undo: `a-bksp` takes back the latest change to the note and
     /// then the one before it, `as-bksp` puts them back. A stretch of typing is
-    /// one change.
+    /// one change, and so is a paste.
     #[test]
     fn a_change_is_taken_back_and_put_back() {
         let mut n = note(b"one\r\ntwo\r\nthree");
@@ -1354,14 +1615,30 @@ mod tests {
         keys(&mut n, "a-bksp");
         assert_eq!(text(&n), "ab");
 
+        // A paste is one change, however many lines it has; typing right after
+        // it is another.
+        let mut n = note(b"one\r\ntwo");
+        keys(&mut n, "right");
+        n.paste(&pasted("a\nb\nc"));
+        keys(&mut n, "text:xy");
+        assert_eq!(text(&n), "oa\r\nb\r\ncxyne\r\ntwo");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "oa\r\nb\r\ncne\r\ntwo");
+        keys(&mut n, "a-bksp");
+        assert_eq!(text(&n), "one\r\ntwo");
+        assert_eq!(n.line_and_col(), (1, 2));
+        keys(&mut n, "as-bksp");
+        assert_eq!(text(&n), "oa\r\nb\r\ncne\r\ntwo");
+        assert_eq!(n.line_and_col(), (3, 2));
+
         // Typing that wrapped its line is still one change. The cursor goes
         // where the first character went in: behind the space before it, which
         // only moved the cursor.
         let mut n = note(&[b'w'; 60]);
         keys(&mut n, "end space text:abcdefgh space text:ij");
-        assert_eq!(n.lines.len(), 2);
+        assert_eq!(n.lines().len(), 2);
         keys(&mut n, "a-bksp");
-        assert_eq!(n.lines, [vec![b'w'; 60]]);
+        assert_eq!(n.lines(), [vec![b'w'; 60]]);
         assert_eq!(n.line_and_col(), (1, 62));
 
         // What *Delete Undo Line* put back is a change like any other, and after
@@ -1468,13 +1745,25 @@ mod tests {
             }
             let mut typed = Vec::new();
             // What the note may have grown to: each key adds a few characters at
-            // most (a tab the most).
+            // most (a tab the most), a paste its text and, where its lines are
+            // cut at the margin, the spaces each of them starts with.
             let mut room = given.len();
             for _ in 0..300 {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
                 typed.push(key);
                 keys(&mut note, key);
+                // Now and then a paste, of one line or of several.
+                if (seed >> 10) % 23 == 0 {
+                    const PASTES: [&str; 3] = [
+                        "pasted",
+                        "a line\nand another\n\n  and a third",
+                        "one two three four five six seven eight nine ten eleven twelve thirteen",
+                    ];
+                    typed.push("(a paste)");
+                    note.paste(&pasted(PASTES[(seed >> 20) as usize % PASTES.len()]));
+                    room += 14 * (MAX_LINE_CHARS + 2);
+                }
                 room += 100;
                 let said = typed.join(" ");
                 assert!(
