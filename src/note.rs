@@ -6,7 +6,7 @@
 //! of the real program (the `note-` cases under `testdata/cases/`, described in
 //! `about_skplus/outliner_behavior.md`); the outline's tests replay them.
 
-use crate::key::{Base, Key};
+use crate::key::{Base, Key, KeyGroup};
 use crate::outline::{cp437_byte, screen_char};
 
 /// SKPlus's window for a note: the size the recordings were made at.
@@ -39,12 +39,74 @@ pub(crate) enum Step {
     /// `c-q w` and `c-q z`: to the note of another headline.
     PreviousNote,
     NextNote,
+    /// `f1`: show the list of keys.
+    Help,
     /// The key would have made a line, or the note, longer than it can be.
     LineFull,
     NoteFull,
     NoSuchChar(char),
     Unknown(Key),
 }
+
+/// A note's keys, for the list that `f1` shows while a note's window is open:
+/// every key `Note::key` takes as a command. The names are otled's, after the
+/// handbook's names for what the same keys do in a headline; its chapter on the
+/// Notepad is not in about_skplus/cmds_key_mappings.md.
+pub const KEYS: &[KeyGroup] = &[
+    KeyGroup {
+        title: "Moving in a note",
+        commands: &[
+            ("up, c-e", "Go to Previous Line"),
+            ("down, c-x", "Go to Next Line"),
+            ("pgup, c-r", "Go to Previous Screen"),
+            ("pgdn, c-c", "Go to Next Screen"),
+            ("c-home, c-q e", "Go to Start of Window"),
+            ("c-end, c-q x", "Go to End of Window"),
+            ("c-pgup, c-q r", "Go to Start of Note"),
+            ("c-pgdn, c-q c", "Go to End of Note"),
+            ("c-q p", "Go to Previous Position"),
+            ("c-w", "Scroll Up"),
+            ("c-z", "Scroll Down"),
+            ("left, c-s", "Go to Previous Character"),
+            ("right, c-d", "Go to Next Character"),
+            ("c-a", "Go to Previous Word"),
+            ("c-f", "Go to Next Word"),
+            ("home, c-q s", "Go to Start of Line"),
+            ("end, c-q d", "Go to End of Line"),
+        ],
+    },
+    KeyGroup {
+        title: "Inserting",
+        commands: &[
+            ("ins, c-v", "Options Insert Mode"),
+            ("enter, c-m", "New Line"),
+            ("tab, c-i", "Tab, to under the line above"),
+        ],
+    },
+    KeyGroup {
+        title: "Deleting",
+        commands: &[
+            ("bksp, c-h", "Delete Previous Character"),
+            ("del, c-g", "Delete Character"),
+            ("c-t", "Delete Word"),
+            ("c-q y", "Delete Rest of Line"),
+            ("c-y", "Delete Line"),
+        ],
+    },
+    KeyGroup {
+        title: "Undo",
+        commands: &[("c-q l", "Delete Undo Line")],
+    },
+    KeyGroup {
+        title: "Notes",
+        commands: &[
+            ("esc", "Close the note"),
+            ("c-q w", "Go to Previous Attached Note"),
+            ("c-q z", "Go to Next Attached Note"),
+            ("F1", "This list of keys"),
+        ],
+    },
+];
 
 /// A command of the Notepad, by the handbook's name for it where it has one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -267,6 +329,7 @@ impl Note {
                 Base::Char('t') if ctrl => DeleteWord,
                 Base::Char('y') if ctrl => DeleteLine,
                 Base::Esc if none => return Step::Close,
+                Base::F(1) if none => return Step::Help,
                 Base::Char('k' | 'q') if ctrl => return Step::Prefix,
                 // The key that opened the window does nothing in it.
                 Base::F(9) if none => return Step::Done,

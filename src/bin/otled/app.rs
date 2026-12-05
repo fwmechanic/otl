@@ -3,7 +3,7 @@
 use crate::file::OutlineFile;
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
-use otl::key::{Base, Key};
+use otl::key::{Base, Key, KeyGroup};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES};
 use otl::outline::{screen_char, Editor, Outcome, MARK_CLOSED, MARK_NOTE};
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -59,6 +59,8 @@ struct Look {
     refusal: Style,
     /// The rules of the status line.
     rule: Style,
+    /// The title of a group in the list of keys.
+    title: Style,
 }
 
 impl Look {
@@ -88,6 +90,7 @@ impl Look {
             changed: Style::new().fg(Color::Yellow),
             refusal: Style::new().fg(Color::Red),
             rule,
+            title: Style::new().add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -103,6 +106,70 @@ enum Part {
     State,
     /// What otled says or asks.
     Said,
+}
+
+/// The columns between two columns of the list of keys.
+const KEY_LIST_GAP: usize = 3;
+
+/// The list of keys laid out for a window of `width` by `height`: its pages, each
+/// the rows of that page, each row its cells. The groups run down a column and
+/// on into the next; a page has as many columns as the width takes, and one at
+/// the least. A group that the rest of a column has no room for starts the
+/// next column, so that it is cut only if it is taller than the window.
+fn key_list_pages(
+    groups: &[KeyGroup],
+    width: usize,
+    height: usize,
+    title: Style,
+) -> Vec<Vec<Vec<(char, Style)>>> {
+    let len = |s: &str| s.chars().count();
+    let commands = || groups.iter().flat_map(|group| group.commands);
+    let keys_width = commands().map(|(keys, _)| len(keys)).max().unwrap_or(0);
+    // A line of the list: its text, and whether it is a title.
+    let mut columns: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+    for group in groups {
+        let mut lines = vec![(group.title.to_string(), true)];
+        for (keys, name) in group.commands {
+            lines.push((format!("  {keys:keys_width$}  {name}"), false));
+        }
+        let column = columns.last().expect("there is a column");
+        // An empty line parts it from the group above it in the column.
+        let room = height.saturating_sub(column.len() + 1);
+        if !column.is_empty() && lines.len() > room && (lines.len() <= height || room < 2) {
+            columns.push(Vec::new());
+        }
+        let column = columns.last_mut().expect("there is a column");
+        if !column.is_empty() {
+            column.push((String::new(), false));
+        }
+        for line in lines {
+            if columns.last().is_some_and(|column| column.len() >= height) {
+                columns.push(Vec::new());
+            }
+            columns.last_mut().expect("there is a column").push(line);
+        }
+    }
+    let lines = columns.iter().flatten();
+    let column_width = lines.map(|(text, _)| len(text)).max().unwrap_or(0);
+
+    let across = ((width + KEY_LIST_GAP) / (column_width + KEY_LIST_GAP)).max(1);
+    let page = |columns: &[Vec<(String, bool)>]| -> Vec<Vec<(char, Style)>> {
+        let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
+        let row = |r: usize| -> Vec<(char, Style)> {
+            let mut cells = Vec::new();
+            for (c, column) in columns.iter().enumerate() {
+                cells.resize(c * (column_width + KEY_LIST_GAP), (' ', Style::new()));
+                if let Some((text, is_title)) = column.get(r) {
+                    let style = if *is_title { title } else { Style::new() };
+                    cells.extend(text.chars().map(|ch| (ch, style)));
+                }
+            }
+            cells.truncate(width);
+            cells
+        };
+        (0..rows).map(row).collect()
+    };
+    columns.chunks(across).map(page).collect()
 }
 
 /// A line of cells, each with its style.
@@ -127,6 +194,10 @@ pub struct App {
     /// The message says that something was not done.
     refused: bool,
     asking: Option<Asking>,
+    /// The list of keys is up, at this page of it; and how many pages it had
+    /// when it was last drawn.
+    help: Option<usize>,
+    help_pages: usize,
     leaving: bool,
 }
 
@@ -162,6 +233,8 @@ impl App {
             message: String::new(),
             refused: false,
             asking: None,
+            help: None,
+            help_pages: 1,
             leaving: false,
         }
     }
@@ -199,6 +272,17 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        // While the list of keys is up, a key turns its pages, if it has more
+        // than one, or takes it away, and does nothing else.
+        if let Some(page) = self.help {
+            let turning = self.help_pages > 1;
+            self.help = match key.base {
+                Base::PageDown | Base::Down if turning => Some((page + 1).min(self.help_pages - 1)),
+                Base::PageUp | Base::Up if turning => Some(page.saturating_sub(1)),
+                _ => None,
+            };
+            return;
+        }
         if let Some(asking) = self.asking {
             let yes = match key.base {
                 Base::Char('y' | 'Y') => true,
@@ -221,6 +305,7 @@ impl App {
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
+            Outcome::Help => self.help = Some(0),
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
             Outcome::NoteLineFull => self.refuse(format!(
@@ -265,13 +350,26 @@ impl App {
         self.ed.set_size(height - 1, width);
 
         let look = self.look;
+        // The list of keys takes the place of the outline, or of the note.
+        let mut key_list = Vec::new();
+        if let Some(page) = self.help {
+            let mut pages = key_list_pages(self.ed.key_list(), width, height - 1, look.title);
+            self.help_pages = pages.len().max(1);
+            let page = page.min(self.help_pages - 1);
+            self.help = Some(page);
+            if page < pages.len() {
+                key_list = pages.swap_remove(page);
+            }
+        }
         let (status, question_end) = self.status_line(width);
         let mut lines = vec![status];
-        let note = self.ed.note();
+        lines.extend(key_list.into_iter().map(line_of));
+        let listed = self.help.is_some();
+        let note = self.ed.note().filter(|_| !listed);
         if let Some(note) = note {
             lines.extend(note.window().into_iter().map(Line::raw));
         }
-        let outline = if note.is_some() {
+        let outline = if note.is_some() || listed {
             Vec::new()
         } else {
             self.ed.window()
@@ -317,26 +415,47 @@ impl App {
     fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         let len = |s: &str| s.chars().count();
         let look = self.look;
+        // The list of keys in the outline's place has the line for what it is
+        // and for its keys: the file's name or the note's headline, Insert, and
+        // the line with its level or column say nothing about a list, and are
+        // left out. The dot stays.
+        let listed = self.help.is_some();
         let mut state = Vec::new();
         if self.ed.changed() {
             state.push("•");
         }
-        if !self.ed.overwrite() {
+        if !self.ed.overwrite() && !listed {
             state.push("Insert");
         }
         let state = state.join(" ");
         // A question and a "Cannot" message have the cursor, as SKPlus's box has,
         // until a key answers.
         let notice = self.ed.notice();
-        let asks = self.asking.is_some() || notice.is_some();
-        let (said, refused) = match (self.asking, notice, self.ed.prefix()) {
-            (Some(asking), _, _) => (self.question(asking), false),
-            (None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
-            (None, None, Some(key)) => (key.to_string(), false),
-            (None, None, None) => (self.message.clone(), self.refused),
+        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some();
+        let keys = self.help.map(|page| {
+            let place = match self.ed.note() {
+                Some(_) => "a note",
+                None => "the outline",
+            };
+            match self.help_pages {
+                1 => format!("Keys in {place}: any key goes back"),
+                pages => format!(
+                    "Keys, page {} of {pages}: pgdn or pgup; any other key goes back",
+                    page + 1
+                ),
+            }
+        });
+        let (said, refused) = match (keys, self.asking, notice, self.ed.prefix()) {
+            (Some(keys), ..) => (keys, false),
+            (None, Some(asking), _, _) => (self.question(asking), false),
+            (None, None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
+            (None, None, None, Some(key)) => (key.to_string(), false),
+            (None, None, None, None) => (self.message.clone(), self.refused),
         };
         // An outline without headlines shows neither line nor level, as in SKPlus.
+        // Nor does a list: its rows are no lines of the outline.
         let mut right = match (self.ed.note(), self.ed.line_and_level()) {
+            _ if listed => "═".to_string(),
             (Some(note), _) => {
                 let (line, col) = note.line_and_col();
                 format!("═ Line {line:4} Col {col:3} ═")
@@ -360,7 +479,7 @@ impl App {
         // headline the start is kept, as much as there is room for.
         let others = taken(&parts) + if parts.is_empty() { 0 } else { 3 };
         let room = width.saturating_sub(others + len(&right));
-        let noted = self.ed.note().is_some();
+        let noted = self.ed.note().is_some() && !listed;
         let headline = self.ed.current().filter(|_| noted);
         if let Some(headline) = headline {
             let text = headline.text.iter().map(|&b| screen_char(b));
@@ -379,7 +498,7 @@ impl App {
             if taken(&parts) + len(&right) > width {
                 right.clear();
             }
-        } else if room >= file {
+        } else if room >= file && !listed {
             let name: String = name[name.len().saturating_sub(room)..].iter().collect();
             parts.insert(0, (Part::Name, name));
         } else if taken(&parts) + len(&right) > width {
@@ -614,6 +733,132 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Red),
             cols(13, 48, 0)
         );
+    }
+
+    #[test]
+    fn f1_lists_the_keys_until_the_next_key() {
+        let (mut app, _scratch) = app("keys");
+        keys(&mut app, "down f1");
+        let Drawn { rows, cursor, bar } = draw(&mut app, 120, 42);
+        assert!(
+            rows[0].starts_with("═ Keys in the outline: any key goes back   ═"),
+            "{}",
+            rows[0]
+        );
+        // The list has the status line to itself: no name of the file, no
+        // Insert, no line and level.
+        assert!(rows[0].ends_with("════"), "{}", rows[0]);
+        for left_out in ["T.OTL", "Insert", "Line", "Level"] {
+            assert!(!rows[0].contains(left_out), "{}", rows[0]);
+        }
+        // The cursor is after what is said, as with a question; no bar shows.
+        assert_eq!(cursor, (41, 0));
+        assert!(bar.is_empty());
+        // The groups run down the first column and on into a second.
+        assert!(
+            rows[1].starts_with("Moving") && rows[1].ends_with("Headlines"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[2].starts_with("  up, c-e        Go to Previous Headline"),
+            "{}",
+            rows[2]
+        );
+        // Every command is there, under its keys.
+        let all = rows.join("\n");
+        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
+            let line = all.lines().find(|line| line.contains(name));
+            assert!(
+                line.is_some_and(|line| line.contains(keys)),
+                "{keys}: {name}"
+            );
+        }
+        // The titles are bold, and nothing else is.
+        let (buffer, _) = cells(&mut app, 120, 42);
+        let bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
+        assert_eq!(bold[..6], (0..6).map(|x| (x, 1)).collect::<Vec<_>>());
+        let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
+        assert_eq!(bold.len(), titles);
+
+        // The key that takes the list away does nothing else; the next one does.
+        keys(&mut app, "down");
+        let Drawn { rows, .. } = draw(&mut app, 120, 40);
+        assert_eq!(rows[2], "    ▌B mid");
+        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert!(!rows[0].contains("Keys"));
+        keys(&mut app, "down");
+        assert!(draw(&mut app, 120, 40).rows[0].ends_with("═ Line    3 Level  3 ═"));
+        assert!(!app.ed.changed());
+    }
+
+    #[test]
+    fn a_list_of_keys_too_long_for_the_window_has_pages() {
+        let (mut app, _scratch) = app("pages");
+        keys(&mut app, "f1");
+        // 20 rows for the list, one column wide: three pages.
+        let mut seen = Vec::new();
+        let turns = [(1, "pgdn"), (2, "pgdn"), (3, "pgdn"), (3, "pgup"), (2, "x")];
+        for (page, next) in turns {
+            let Drawn { rows, .. } = draw(&mut app, 64, 21);
+            let said = format!("Keys, page {page} of 3: pgdn or pgup; any other key goes back");
+            assert!(rows[0].contains(&said), "{}", rows[0]);
+            if seen.len() < page {
+                seen.push(rows[1..].join("\n"));
+            }
+            keys(&mut app, next);
+        }
+        assert!(app.help.is_none());
+        // Between them the three pages have every command once.
+        let seen = seen.join("\n");
+        for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
+            let lines = seen.lines().filter(|line| line.contains(name)).count();
+            assert_eq!(lines, 1, "{keys}: {name}");
+        }
+        // No page starts with an empty row or ends with a title.
+        keys(&mut app, "f1");
+        for _ in 0..3 {
+            let Drawn { rows, .. } = draw(&mut app, 64, 21);
+            assert_ne!(rows[1], "");
+            let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+            assert!(rows[last].starts_with("  "), "{}", rows[last]);
+            keys(&mut app, "pgdn");
+        }
+        // On the first page pgup stays there, on the last pgdn does.
+        assert_eq!(app.help, Some(2));
+        keys(&mut app, "pgup pgup pgup pgup pgup");
+        assert_eq!(app.help, Some(0));
+    }
+
+    #[test]
+    fn f1_in_a_note_lists_the_note_s_keys() {
+        let (mut app, _scratch) = app("note-keys");
+        keys(&mut app, "down f9 o n e f1");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 120, 40);
+        assert!(
+            rows[0].starts_with("═ • ═ Keys in a note: any key goes back   ═"),
+            "{}",
+            rows[0]
+        );
+        // Nor the note's headline, nor its line and column; the dot stays.
+        for left_out in ["B mid", "Insert", "Line", "Col"] {
+            assert!(!rows[0].contains(left_out), "{}", rows[0]);
+        }
+        assert_eq!(cursor.1, 0);
+        assert!(rows[1].starts_with("Moving in a note"), "{}", rows[1]);
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("esc") && row.contains("Close the note")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("c-q l") && row.contains("Delete Undo Line")));
+        // The note is as it was, and still open.
+        keys(&mut app, "x");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 120, 40);
+        assert_eq!(rows[1], "one");
+        assert_eq!(cursor, (3, 1));
+        keys(&mut app, "x");
+        assert_eq!(draw(&mut app, 120, 40).rows[1], "onex");
     }
 
     #[test]

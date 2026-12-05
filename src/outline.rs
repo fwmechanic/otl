@@ -10,8 +10,8 @@ use crate::format::{
     depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
-use crate::key::{Base, Key};
-use crate::note::{Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
+use crate::key::{Base, Key, KeyGroup};
+use crate::note::{self, Note, Step, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use std::io;
 
 /// One headline. Its characters are bytes of code page 437, as in the file.
@@ -85,6 +85,8 @@ pub enum Outcome {
     Leave,
     /// `c-k q`: leave without saving (the program asks first if there are changes).
     Abandon,
+    /// `f1`: show the list of keys (`Editor::key_list`).
+    Help,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
     /// A character was typed and the headline has no room for it.
@@ -98,6 +100,85 @@ pub enum Outcome {
     /// Not a command of this version.
     Unknown(Key),
 }
+
+/// The outline's keys, for the list that `f1` shows: every key `Editor::key`
+/// takes as a command while no note is open, under the handbook's name for the
+/// command. The last three have no name there. A test holds the list to what
+/// the keys do.
+pub const KEYS: &[KeyGroup] = &[
+    KeyGroup {
+        title: "Moving",
+        commands: &[
+            ("up, c-e", "Go to Previous Headline"),
+            ("down, c-x", "Go to Next Headline"),
+            ("pgup, c-r", "Go to Previous Screen"),
+            ("pgdn, c-c", "Go to Next Screen"),
+            ("c-home, c-q e", "Go to Start of Window"),
+            ("c-end, c-q x", "Go to End of Window"),
+            ("c-pgup, c-q r", "Go to Start of File"),
+            ("c-pgdn, c-q c", "Go to End of File"),
+            ("c-q p", "Go to Previous Position"),
+            ("c-w", "Scroll Up"),
+            ("c-z", "Scroll Down"),
+            ("left, c-s", "Go to Previous Character"),
+            ("right, c-d", "Go to Next Character"),
+            ("c-a", "Go to Previous Word"),
+            ("c-f", "Go to Next Word"),
+            ("home, c-q s", "Go to Start of Line"),
+            ("end, c-q d", "Go to End of Line"),
+        ],
+    },
+    KeyGroup {
+        title: "Inserting",
+        commands: &[
+            ("ins, c-v", "Options Insert Mode"),
+            ("c-i", "Insert Tab"),
+            ("enter, c-m", "Insert Headline Current Level"),
+            ("a-enter", "Insert Headline Deeper Level"),
+        ],
+    },
+    KeyGroup {
+        title: "Deleting",
+        commands: &[
+            ("bksp, c-h", "Delete Previous Character"),
+            ("del, c-g", "Delete Character"),
+            ("c-t", "Delete Word"),
+            ("c-q y", "Delete Rest of Headline"),
+            ("c-y", "Delete Headline"),
+            ("c-q l", "Delete Undo Headline"),
+        ],
+    },
+    KeyGroup {
+        title: "Headlines",
+        commands: &[
+            ("kp+, a-=", "Headline Open One Level"),
+            ("kp-, a--", "Headline Close One Level"),
+            ("c-kp+, ca-=", "Headline Open All Levels"),
+            ("c-kp-, ca--", "Headline Close All Levels"),
+            ("c-left, s-tab", "Headline Promote"),
+            ("c-right, tab", "Headline Demote"),
+            ("c-up", "Headline Move Up"),
+            ("c-down", "Headline Move Down"),
+        ],
+    },
+    KeyGroup {
+        title: "Notes",
+        commands: &[
+            ("F9, kp*", "Insert Attached Note"),
+            ("c-q w", "Go to Previous Attached Note"),
+            ("c-q z", "Go to Next Attached Note"),
+        ],
+    },
+    KeyGroup {
+        title: "File",
+        commands: &[
+            ("F2, c-k d", "Save Outline to File"),
+            ("esc", "Leave, saving a changed outline"),
+            ("c-k q", "Leave without saving"),
+            ("F1", "This list of keys"),
+        ],
+    },
+];
 
 /// The marks SKPlus draws before a headline's text.
 pub const MARK_CLOSED: char = '►';
@@ -434,6 +515,15 @@ impl Editor {
         self.notice
     }
 
+    /// The keys that are commands where the cursor is: the outline's, or the
+    /// note's while its window is open.
+    pub fn key_list(&self) -> &'static [KeyGroup] {
+        match self.note {
+            Some(_) => note::KEYS,
+            None => KEYS,
+        }
+    }
+
     // ---- reading the outline's shape ----
 
     /// The first headline after `i` that is not under it.
@@ -691,6 +781,7 @@ impl Editor {
                 return Outcome::Save;
             }
             Base::Esc if none => return Outcome::Leave,
+            Base::F(1) if none => return Outcome::Help,
             Base::Char('k' | 'q') if ctrl => {
                 self.prefix = Some(key);
                 return Outcome::Prefix;
@@ -876,6 +967,7 @@ impl Editor {
                 self.other_note(step == Step::NextNote);
                 Outcome::Done
             }
+            Step::Help => Outcome::Help,
             Step::LineFull => Outcome::NoteLineFull,
             Step::NoteFull => Outcome::NoteFull,
             Step::NoSuchChar(c) => Outcome::NoSuchChar(c),
@@ -2269,6 +2361,116 @@ mod tests {
         );
         assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
         assert!(ed.overwrite());
+    }
+
+    /// The list that `f1` shows has every key that is a command and no other,
+    /// in the outline and in a note.
+    #[test]
+    fn the_list_of_keys_is_what_the_keys_do() {
+        use std::collections::BTreeSet;
+        let case =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases/view-close-all/in.OTL");
+        let bytes = fs::read(case).unwrap();
+        // Every key there is: each key and character with each set of modifiers.
+        let mut bases = vec![
+            Base::Enter,
+            Base::Tab,
+            Base::Backspace,
+            Base::Esc,
+            Base::Insert,
+            Base::Delete,
+            Base::Home,
+            Base::End,
+            Base::PageUp,
+            Base::PageDown,
+            Base::Up,
+            Base::Down,
+            Base::Left,
+            Base::Right,
+        ];
+        bases.extend((1..=12).map(Base::F));
+        bases.extend((' '..='~').map(Base::Char));
+        bases.extend("+-*/.=,0123456789".chars().map(Base::Keypad));
+        let mut all = BTreeSet::new();
+        for &base in &bases {
+            for mods in 0..8 {
+                let key = Key::new(base, mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
+                all.insert(key.to_string());
+            }
+        }
+        let seconds: Vec<String> = ('a'..='z')
+            .chain("0123456789-=".chars())
+            .map(String::from)
+            .collect();
+        let size = |ed: &Editor| -> usize {
+            let of = |h: &Headline| h.text.len() + h.note.as_ref().map_or(0, Vec::len);
+            ed.headlines().iter().map(of).sum()
+        };
+
+        for in_note in [false, true] {
+            // The cursor inside a headline's text, or inside a line of a note.
+            let fresh = || {
+                let mut ed = Editor::from_otl(&bytes).unwrap();
+                keys(&mut ed, "down right");
+                if in_note {
+                    keys(&mut ed, "f9 text:one enter text:two left");
+                }
+                ed
+            };
+            let listed: BTreeSet<String> = fresh()
+                .key_list()
+                .iter()
+                .flat_map(|group| group.commands)
+                .flat_map(|(keys, _)| keys.split(", "))
+                .map(String::from)
+                .collect();
+
+            let mut commands = BTreeSet::new();
+            for name in &all {
+                let key = Key::parse(name).unwrap();
+                let mut ed = fresh();
+                let before = size(&ed);
+                let plain = !key.ctrl && !key.alt && !key.shift;
+                let character = plain && matches!(key.base, Base::Char(_) | Base::Keypad(_));
+                match ed.key(key) {
+                    Outcome::Unknown(_) => {}
+                    Outcome::Prefix => {
+                        for second in &seconds {
+                            let mut ed = fresh();
+                            ed.key(key);
+                            if !matches!(ed.key(Key::parse(second).unwrap()), Outcome::Unknown(_)) {
+                                commands.insert(format!("{name} {second}"));
+                            }
+                        }
+                    }
+                    // A character that was typed is no command.
+                    _ if character && size(&ed) == before + 1 => {}
+                    _ => {
+                        commands.insert(name.clone());
+                    }
+                }
+            }
+            // Not in the list: in a note, the key that opened it, which does
+            // nothing there.
+            if in_note {
+                commands.remove("F9");
+            }
+            let place = if in_note {
+                "in a note"
+            } else {
+                "in the outline"
+            };
+            let missing: Vec<_> = commands.difference(&listed).collect();
+            let wrong: Vec<_> = listed.difference(&commands).collect();
+            assert!(
+                missing.is_empty(),
+                "{place}, commands not in the list: {missing:?}"
+            );
+            assert!(
+                wrong.is_empty(),
+                "{place}, listed but no command: {wrong:?}"
+            );
+        }
     }
 
     /// The keys otled adds for a keyboard without a keypad do what the keypad's do.

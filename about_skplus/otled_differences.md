@@ -137,6 +137,10 @@ counts these as changes too, though they change nothing:
   file's name, the dot for a changed outline, Insert unless typing overwrites,
   and at the right "Line n Level n". Between them is what otled has to say or
   ask. In a narrow window the name gives way to that, then the line and level.
+- While the list of keys is in the outline's place (`f1`), the status line
+  holds only the dot and what the list is, with its keys: the file's name (or
+  the note's headline), Insert, and the line with its level or column say
+  nothing about a list, and are left out.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
   its question before it deletes hidden headlines) is on the status line,
   with the cursor after it. As in SKPlus, the next key only takes a "Cannot"
@@ -171,8 +175,15 @@ counts these as changes too, though they change nothing:
   wide as it is tall; today's fonts draw `►` as a flat arrowhead, and `▶`
   as the triangle. The same character in a headline's text stays `►`.
 - *Headline Indentation* is the option `--indent N`, not a menu entry.
-- Where otled shows a key on the status line, a function key has a
-  capital: `F2`, `F9`. This document, the recordings and
+- `f1` shows a list of otled's keys in the outline's place, each under the
+  handbook's name for its command: the outline's keys, or a note's while a
+  note is open. Any key takes the list away and does nothing else; a list
+  too long for the window has pages, which `pgdn` and `pgup` turn. SKPlus's
+  `f1` opens its on-line help, from the file `SKPLUS.HLP`, which otled does
+  not read. For a note's commands the names are otled's: the handbook's
+  chapter on the Notepad is not in `cmds_key_mappings.md`.
+- Where otled shows a key, in the list of keys and on the status line, a
+  function key has a capital: `F2`, `F9`. This document, the recordings and
   the tools write `f2`, and otled reads both.
 
 ## Not built
@@ -185,7 +196,7 @@ and goes from note to note.
 
 Still left out: blocks, search, Insert File, Write, Print, numbering, line
 drawing, date and time, several outlines at once, Browse mode, the menus and
-the help. In a note also the
+SKPlus's own help. In a note also the
 Notepad's other commands: its blocks and search, reformatting a paragraph,
 and its margin, indent and tab settings (the margin is 65 and "Indent" is on,
 as SKPlus is installed). A key for one of these says so on the status line.

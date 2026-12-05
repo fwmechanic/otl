@@ -34,6 +34,16 @@ pub enum Base {
     F(u8),
 }
 
+/// A group of commands in the list of keys that `f1` shows: its title, and each
+/// command's keys and name. Keys are written as everywhere here, with ", "
+/// between keys that do the same thing and a space before a command's second
+/// key: "pgup, c-r", "c-q r".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyGroup {
+    pub title: &'static str,
+    pub commands: &'static [(&'static str, &'static str)],
+}
+
 /// One press: a key and the modifiers held with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
