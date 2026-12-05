@@ -562,11 +562,12 @@ promotes, demotes and moves them. It opens a headline's note, where the keys
 that move, type and delete in a headline do the same across the note's lines,
 and goes from note to note. It marks a block of headlines, shows and hides
 it, goes to its ends, and copies, transfers and deletes it. It finds and
-replaces text in headlines and in notes, with SKPlus's options but one.
+replaces text in headlines and in notes, with five of SKPlus's eight Search
+Options, and types the time and date.
 
 Still left out: *Block Sort*, a copy of the block of another outline,
 the search for words that sound alike, Insert File, Write, Print, numbering, line
-drawing, date and time, several outlines at once, Browse mode, the menus and
+drawing, several outlines at once, Browse mode, the menus and
 SKPlus's own help. In a note also the
 Notepad's other commands: its blocks, its own search (the outline's goes
 through the notes; see "Searching"), reformatting a paragraph,

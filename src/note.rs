@@ -1233,7 +1233,6 @@ impl Note {
     }
 }
 
-/// Where `what` starts in `text`, if it is there.
 /// The lines of a note as the file holds it, as `Note::open` takes them.
 pub(crate) fn lines_of(text: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
@@ -1246,6 +1245,7 @@ pub(crate) fn lines_of(text: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
+/// Where `what` starts in `text`, if it is there.
 fn find(text: &[u8], what: &[u8]) -> Option<usize> {
     text.windows(what.len()).position(|w| w == what)
 }

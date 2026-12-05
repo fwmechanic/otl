@@ -2672,8 +2672,6 @@ mod tests {
         assert_eq!(opened.borrow().len(), 4);
     }
 
-    /// A file on this computer is a link too, by its `file://` address or by
-    /// its path. Whether it is there is looked at when it is opened.
     /// `c-d` types the time and date as k_edit does, by this machine's clock:
     /// into a headline, into a note, and with `c-q u` as a new headline at the
     /// outline's end.
@@ -2944,6 +2942,8 @@ mod tests {
         assert!(old.leaving);
     }
 
+    /// A file on this computer is a link too, by its `file://` address or by
+    /// its path. Whether it is there is looked at when it is opened.
     #[test]
     fn a_u_opens_a_file_or_says_that_there_is_none() {
         let (mut app, scratch) = app("file-open");
