@@ -1,0 +1,6 @@
+c-q
+f
+text:05
+enter
+c-l
+c-l

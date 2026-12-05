@@ -1,0 +1,7 @@
+c-q
+f
+text:applx
+bksp
+text:e
+enter
+c-l

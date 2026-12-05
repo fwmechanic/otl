@@ -837,6 +837,228 @@ headlines that follow in the family are left out: a copy lacks them
 (`block-copy-leaves-out`), and a transfer deletes them from their old place
 without putting them in the new one (`block-transfer-loses`).
 
+## Searching
+
+*Search Find* (`c-q f`), *Search Again* (`c-l`), *Search Replace* (`c-q a`)
+and *Search Options* (`c-q o`). Most of the cases are on the outline `search`
+of `tools/skplus-cases.py`: the word "apple" at the start of the first
+headline, with a capital in the second, twice in the third (once inside
+"pineapple"), under a closed headline, in a note, in capitals, and in the
+last headline but one.
+
+### The boxes that ask for a text
+
+- `c-q f` opens a box "Find" with a field for the text. `enter` searches.
+  `esc` closes the box and nothing has happened: what was typed is forgotten,
+  and *Search Again* still repeats the search before it (`search-find-esc`,
+  `search-find-esc-keeps-last`). `bksp` deletes the last character
+  (`search-find-bksp`).
+- The field holds the text of the last search, whether a *Search Find* or a
+  *Search Replace* gave it, and `enter` takes it as it is
+  (`search-find-remembered`, `replace-then-find`). The first character typed
+  takes that text's place (`search-find-other-text`).
+- `enter` in an empty field does nothing (`search-find-empty`).
+- `c-u` does nothing in these boxes, and `c-p a`, which the handbook gives as
+  another way to type the wildcard, did not make one (runs with
+  `tools/skplus-run.sh`).
+- `c-q a` opens a box "Search and Replace" with two fields, "Search for :"
+  and "Replace with:". `enter` in the first goes on to the second, `enter`
+  in the second starts the command. The first holds the text of the last
+  search (`replace-after-find`). An empty second field is a replacement by
+  nothing (`replace-delete`).
+- Once a *Search Replace* has been given, both fields hold its texts, and
+  `enter` in the first starts the command at once: the second is not asked
+  for (`replace-remembered`, where the second `enter` answered the first
+  question with No and the `y` was typed into the headline).
+- In an outline without headlines the boxes open and take their keys, and
+  then nothing happens and nothing is said (`search-no-headlines`,
+  `replace-no-headlines`). In a new outline, with its one headline without
+  text, a search is a search that finds nothing (`search-new-outline`).
+
+### What Search Find finds
+
+- The search goes through the texts of the headlines, from the cursor toward
+  the outline's end, and stops there: it never goes backward and never
+  starts over at the top (`search-before-cursor`, `search-from-last`,
+  `search-again-not-found`, `search-on-top-row`).
+- The cursor's own place is searched: a text that starts right at the cursor
+  is found there (`search-find`, `search-at-cursor`). One that starts before
+  the cursor is not, though the cursor is inside it
+  (`search-from-inside-match`).
+- A text inside a longer word is found, and a second one in the same
+  headline is the next place (`search-again-in-word`,
+  `search-again-same-headline`).
+- Headlines that do not show are passed over, and notes are never searched
+  (`search-again-skips-hidden`, `search-from-closed`, `search-again-last`).
+- Capitals and small letters count as the same (`search-again`,
+  `search-upper`).
+- A `?` in the text stands for any one character, a space too; it does not
+  stand for none (`search-wildcard`, `search-wildcard-space`,
+  `search-wildcard-end`).
+- Found: the cursor goes to the first character of the text in the headline.
+  The window follows as for *Go to Previous Position* (`search-far`,
+  `search-far-last`, `search-far-in-window`, `search-far-last-row`,
+  `search-far-below`, `search-far-again`), and sideways
+  as far as it takes for the cursor to show (`search-wide`,
+  `search-wide-last`, `search-wide-again`, `search-wide-next-headline`).
+  Nothing has changed: no dot.
+- Not found: a box "Search string not found", and the cursor stays
+  (`search-not-found`). The next key takes the box away and does nothing
+  else (`search-not-found-typed`, `search-not-found-down`).
+- *Search Find* leaves the previous position as it was, found or not
+  (`search-previous-find`, `search-previous-first`,
+  `search-previous-not-found`).
+
+### The place found last
+
+SKPlus keeps the place where the last *Search Find* or *Search Again* found
+its text: the headline and the column.
+
+- A search that starts with the cursor exactly there starts one character
+  further on, whatever it searches for. So a second *Search Find* for the
+  same text finds the next place (`search-find-twice`), and one for another
+  text misses a match right at the cursor (`search-find-other-text`: "a"
+  after "apple" was found at the first headline's start is found in the
+  second headline).
+- Moving away and back changes nothing (`search-moved-and-back`,
+  `search-moved-down-and-back`).
+- Anywhere else a match at the cursor is found, as said above: on another
+  headline where the text also starts at the cursor
+  (`search-moved-to-a-match`, `search-moved-to-a-match-again`), and in the
+  same headline once a typed character has moved the cursor
+  (`search-after-typing`).
+- A search that finds nothing forgets the place: after the box, *Search
+  Again* finds the text the cursor is still on, and the one after that finds
+  nothing again (`search-again-after-not-found`,
+  `search-again-after-not-found-twice`).
+- A *Search Replace* does not keep its places this way
+  (`replace-local-no-again`: after No, *Search Again* asks at the same place
+  again). But it honors the place a *Search Find* left
+  (`replace-after-find`: started at the top, where "apple" had just been
+  found, it asked at the second headline).
+
+### Search Again
+
+- `c-l` repeats the last *Search Find* or *Search Replace* (`search-again`,
+  `search-not-found-again`, `replace-local-again`,
+  `replace-local-again-yes`, `replace-no-again`, `replace-no-ask-again`),
+  with the options as they are now, not as they were
+  (`search-again-new-options`). Before the first search it does nothing
+  (`search-again-first`).
+- When it repeats a *Search Find*, it first sets the previous position to
+  the cursor's headline, and does so even if it then finds nothing
+  (`search-previous`, `search-previous-same-headline`,
+  `search-previous-again-not-found`).
+
+### Search Options
+
+- `c-q o` opens a menu of eight rows. With SKPlus as installed they read:
+  Ignore Case YES, Global Search YES, Ask Before Replace YES, Whole Words
+  Only NO, Sound alike Words NO, Open Headlines NO, Marked Headlines NO,
+  Number of Times 1.
+- The cursor starts on the first row. `down` and `up` move it, from the last
+  row to the first and back (`search-options-wrap`, `search-options-up`).
+  `enter` turns the row's YES into NO or its NO into YES, and the cursor
+  stays on the row. `esc` closes the menu. What was set stays set
+  (`search-options-twice`).
+- On *Number of Times* the number is typed, and `enter` takes it (the cases
+  with `text:2`, `text:3` and `text:9`). In runs with `tools/skplus-run.sh`
+  that `enter` also put the cursor back on the first row, the field took
+  three digits and no more, and after a 0 a *Search Replace* worked on one
+  place.
+- The menu opens in an outline without headlines too
+  (`search-options-no-headlines`).
+
+What each does:
+
+- *Ignore Case* NO: a text is found only as it was typed (`search-case`,
+  `search-case-capital`, `replace-case`).
+- *Whole Words Only* YES: a place counts only if no letter and no digit is
+  right before it or right behind it. Every other character parts words,
+  `_` too (`search-whole`, `search-whole-b`, `search-whole-c`,
+  `search-whole-d`, `search-whole-i`, `search-whole-j`, `search-whole-k`,
+  `search-whole-s`, `search-whole-x`, `search-whole-two`,
+  `search-whole-with-separator`, `replace-whole`; not found:
+  `search-whole-t`, `search-whole-u`, `search-whole-digit`,
+  `search-whole-start`). But a place that ends where the headline's text
+  ends counts whatever is before it: "pple" is found at the end of
+  "pineapple and apple", and "v" at the end of "2v" (`search-whole-end`,
+  `search-whole-v`).
+- *Open Headlines* YES: headlines that do not show are searched too, and
+  when the cursor goes to one, the closed headlines over it are opened. That
+  is no change: no dot (`search-open`, `search-open-on`,
+  `search-open-nothing-hidden`).
+- *Marked Headlines* YES: only the headlines of the marked block are
+  searched, and only while the block shows (`search-marked`,
+  `search-marked-again`, `search-marked-none`, `search-marked-not-shown`,
+  `replace-marked`).
+- *Global Search*, *Ask Before Replace* and *Number of Times* are for
+  *Search Replace*, below. *Search Find* finds one place whatever the number
+  is, and starts at the cursor whatever *Global Search* says
+  (`search-times`).
+- *Sound alike Words* YES finds words that sound like the text: in runs with
+  `tools/skplus-run.sh`, "aple" found "apple" and "bananna" found "banana".
+  No case records it.
+
+### Search Replace
+
+- With *Global Search* YES the cursor goes to the outline's first headline,
+  and the search starts there (`replace-global-from-middle`); it goes there
+  even if nothing is found (`replace-not-found-from-middle`). With NO the
+  search starts at the cursor (`replace-local`).
+- The command works on as many places as *Number of Times* says, one as
+  installed.
+- With *Ask Before Replace* YES the cursor goes to each place, which opens
+  the closed headlines over it if *Open Headlines* is YES
+  (`replace-open-ask`), and a box asks "Replace (Y/N)?" with an N behind the
+  question (`replace-ask`). `y` or `Y` replaces, and the cursor is behind
+  the replacement (`replace-yes`, `replace-capital-y`, `replace-longer`,
+  `replace-open-ask-yes`). `n` or `enter` does not, and the cursor is on the
+  place's first character (`replace-no`, `replace-enter`,
+  `replace-open-ask-no`). `esc` ends the command with the cursor on the
+  place (`replace-esc`, `replace-times-yes-esc`). So does `c-u`, with a box
+  "*** INTERRUPTED" that the next key takes away, doing nothing else
+  (`replace-interrupt`, `replace-interrupt-key`,
+  `replace-interrupt-second`). No other key does anything
+  (`replace-other-keys`), `a` and `q` among them (`replace-ask-a`,
+  `replace-ask-q`). A key after the answer is a key in the outline
+  (`replace-yes-over`).
+- A place answered with No counts as one of the number (`replace-times`,
+  `replace-times-yes-yes`, `replace-times-no`, `replace-times-no-yes`).
+- With *Ask Before Replace* NO it replaces without moving the cursor and
+  without opening a headline: a hidden headline's text is replaced where it
+  is (`replace-all-open`). When the number is reached, the cursor goes
+  behind the last replacement (`replace-no-ask`, `replace-times-no-ask`,
+  `replace-times-from-middle`, `replace-local-exact`).
+- When there are no more places before the number is reached, the cursor
+  stays where it is: not asked, that is where the search started
+  (`replace-all`, `replace-all-from-middle`, `replace-all-local`,
+  `replace-marked`); asked, at the last place (`replace-all-ask`,
+  `replace-all-ask-no`). With *Global Search* NO the box "Search string not
+  found" comes then in any case (`replace-all-local`,
+  `replace-local-not-found`); with YES only if there was no place at all
+  (`replace-not-found`). In `replace-all-local` the box is up over rows that
+  still show the old text; they are drawn anew once it is gone
+  (`replace-all-local-box-gone`).
+- The replacement goes in as it was typed: a `?` in it is a question mark
+  (`replace-wildcard`), and its capitals are kept whatever the replaced text
+  had (`replace-case`, `replace-all`). What was put in is not searched again
+  by the same command (`replace-same`); a *Search Again* is a new one, and
+  finds it (`replace-no-ask-again`).
+- A replacement that leaves a space at the headline's end loses the space,
+  as after any change, and the cursor is where the replacement ended
+  (`replace-delete-at-end`).
+- *Delete Undo Headline* does not take a replacement back (`replace-undo`).
+- A replacement is a change of the outline, with its dot, also when the text
+  put in is the text that was there (`replace-by-the-same`).
+- The previous position stays as it was (`replace-global-previous`,
+  `replace-local-previous`).
+- A replacement can make a headline longer than typing at its end can: 255
+  characters. What does not fit is cut off at the headline's end, and the
+  command goes on (`replace-too-long`: nine times one character more in a
+  headline of 252, which is 255 long afterward; `replace-too-long-full`: one
+  more in a headline of 254). See "The most a headline holds".
+
 ## Boxes over the window
 
 - A command that cannot be done where the cursor is says so in a box over the
@@ -848,6 +1070,9 @@ without putting them in the new one (`block-transfer-loses`).
   outliner open).
 - The question "Delete hidden headlines (Y/N)?" is in such a box, which stays
   until Y or N.
+- So are "Search string not found", which the next key takes away like a
+  "Cannot" box, and the question "Replace (Y/N)?" of *Search Replace*; see
+  "Searching".
 - `f2` is a key like any other here. The recorder presses it twice, so that a
   case that ends with a "Cannot" box has the outline as it is in its
   `out.OTL`; a case that ends with the question has the file as it was given.

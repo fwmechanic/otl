@@ -1,0 +1,11 @@
+c-q
+o
+enter
+esc
+c-q
+a
+text:Apple
+enter
+text:Pear
+enter
+y

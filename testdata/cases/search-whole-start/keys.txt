@@ -1,0 +1,11 @@
+c-q
+o
+down
+down
+down
+enter
+esc
+c-q
+f
+text:pine
+enter

@@ -57,6 +57,13 @@ pub(crate) enum Step {
     Paste,
     /// `a-u`: open a URL of the note.
     Url,
+    /// `c-q f`, `c-q a` and `c-l`: the outline's *Search Find*, *Search
+    /// Replace* and *Search Again*, which start at the note's cursor; and
+    /// `c-q o`, its *Search Options*.
+    Find,
+    Replace,
+    Again,
+    Options,
     /// `a-bksp` with no change to take back, `as-bksp` with none to put back.
     NothingToUndo,
     NothingToRedo,
@@ -115,6 +122,15 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-q l", "Delete Undo Line"),
             ("a-bksp", "Undo last change to the note"),
             ("as-bksp", "Redo it"),
+        ],
+    },
+    KeyGroup {
+        title: "Searching",
+        commands: &[
+            ("c-q f", "Search Find"),
+            ("c-q a", "Search Replace"),
+            ("c-l", "Search Again"),
+            ("c-q o", "Search Options"),
         ],
     },
     KeyGroup {
@@ -292,6 +308,51 @@ impl Note {
         note
     }
 
+    /// The cursor's line and its place in it, for a search to start at. A
+    /// cursor beyond the line's end is at its end.
+    pub(crate) fn place(&self) -> (usize, usize) {
+        (self.row, self.col.min(self.lines[self.row].len()))
+    }
+
+    /// The cursor goes to a place that a search found, and the window follows.
+    pub(crate) fn go_to(&mut self, row: usize, col: usize) {
+        self.edited = false;
+        self.history.typing = None;
+        self.row = row.min(self.lines.len() - 1);
+        self.col = col.min(MAX_LINE_CHARS);
+        self.follow();
+        self.keep_line();
+    }
+
+    /// *Search Replace* in a note: `with` takes the place of the `len`
+    /// characters at `col` of line `row`, and the cursor goes behind it. The
+    /// line is not cut at the margin. If the line or the note comes out longer
+    /// than it can be, nothing is replaced. The note's undo takes it back.
+    pub(crate) fn replace(&mut self, row: usize, col: usize, len: usize, with: &[u8]) -> Step {
+        self.edited = false;
+        self.history.typing = None;
+        if self
+            .lines
+            .get(row)
+            .is_none_or(|line| line.len() < col + len)
+        {
+            return Step::Done;
+        }
+        self.change(|note| {
+            note.lines[row].splice(col..col + len, with.iter().copied());
+            (note.row, note.col) = (row, col + with.len());
+        })
+    }
+
+    /// The columns of the window's row that show `cols` of line `row`: where
+    /// the text is that *Search Replace* asks about.
+    pub fn window_cells(&self, row: usize, cols: Range<usize>) -> Option<(usize, Range<usize>)> {
+        let at = row.checked_sub(self.top).filter(|&at| at < self.rows)?;
+        let shown = |col: usize| col.saturating_sub(self.left).min(self.cols);
+        let cells = shown(cols.start)..shown(cols.end);
+        (!cells.is_empty()).then_some((at, cells))
+    }
+
     /// The note as the file holds it, the lines parted by CR LF. A note without
     /// any text is no note: SKPlus takes the headline's mark away when its window
     /// closes.
@@ -443,6 +504,9 @@ impl Note {
                     (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
                     (Base::Char('q'), 'l') => RestoreLine,
+                    (Base::Char('q'), 'f') => return Step::Find,
+                    (Base::Char('q'), 'a') => return Step::Replace,
+                    (Base::Char('q'), 'o') => return Step::Options,
                     (Base::Char('q'), 'w') => return Step::PreviousNote,
                     (Base::Char('q'), 'z') => return Step::NextNote,
                     _ => return Step::Unknown(key),
@@ -491,6 +555,9 @@ impl Note {
                 Base::Char('c') if ctrl => return Step::Copy,
                 Base::Char('v') if ctrl => return Step::Paste,
                 Base::Char('u') if alt => return Step::Url,
+                // SKPlus's Notepad has a search of its own; here the outline's
+                // goes through the notes.
+                Base::Char('l') if ctrl => return Step::Again,
                 // Nor these two: its undo is *Delete Undo Line* alone.
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),

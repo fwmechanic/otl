@@ -1,0 +1,6 @@
+c-q
+a
+text:apple
+enter
+enter
+y

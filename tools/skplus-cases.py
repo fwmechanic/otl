@@ -265,6 +265,21 @@ OUTLINES = {
         rec(b"date", 0),
         rec(b"after", -1),
     ),
+    # For Search: one word in several headlines, as it stands, with a capital, in
+    # capitals and inside other words, twice in one headline, under a closed
+    # headline and in a note, and none after the last.
+    "search": outline(
+        rec(b"apple pie", 1, CURSOR),
+        rec(b"an Apple a day", 1),
+        rec(b"pineapple and apple", 0),
+        rec(b"closed fruit", 0, word=CLOSED),
+        rec(b"hidden apple", 1),
+        rec(b"noted", -1, note=b"an apple in a note\r\nsecond apple line"),
+        rec(b"APPLE upper", 0),
+        rec(b"banana", -1),
+        rec(b"last apple", 0),
+        rec(b"plum", 0),
+    ),
     # For moving and editing inside a headline: the handbook's word separators,
     # and headlines of different lengths on different levels.
     "edit": outline(
@@ -437,6 +452,27 @@ PREVIOUS = "down down down down c-pgdn c-q p"
 # In the note of "note-long": to its end and back, then two lines down. The cursor
 # is then at the start of the third line and the previous position is the note's end.
 NOTE_PREVIOUS = "f9 c-pgdn c-q p down down"
+
+# The rows of the Search Options menu (`c-q o`) that have YES or NO, from the top.
+O_CASE, O_GLOBAL, O_ASK, O_WHOLE, O_SOUND, O_OPEN, O_MARKED = range(7)
+
+
+def options(*toggle, times=None):
+    """The keys that turn the YES or NO of these rows of Search Options over, and
+    set its last row, Number of Times: `down` to each row, `enter` there; the
+    number is typed on its row."""
+    keys, at = ["c-q", "o"], 0
+    for row in sorted(toggle):
+        keys += ["down"] * (row - at) + ["enter"]
+        at = row
+    if times is not None:
+        keys += ["down"] * (7 - at) + [f"text:{times}", "enter"]
+    return " ".join(keys + ["esc"])
+
+
+# In "search": find "apple", and replace it by "pear".
+FIND = "c-q f text:apple enter"
+REPLACE = "c-q a text:apple enter text:pear enter"
 
 RECORDED = {
     # after a load
@@ -1221,6 +1257,155 @@ RECORDED = {
     "block-delete-far-below": ("tall", "c-pgdn f7 up f8 c-pgup c-k y"),
     "block-delete-in-window": ("tall", rep("down", 50) + " f7 down f8 up up up c-k y"),
     "block-delete-window-top": ("tall", rep("down", 50) + " c-home f7 down f8 c-end c-k y"),
+    # Search Find and Search Again
+    "search-find": ("search", FIND),
+    "search-again": ("search", FIND + " c-l"),
+    "search-again-in-word": ("search", FIND + " c-l c-l"),
+    "search-again-same-headline": ("search", FIND + " " + rep("c-l", 3)),
+    "search-again-skips-hidden": ("search", FIND + " " + rep("c-l", 4)),
+    "search-again-last": ("search", FIND + " " + rep("c-l", 5)),
+    "search-again-not-found": ("search", FIND + " " + rep("c-l", 6)),
+    "search-again-after-not-found": ("search", FIND + " " + rep("c-l", 6) + " esc c-l"),
+    "search-again-after-not-found-twice": ("search", FIND + " " + rep("c-l", 6) + " esc c-l c-l"),
+    "search-not-found": ("search", "c-q f text:zebra enter"),
+    "search-not-found-typed": ("search", "c-q f text:zebra enter x"),
+    "search-not-found-down": ("search", "c-q f text:zebra enter down"),
+    "search-not-found-again": ("search", "c-q f text:zebra enter esc c-l"),
+    "search-from-inside-match": ("search", "right right " + FIND),
+    "search-at-cursor": ("search", "right c-q f text:pple enter"),
+    "search-before-cursor": ("search", "end c-q f text:pie enter"),
+    "search-from-closed": ("search", "down down down " + FIND),
+    "search-from-last": ("search", "c-pgdn home " + FIND),
+    "search-find-twice": ("search", FIND + " " + FIND),
+    "search-find-remembered": ("search", FIND + " c-q f enter"),
+    "search-find-other-text": ("search", FIND + " c-q f text:a enter"),
+    "search-find-empty": ("search", "c-q f enter"),
+    "search-find-esc": ("search", "right c-q f text:apple esc c-l"),
+    "search-find-esc-keeps-last": ("search", FIND + " c-q f text:zebra esc c-l"),
+    "search-find-bksp": ("search", "c-q f text:applx bksp text:e enter c-l"),
+    "search-again-first": ("search", "c-l"),
+    "search-moved-and-back": ("search", FIND + " right left c-l"),
+    "search-moved-down-and-back": ("search", FIND + " down up c-l"),
+    "search-moved-to-a-match": ("search", FIND + " " + down(5) + " c-l"),
+    "search-moved-to-a-match-again": ("search", FIND + " " + down(5) + " c-l c-l"),
+    "search-after-typing": ("search", FIND + " text:x c-l"),
+    "search-wildcard": ("search", "c-q f text:a?ple enter c-l"),
+    "search-wildcard-space": ("search", "c-q f text:e?p enter"),
+    "search-wildcard-end": ("search", "c-q f text:pie? enter"),
+    "search-upper": ("search", "c-q f text:APPLE enter c-l"),
+    "search-previous": ("search", FIND + " c-l c-l c-q p"),
+    "search-previous-same-headline": ("search", FIND + " c-l c-l c-l c-q p"),
+    "search-previous-not-found": ("search", FIND + " c-l c-l c-q f text:zebra enter esc c-q p"),
+    "search-previous-first": ("search", "down down " + FIND + " c-q p"),
+    "search-previous-find": ("search", "down down down " + FIND + " c-q p"),
+    "search-previous-again-not-found": ("search", FIND + " " + rep("c-l", 6) + " esc c-q p"),
+    "search-far": ("tall", "c-q f text:050 enter"),
+    "search-far-last": ("tall", "c-q f text:100 enter"),
+    "search-far-in-window": ("tall", "c-q f text:040 enter"),
+    "search-far-last-row": ("tall", "c-q f text:045 enter"),
+    "search-far-below": ("tall", "c-q f text:046 enter"),
+    "search-far-again": ("tall", "c-q f text:05 enter c-l c-l"),
+    "search-new-outline": ("new", "c-q f text:x enter"),
+    "search-no-headlines": ("empty", "c-q f text:x enter"),
+    "replace-no-headlines": ("empty", "c-q a text:x enter text:y enter"),
+    "search-options-no-headlines": ("empty", "c-q o enter esc"),
+    "search-on-top-row": ("tall", "c-q f text:050 enter c-z c-q f text:50 enter"),
+    "search-wide": ("long", "c-q f text:word20 enter"),
+    "search-wide-last": ("long", "c-q f text:word30 enter"),
+    "search-wide-again": ("long", "c-q f text:word enter " + rep("c-l", 12)),
+    "search-wide-next-headline": ("long", "c-q f text:word30 enter c-q f text:after enter"),
+    # Search Options
+    "search-case": ("search", options(O_CASE) + " " + FIND + " c-l"),
+    "search-case-capital": ("search", options(O_CASE) + " c-q f text:Apple enter"),
+    "search-again-new-options": ("search", FIND + " " + options(O_CASE) + " c-l"),
+    "search-options-twice": ("search", options(O_CASE) + " " + options(O_CASE) + " " + FIND + " c-l"),
+    "search-whole": ("search", options(O_WHOLE) + " " + FIND + " c-l c-l"),
+    "search-whole-b": ("seps", options(O_WHOLE) + " c-q f text:b enter"),
+    "search-whole-d": ("seps", options(O_WHOLE) + " c-q f text:d enter"),
+    "search-whole-s": ("seps", options(O_WHOLE) + " c-q f text:s enter"),
+    "search-whole-t": ("seps", options(O_WHOLE) + " c-q f text:t enter"),
+    "search-whole-u": ("seps", options(O_WHOLE) + " c-q f text:u enter"),
+    "search-whole-v": ("seps", options(O_WHOLE) + " c-q f text:v enter"),
+    "search-whole-digit": ("seps", options(O_WHOLE) + " c-q f text:1 enter"),
+    "search-whole-two": ("seps", options(O_WHOLE) + " c-q f text:2v enter"),
+    "search-whole-x": ("edit", options(O_WHOLE) + " c-q f text:x enter"),
+    "search-whole-c": ("edit", options(O_WHOLE) + " c-q f text:c enter"),
+    "search-whole-i": ("edit", options(O_WHOLE) + " c-q f text:i enter"),
+    "search-whole-j": ("edit", options(O_WHOLE) + " c-q f text:j enter"),
+    "search-whole-k": ("edit", options(O_WHOLE) + " c-q f text:k enter"),
+    "search-whole-with-separator": ("edit", options(O_WHOLE) + " c-q f text:beta, enter"),
+    "search-whole-end": ("search", options(O_WHOLE) + " c-q f text:pple enter"),
+    "search-whole-start": ("search", options(O_WHOLE) + " c-q f text:pine enter"),
+    "search-options-wrap": ("search", "c-q o " + rep("down", 8) + " enter esc " + FIND + " c-l"),
+    "search-options-up": ("search", "c-q o up up enter esc " + FIND),
+    "search-open": ("search", options(O_OPEN) + " " + FIND + " " + rep("c-l", 4)),
+    "search-open-on": ("search", options(O_OPEN) + " " + FIND + " " + rep("c-l", 5)),
+    "search-open-nothing-hidden": ("search", options(O_OPEN) + " " + FIND),
+    "search-marked-none": ("search", options(O_MARKED) + " " + FIND),
+    "search-marked": ("search", down(5) + " c-k l c-pgup " + options(O_MARKED) + " " + FIND),
+    "search-marked-again": ("search", down(5) + " c-k l c-pgup " + options(O_MARKED) + " " + FIND + " c-l"),
+    "search-marked-not-shown": ("search", down(5) + " c-k l c-k h c-pgup " + options(O_MARKED) + " " + FIND),
+    "search-times": ("search", down(3) + " " + options(times=2) + " " + FIND),
+    # Search Replace
+    "replace-ask": ("search", REPLACE),
+    "replace-yes": ("search", REPLACE + " y"),
+    "replace-yes-over": ("search", REPLACE + " y y"),
+    "replace-capital-y": ("search", REPLACE + " text:Y"),
+    "replace-no": ("search", REPLACE + " n"),
+    "replace-no-again": ("search", REPLACE + " n c-l"),
+    "replace-esc": ("search", REPLACE + " esc"),
+    "replace-interrupt": ("search", REPLACE + " c-u"),
+    "replace-interrupt-key": ("search", REPLACE + " c-u down"),
+    "replace-interrupt-second": ("search", options(times=3) + " " + REPLACE + " y c-u x"),
+    "replace-enter": ("search", REPLACE + " enter"),
+    "replace-after-find": ("search", FIND + " c-q a enter text:pear enter y"),
+    "replace-remembered": ("search", REPLACE + " y c-q a enter enter y"),
+    "replace-all-ask-no": ("search", options(times=9) + " " + REPLACE + " " + rep("n", 6)),
+    "replace-other-keys": ("search", REPLACE + " x down y"),
+    "replace-ask-a": ("search", REPLACE + " a"),
+    "replace-ask-q": ("search", REPLACE + " q"),
+    "replace-delete": ("search", "c-q a text:apple enter enter y"),
+    "replace-delete-at-end": ("search", "c-q a text:pie enter enter y"),
+    "replace-by-the-same": ("search", "c-q a text:apple enter text:apple enter y"),
+    "replace-undo": ("search", REPLACE + " y c-q l"),
+    "replace-longer": ("search", "c-q a text:apple enter text:banana enter y"),
+    "replace-global-from-middle": ("search", down(3) + " " + REPLACE + " y"),
+    "replace-global-previous": ("search", down(3) + " " + REPLACE + " y c-q p"),
+    "replace-not-found": ("search", "c-q a text:zebra enter text:x enter"),
+    "replace-not-found-from-middle": ("search", down(3) + " c-q a text:zebra enter text:x enter esc"),
+    "replace-then-find": ("search", REPLACE + " y c-q f enter"),
+    "replace-no-ask": ("search", options(O_ASK) + " " + REPLACE),
+    "replace-no-ask-again": ("search", options(O_ASK) + " c-q a text:a enter text:aa enter c-l"),
+    "replace-local": ("search", down(3) + " " + options(O_GLOBAL) + " " + REPLACE + " y"),
+    "replace-local-previous": ("search", down(3) + " " + options(O_GLOBAL) + " " + REPLACE + " y c-q p"),
+    "replace-local-again": ("search", options(O_GLOBAL) + " " + REPLACE + " y c-l"),
+    "replace-local-again-yes": ("search", options(O_GLOBAL) + " " + REPLACE + " y c-l y"),
+    "replace-local-no-again": ("search", options(O_GLOBAL) + " " + REPLACE + " n c-l"),
+    "replace-local-not-found": ("search", "c-pgdn " + options(O_GLOBAL) + " " + REPLACE),
+    "replace-times": ("search", options(times=2) + " " + REPLACE + " y"),
+    "replace-times-yes-yes": ("search", options(times=2) + " " + REPLACE + " y y"),
+    "replace-times-no": ("search", options(times=2) + " " + REPLACE + " n"),
+    "replace-times-no-yes": ("search", options(times=2) + " " + REPLACE + " n y"),
+    "replace-times-yes-esc": ("search", options(times=2) + " " + REPLACE + " y esc"),
+    "replace-times-no-ask": ("search", options(O_ASK, times=3) + " " + REPLACE),
+    "replace-times-from-middle": ("search", down(3) + " " + options(O_ASK, times=2) + " " + REPLACE),
+    "replace-all": ("search", options(O_ASK, times=9) + " " + REPLACE),
+    "replace-all-from-middle": ("search", down(3) + " " + options(O_ASK, times=9) + " " + REPLACE),
+    "replace-all-ask": ("search", options(times=9) + " " + REPLACE + " " + rep("y", 6)),
+    "replace-all-local": ("search", down(3) + " " + options(O_GLOBAL, O_ASK, times=9) + " " + REPLACE),
+    "replace-all-local-box-gone": ("search", down(3) + " " + options(O_GLOBAL, O_ASK, times=9) + " " + REPLACE + " esc"),
+    "replace-local-exact": ("search", down(3) + " " + options(O_GLOBAL, O_ASK, times=2) + " " + REPLACE),
+    "replace-all-open": ("search", options(O_ASK, O_OPEN, times=9) + " " + REPLACE),
+    "replace-open-ask": ("search", down(3) + " " + options(O_GLOBAL, O_OPEN) + " " + REPLACE),
+    "replace-open-ask-no": ("search", down(3) + " " + options(O_GLOBAL, O_OPEN) + " " + REPLACE + " n"),
+    "replace-open-ask-yes": ("search", down(3) + " " + options(O_GLOBAL, O_OPEN) + " " + REPLACE + " y"),
+    "replace-case": ("search", options(O_CASE) + " c-q a text:Apple enter text:Pear enter y"),
+    "replace-whole": ("search", options(O_ASK, O_WHOLE, times=9) + " " + REPLACE),
+    "replace-marked": ("search", down(5) + " c-k l c-pgup " + options(O_ASK, O_MARKED, times=9) + " " + REPLACE),
+    "replace-same": ("search", options(O_ASK, times=3) + " c-q a text:a enter text:aa enter"),
+    "replace-wildcard": ("search", options(O_ASK) + " c-q a text:a?ple enter text:x?y enter"),
+    "replace-too-long": ("limit", options(O_ASK, times=9) + " c-q a text:x enter text:xx enter"),
+    "replace-too-long-full": ("limit", "down " + options(O_GLOBAL) + " c-q a text:y enter text:yy enter y"),
 }
 
 # Cases that end with a note's window open (tools/skplus-record.sh -n).

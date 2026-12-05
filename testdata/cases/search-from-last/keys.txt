@@ -1,0 +1,6 @@
+c-pgdn
+home
+c-q
+f
+text:apple
+enter

@@ -1,0 +1,57 @@
+╔ C:\OUTLINE.OTL ═════════════════════════════════════════ Line    3 Level  3  ╗
+║                                                                              ║
+║                                                                              ║
+║ord09 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 wo║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+╚ ○1   Insert ════════════════════════════════════════════════════════ --:--xm ╝
+ F1 Help      F3 New File  F5 Zoom      F7 Begin Blk F9 Note       F11 Menu
+ F2 Save File F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
+ Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit
+cursor: row 3 col 77
+background: row 0 0000aa
+background: row 3 00aaaa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

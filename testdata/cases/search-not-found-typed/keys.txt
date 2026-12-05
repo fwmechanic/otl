@@ -1,0 +1,5 @@
+c-q
+f
+text:zebra
+enter
+x

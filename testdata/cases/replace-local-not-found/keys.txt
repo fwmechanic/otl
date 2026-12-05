@@ -1,0 +1,12 @@
+c-pgdn
+c-q
+o
+down
+enter
+esc
+c-q
+a
+text:apple
+enter
+text:pear
+enter

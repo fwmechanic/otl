@@ -1,0 +1,9 @@
+c-q
+a
+text:apple
+enter
+text:pear
+enter
+x
+down
+y

@@ -1,0 +1,10 @@
+c-q
+o
+up
+up
+enter
+esc
+c-q
+f
+text:apple
+enter

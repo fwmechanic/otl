@@ -1,0 +1,57 @@
+╔═════════════════════════╗─────────────────────────────── Line    1 Level  1  ┐
+║ Search█string█not█found█║                                                    │
+╚═════════════════════════╝                                                    │
+│     pineapple and apple                                                      │
+│   ► closed fruit                                                             │
+│    ≡noted                                                                    │
+│     APPLE upper                                                              │
+│   banana                                                                     │
+│   last apple                                                                 │
+│   plum                                                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└ ○1   Insert ─────────────────────────────────────────────────────────────────┘
+ F1 Help      F3           F5 Zoom      F7           F9            F11
+ F2           F4           F6 Switch    F8          F10            F12
+ Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit
+cursor: row 1 col 25
+background: row 0 0000aa
+background: row 1 00aaaa
+background: row 46 0000aa
+background: row 47 0000aa
+background: row 48 0000aa
+background: row 49 0000aa

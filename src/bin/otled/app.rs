@@ -5,7 +5,10 @@ use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
-use otl::outline::{screen_char, Editor, NotPasted, Outcome, Pasted, MARK_CLOSED, MARK_NOTE};
+use otl::outline::{
+    screen_char, Editor, NotPasted, Outcome, Pasted, Prompt, MARK_CLOSED, MARK_NOTE,
+};
+use otl::search;
 use otl::url::{self, is_url};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
@@ -47,6 +50,9 @@ fn kind(url: &str) -> &'static str {
 
 /// The mark of a note that holds a URL, drawn in the place of the note's mark.
 const LINK_AS_DRAWN: char = '↗';
+
+/// What the status line says while the Search Options are up.
+const OPTIONS_KEYS: &str = "Search Options: up, down; enter changes, esc goes back";
 
 /// What the status line says while the list of a note's URLs is up.
 const URL_LIST_KEYS: &str = "URLs: up, down; enter opens, c-c copies, esc goes back";
@@ -173,6 +179,10 @@ struct Look {
     rule: Style,
     /// A URL in an open note.
     link: Style,
+    /// The text that *Search Replace* asks about, on the cursor's headline,
+    /// and in a note, where there is no bar.
+    asked: Style,
+    asked_in_note: Style,
     /// The title of a group in the list of keys.
     title: Style,
 }
@@ -185,7 +195,11 @@ impl Look {
     /// one, so that the cursor's row is the strongest either way. For a terminal
     /// that has not told its colors the bar is reverse video, which reads in any
     /// colors, and a mark on it has no color of its own; the block is reverse
-    /// video too, dim where the terminal dims it, and the rules are dim.
+    /// video too, dim where the terminal dims it, and the rules are dim. The
+    /// text a *Search Replace* asks about is on the bar and has to stand out
+    /// from it: reverse video on the soft band, and where the bar is reverse
+    /// video itself, the terminal's own colors again, bold and underlined. In
+    /// a note it is reverse video either way.
     fn new(colors: Option<Colors>) -> Look {
         let mark = Style::new().fg(Color::Cyan);
         let reversed = Style::new().add_modifier(Modifier::REVERSED);
@@ -215,6 +229,11 @@ impl Look {
             refusal: Style::new().fg(Color::Red),
             rule,
             link: Style::new().add_modifier(Modifier::UNDERLINED),
+            asked: match colors {
+                Some(_) => reversed,
+                None => Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            },
+            asked_in_note: reversed,
             title: Style::new().add_modifier(Modifier::BOLD),
         }
     }
@@ -432,7 +451,7 @@ impl App {
         }
         self.message.clear();
         let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
-        if on_headline && is_url(text.trim()) {
+        if on_headline && self.ed.prompt().is_none() && is_url(text.trim()) {
             self.pasted_url = Some(text.trim().to_string());
             self.asking = Some(Asking::UrlIntoNote);
             return;
@@ -637,6 +656,15 @@ impl App {
             Outcome::NoSuchChar(c) => {
                 self.refuse(format!("An .OTL file cannot hold the character {c}"))
             }
+            Outcome::ReplaceFull => self.refuse("Not replaced: a headline holds 254 characters"),
+            Outcome::ReplaceLineFull => self.refuse(format!(
+                "Not replaced: a line of a note holds {MAX_LINE_CHARS} characters"
+            )),
+            Outcome::ReplaceNoteFull => {
+                self.refuse(format!("Not replaced: a note holds {MAX_NOTE_BYTES} bytes"))
+            }
+            Outcome::Replaced(1) => self.say("Replaced in 1 place"),
+            Outcome::Replaced(places) => self.say(format!("Replaced in {places} places")),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
         }
     }
@@ -747,19 +775,49 @@ impl App {
                 })));
             }
         }
-        let listed = self.help.is_some() || self.urls.is_some();
-        let note = self.ed.note().filter(|_| !listed);
-        if let Some(note) = note {
-            // A URL in the note is set off.
-            let links = note.window_links();
-            for (row, links) in note.window().into_iter().zip(links) {
-                let cells: Vec<char> = row.chars().take(width).collect();
-                lines.push(line_of(cells.into_iter().enumerate().map(|(col, c)| {
-                    let style = match links.iter().any(|link| link.contains(&col)) {
-                        true => look.link,
+        // And so do the Search Options, a menu as SKPlus has one: its rows,
+        // the cursor's under the bar.
+        let options = match self.ed.prompt().filter(|_| self.help.is_none()) {
+            Some(Prompt::Options { row }) => Some(*row),
+            _ => None,
+        };
+        if let Some(at) = options {
+            let first = (at + 2).saturating_sub(height);
+            chosen_row = Some(1 + at - first);
+            let rows = search::ROWS.iter().enumerate();
+            for (row, name) in rows.skip(first).take(height - 1) {
+                let value = self.ed.search_options().shown(row);
+                let cells: Vec<char> = format!("  {name:<22}{value}").chars().collect();
+                let end = if row == at { width } else { cells.len() };
+                lines.push(line_of((0..end.min(width)).map(|col| {
+                    let style = match row == at && col >= 1 {
+                        true => look.bar,
                         false => Style::new(),
                     };
-                    (c, style)
+                    (cells.get(col).copied().unwrap_or(' '), style)
+                })));
+            }
+        }
+        let listed = self.help.is_some() || self.urls.is_some() || options.is_some();
+        let note = self.ed.note().filter(|_| !listed);
+        if let Some(note) = note {
+            // A URL in the note is set off, and so is the text that a Search
+            // Replace asks about.
+            let links = note.window_links();
+            let asked = self.ed.note_asked();
+            let rows = note.window().into_iter().zip(links).enumerate();
+            for (at, (row, links)) in rows {
+                let asked = asked.as_ref().filter(|asked| asked.0 == at);
+                let cells: Vec<char> = row.chars().collect();
+                let end = asked.map_or(0, |asked| asked.1.end).max(cells.len());
+                lines.push(line_of((0..end.min(width)).map(|col| {
+                    let link = links.iter().any(|link| link.contains(&col));
+                    let style = match asked.is_some_and(|asked| asked.1.contains(&col)) {
+                        true => look.asked_in_note,
+                        false if link => look.link,
+                        false => Style::new(),
+                    };
+                    (cells.get(col).copied().unwrap_or(' '), style)
                 })));
             }
         }
@@ -782,7 +840,9 @@ impl App {
             lines.push(line_of((0..end).map(|col| {
                 let band = band.filter(|_| col >= row.bar_from);
                 let mark = row.marks.contains(&col);
+                let asked = row.asked.as_ref().is_some_and(|asked| asked.contains(&col));
                 let style = match (band, mark) {
+                    _ if asked => look.asked,
                     (Some(band), true) if look.mark_on_band => band.patch(look.mark),
                     (Some(band), _) => band,
                     (None, true) => look.mark,
@@ -817,11 +877,14 @@ impl App {
     fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         let len = |s: &str| s.chars().count();
         let look = self.look;
-        // A list in the outline's place (the keys, a note's URLs) has the
-        // line for what it is and for its keys: the file's name or the note's
-        // headline, Insert, and the line with its level or column say nothing
-        // about a list, and are left out. The dot stays.
-        let listed = self.help.is_some() || self.urls.is_some();
+        // A list in the outline's place (the keys, the Search Options, a
+        // note's URLs) has the line for what it is and for its keys: the
+        // file's name or the note's headline, Insert, and the line with its
+        // level or column say nothing about a list, and are left out. The dot
+        // stays.
+        let listed = self.help.is_some()
+            || self.urls.is_some()
+            || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
         let mut state = Vec::new();
         if self.ed.changed() {
             state.push("•");
@@ -833,7 +896,33 @@ impl App {
         // A question and a "Cannot" message have the cursor, as SKPlus's box has,
         // until a key answers.
         let notice = self.ed.notice();
-        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some();
+        // A box that asks for a text is on the status line too: SKPlus's words
+        // for it, and the text so far, with the cursor behind it. Of a text
+        // too long for the window its end shows. A refusal takes the box's
+        // place until the next key.
+        let prompt = self.ed.prompt().filter(|_| self.help.is_none());
+        let field = match prompt {
+            Some(Prompt::Find(field)) => Some(("Find:", field)),
+            Some(Prompt::Replace {
+                text: field,
+                with: None,
+            }) => Some(("Search for:", field)),
+            Some(Prompt::Replace {
+                with: Some(field), ..
+            }) => Some(("Replace with:", field)),
+            Some(Prompt::Options { .. }) | None => None,
+        };
+        let boxed = field.is_some();
+        let field = field
+            .filter(|_| self.message.is_empty())
+            .map(|(asks, field)| {
+                let room = width.saturating_sub(len(asks) + len(&state) + 9);
+                let from = field.text.len().saturating_sub(room);
+                let text: String = field.text[from..].iter().map(|&b| screen_char(b)).collect();
+                (asks, text, field.offered())
+            });
+        let options = matches!(prompt, Some(Prompt::Options { .. }));
+        let asks = self.asking.is_some() || notice.is_some() || self.help.is_some() || boxed;
         let keys = self.help.map(|page| {
             let place = match self.ed.note() {
                 Some(_) => "a note",
@@ -847,10 +936,27 @@ impl App {
                 ),
             }
         });
+        // A text given last time is offered: it is drawn as chosen, since the
+        // first character typed takes its place.
+        let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty());
+        let offered = match &field {
+            Some((asks, _, true)) => Some(asks.len() + 1),
+            _ => None,
+        };
         let (said, refused) = match (keys, self.asking, notice, self.ed.prefix()) {
             (Some(keys), ..) => (keys, false),
+            (None, None, None, _) if field.is_some() => {
+                let (asks, text, _) = field.unwrap_or_default();
+                match text.is_empty() {
+                    true => (asks.to_string(), false),
+                    false => (format!("{asks} {text}"), false),
+                }
+            }
+            (None, None, None, _) if options && self.message.is_empty() => {
+                (OPTIONS_KEYS.to_string(), false)
+            }
             (None, Some(asking), _, _) => (self.question(asking), false),
-            (None, None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
+            (None, None, Some(notice), _) => (notice.said().to_string(), !notice.is_question()),
             (None, None, None, Some(key)) => (key.to_string(), false),
             // The list of URLs says its keys, unless one of them just said more.
             (None, None, None, None) if self.urls.is_some() && self.message.is_empty() => {
@@ -935,12 +1041,20 @@ impl App {
                 Part::Said if refused => (look.refusal, look.refusal),
                 Part::Name | Part::State | Part::Said => (plain, plain),
             };
-            put(&mut line, &text[..first], mark);
-            put(&mut line, &text[first..], rest);
+            match offered.filter(|_| *part == Part::Said) {
+                Some(from) => {
+                    put(&mut line, &text[..from], plain);
+                    put(&mut line, &text[from..], look.bar);
+                }
+                None => {
+                    put(&mut line, &text[..first], mark);
+                    put(&mut line, &text[first..], rest);
+                }
+            }
             put(&mut line, " ", plain);
         }
-        // The cursor: a space behind a question.
-        let question_end = asks.then_some(line.len());
+        // The cursor: a space behind a question, right behind a text.
+        let question_end = asks.then_some(line.len() - usize::from(typed));
         if asks {
             put(&mut line, "  ", plain);
         }
@@ -1267,19 +1381,20 @@ mod tests {
     fn a_list_of_keys_too_long_for_the_window_has_pages() {
         let (mut app, _scratch) = app("pages");
         keys(&mut app, "f1");
-        // 20 rows for the list, one column wide: four pages.
+        // 20 rows for the list, one column wide: five pages.
         let mut seen = Vec::new();
         let turns = [
             (1, "pgdn"),
             (2, "pgdn"),
             (3, "pgdn"),
             (4, "pgdn"),
-            (4, "pgup"),
-            (3, "x"),
+            (5, "pgdn"),
+            (5, "pgup"),
+            (4, "x"),
         ];
         for (page, next) in turns {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
-            let said = format!("Keys, page {page} of 4: pgdn or pgup; any other key goes back");
+            let said = format!("Keys, page {page} of 5: pgdn or pgup; any other key goes back");
             assert!(rows[0].contains(&said), "{}", rows[0]);
             if seen.len() < page {
                 seen.push(rows[1..].join("\n"));
@@ -1287,7 +1402,7 @@ mod tests {
             keys(&mut app, next);
         }
         assert!(app.help.is_none());
-        // Between them the four pages have every command once.
+        // Between them the five pages have every command once.
         let seen = seen.join("\n");
         for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
             let lines = seen.lines().filter(|line| line.contains(name)).count();
@@ -1295,7 +1410,7 @@ mod tests {
         }
         // No page starts with an empty row or ends with a title.
         keys(&mut app, "f1");
-        for _ in 0..4 {
+        for _ in 0..5 {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
             assert_ne!(rows[1], "");
             let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
@@ -1303,7 +1418,7 @@ mod tests {
             keys(&mut app, "pgdn");
         }
         // On the first page pgup stays there, on the last pgdn does.
-        assert_eq!(app.help, Some(3));
+        assert_eq!(app.help, Some(4));
         keys(&mut app, "pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
     }
@@ -1768,6 +1883,304 @@ mod tests {
         opened
     }
 
+    /// Search Find and Search Replace ask on the status line, and what SKPlus
+    /// says in a box is said there.
+    #[test]
+    fn searching_asks_on_the_status_line() {
+        // The column where a text starts in a row.
+        fn col(row: &str, what: &str) -> u16 {
+            let at = row
+                .find(what)
+                .unwrap_or_else(|| panic!("no {what:?} in {row:?}"));
+            row[..at].chars().count() as u16
+        }
+        let chosen = |app: &mut App| -> Vec<u16> {
+            let reversed = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
+            let all = where_cells(&cells(app, 60, 6).0, reversed);
+            all.into_iter()
+                .filter(|at| at.1 == 0)
+                .map(|at| at.0)
+                .collect()
+        };
+        let (mut app, _scratch) = app("search");
+        keys(&mut app, "c-q f");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
+        assert_eq!(
+            rows[0],
+            "═ T.OTL ═ Insert ═ Find:   ════════════ Line    1 Level  1 ═"
+        );
+        assert_eq!(cursor, (25, 0));
+        // The outline stays below it.
+        assert!(rows[1].ends_with("▌A top"), "{}", rows[1]);
+        keys(&mut app, "m i x bksp");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
+        assert_eq!(
+            rows[0],
+            "═ T.OTL ═ Insert ═ Find: mi   ═════════ Line    1 Level  1 ═"
+        );
+        assert_eq!(cursor, (27, 0));
+        // A character that no file holds is refused, and the box is back with
+        // the next key.
+        app.key(Key::new(Base::Char('€'), false, false, false));
+        let row = &draw(&mut app, 60, 6).rows[0];
+        assert!(
+            row.contains("═ An .OTL file cannot hold the character €   ═"),
+            "{row}"
+        );
+        assert!(app.refused);
+        keys(&mut app, "d");
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: mid   ═"));
+        // Found: the cursor is on it, here and at the next place.
+        keys(&mut app, "enter");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
+        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert_eq!(cursor, (7, 2));
+        keys(&mut app, "c-l");
+        assert_eq!(draw(&mut app, 60, 8).cursor, (8, 5));
+        // Not found: SKPlus's words, as a refusal, until the next key, which
+        // does nothing else.
+        keys(&mut app, "c-l");
+        let (buffer, cursor) = cells(&mut app, 60, 8);
+        let row: String = (0..60).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(row.contains("═ Search string not found   ═"), "{row}");
+        let said = col(&row, "Search");
+        assert_eq!(Some(buffer[(said, 0)].fg), app.look.refusal.fg);
+        assert_eq!(cursor, (said + 24, 0));
+        keys(&mut app, "down");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
+        assert!(rows[0].ends_with("═ Line    5 Level  2 ═"), "{}", rows[0]);
+        assert_eq!(cursor, (8, 5));
+        // The text is offered again, drawn as chosen: a character takes its
+        // place.
+        keys(&mut app, "c-pgup c-q f");
+        let row = draw(&mut app, 60, 6).rows[0].clone();
+        assert!(row.contains("═ Find: mid   ═"), "{row}");
+        let at = col(&row, "mid");
+        assert_eq!(chosen(&mut app), [at, at + 1, at + 2]);
+        assert_eq!(draw(&mut app, 60, 6).cursor, (at + 3, 0));
+        keys(&mut app, "l");
+        assert!(chosen(&mut app).is_empty());
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: l   ═"));
+        // A paste goes into the box, a URL too; `esc` closes it.
+        app.paste("ea");
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: lea   ═"));
+        app.paste("http://a.example");
+        assert!(app.asking.is_none());
+        assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: leahttp://a.example   ═"));
+        keys(&mut app, "esc");
+        assert!(!draw(&mut app, 60, 6).rows[0].contains("Find"));
+        assert!(!app.leaving);
+        // Of a text longer than the window its end shows.
+        keys(&mut app, "c-q f");
+        app.paste(&"0123456789".repeat(9));
+        let Drawn { rows, cursor, .. } = draw(&mut app, 40, 6);
+        assert_eq!(rows[0], "═ Insert ═ Find: 01234567890123456789");
+        assert_eq!(cursor, (37, 0));
+        keys(&mut app, "esc");
+
+        // Search Replace asks for two texts, then at each place.
+        keys(&mut app, "c-q a");
+        let row = draw(&mut app, 60, 6).rows[0].clone();
+        assert!(row.contains("═ Search for: mid   ═"), "{row}");
+        assert_eq!(chosen(&mut app).len(), 3);
+        keys(&mut app, "t o p enter");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
+        assert!(rows[0].contains("═ Replace with:   ═"), "{}", rows[0]);
+        assert_eq!(cursor, (col(&rows[0], "Replace") + 14, 0));
+        keys(&mut app, "x enter");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
+        assert_eq!(
+            rows[0],
+            "═ T.OTL ═ Insert ═ Replace (Y/N/A/Q)?   ═══ Line    1 Level  1 ═"
+        );
+        assert_eq!(cursor, (38, 0));
+        // The text it asks about is set off from the bar it is on: where the
+        // bar is reverse video, those cells are not, and are bold.
+        let top = col(&rows[1], "top");
+        let plain = |cell: &Cell| !cell.modifier.contains(Modifier::REVERSED);
+        let bold = |cell: &Cell| cell.modifier.contains(Modifier::BOLD);
+        let bar = where_cells(&cells(&mut app, 64, 6).0, |cell| !plain(cell));
+        let on_row_1 = |x: u16| bar.contains(&(x, 1));
+        assert!(on_row_1(top - 1) && !on_row_1(top) && !on_row_1(top + 2) && on_row_1(top + 3));
+        let set_off = where_cells(&cells(&mut app, 64, 6).0, bold);
+        assert_eq!(set_off, [(top, 1), (top + 1, 1), (top + 2, 1)]);
+        // On the soft band it is the reverse video.
+        app.look = Look::new(Some(DARK));
+        let set_off = where_cells(&cells(&mut app, 64, 6).0, |cell| !plain(cell));
+        assert_eq!(set_off, [(top, 1), (top + 1, 1), (top + 2, 1)]);
+        app.look = Look::new(None);
+        // There is no other place: the command ends, and the status line
+        // says in how many places it replaced.
+        keys(&mut app, "y");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 70, 6);
+        let said = "═ T.OTL ═ • Insert ═ Replaced in 1 place ═";
+        assert!(rows[0].starts_with(said), "{}", rows[0]);
+        assert!(!app.refused);
+        assert!(rows[1].ends_with("▌A x"), "{}", rows[1]);
+        assert_eq!(cursor, (6, 1));
+        assert!(where_cells(&cells(&mut app, 64, 6).0, bold).is_empty());
+
+        // A replaces at this place and at all after it, and the status line
+        // says in how many; Q ends the command.
+        keys(&mut app, "c-q a m i d enter n o o n enter");
+        assert!(draw(&mut app, 64, 8).rows[0].contains("Replace (Y/N/A/Q)?"));
+        keys(&mut app, "a");
+        let rows = draw(&mut app, 64, 8).rows;
+        assert!(rows[0].contains("═ Replaced in 2 places ═"), "{}", rows[0]);
+        assert!(rows[2].ends_with("B noon"), "{}", rows[2]);
+        assert!(rows[5].ends_with("B2 noon leaf"), "{}", rows[5]);
+        assert!(!app.refused);
+        keys(&mut app, "c-q a l e a f enter x enter q");
+        let rows = draw(&mut app, 64, 8).rows;
+        assert!(!rows[0].contains("Replace"), "{}", rows[0]);
+        assert!(rows[5].ends_with("B2 noon leaf"), "{}", rows[5]);
+    }
+
+    /// Search Options are a list in the outline's place.
+    #[test]
+    fn search_options_are_a_list() {
+        let (mut app, _scratch) = app("search-options");
+        keys(&mut app, "c-q o");
+        let Drawn { rows, cursor, bar } = draw(&mut app, 70, 12);
+        assert_eq!(
+            rows[0],
+            "═ Search Options: up, down; enter changes, esc goes back ═════════════"
+        );
+        // Six rows: SKPlus's Ask Before Replace, Sound alike Words and Number
+        // of Times are not among them, and Notes is otled's own.
+        assert_eq!(
+            rows[1..8],
+            [
+                "  Ignore Case           YES",
+                "  Global Search         YES",
+                "  Notes                 YES",
+                "  Whole Words Only      NO",
+                "  Open Headlines        NO",
+                "  Marked Headlines      NO",
+                ""
+            ]
+        );
+        assert_eq!(cursor, (2, 1));
+        assert_eq!(bar, (1..70).map(|x| (x, 1)).collect::<Vec<_>>());
+        keys(&mut app, "enter down down down enter");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 70, 12);
+        assert_eq!(rows[1], "  Ignore Case           NO");
+        assert_eq!(rows[4], "  Whole Words Only      YES");
+        assert_eq!(cursor, (2, 4));
+        // In a window too low the list moves up as far as it must.
+        keys(&mut app, "down down");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 70, 4);
+        assert_eq!(
+            rows[1..],
+            [
+                "  Whole Words Only      YES",
+                "  Open Headlines        NO",
+                "  Marked Headlines      NO",
+            ]
+        );
+        assert_eq!(cursor, (2, 3));
+        // `down` on the last row goes to the first.
+        keys(&mut app, "down");
+        assert_eq!(draw(&mut app, 70, 12).cursor, (2, 1));
+        // A paste does nothing here, nor does a digit, and f1 is not a key of
+        // the list; `esc` gives the outline back, not changed.
+        app.paste("7");
+        keys(&mut app, "5 f1 esc");
+        let Drawn { rows, .. } = draw(&mut app, 70, 12);
+        assert!(rows[1].ends_with("▌A top"), "{}", rows[1]);
+        assert!(!app.ed.changed() && !app.leaving);
+        assert!(app.message.is_empty());
+    }
+
+    /// A search shows a place in a note in the note's window, and Search
+    /// Replace asks there with the place set off.
+    #[test]
+    fn a_search_shows_a_place_in_a_note() {
+        let reversed = |app: &mut App| -> Vec<(u16, u16)> {
+            let is = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED);
+            where_cells(&cells(app, 64, 8).0, is)
+        };
+        let (mut app, _scratch) = app("search-note");
+        keys(&mut app, "f9 a space m i d d l e enter n o n e enter");
+        keys(&mut app, "t h e space m i d esc c-q f m i d enter");
+        // The note's window is open, the cursor on the place in it.
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert_eq!(
+            rows[0],
+            "═ ≡ A top ═ • Insert ═══════════════════════ Line    1 Col   3 ═"
+        );
+        assert_eq!(rows[1..4], ["a middle", "none", "the mid"]);
+        assert_eq!(cursor, (2, 1));
+        // `c-l` inside the note goes on in it, and from it to the outline.
+        keys(&mut app, "c-l");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert!(rows[0].ends_with("═ Line    3 Col   5 ═"), "{}", rows[0]);
+        assert_eq!(cursor, (4, 3));
+        keys(&mut app, "c-l");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert!(rows[2].ends_with("▌B mid"), "{}", rows[2]);
+        assert_eq!(cursor, (7, 2));
+        // After `esc` the search goes on behind the place in the note.
+        keys(&mut app, "c-pgup c-l esc c-l");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert!(rows[0].ends_with("═ Line    3 Col   5 ═"), "{}", rows[0]);
+        assert_eq!(cursor, (4, 3));
+        assert!(reversed(&mut app).is_empty());
+
+        // Search Replace asks with the note open, and the text it asks about
+        // is reverse video there.
+        keys(&mut app, "esc c-q a enter x enter");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        let asks = "═ Replace (Y/N/A/Q)?   ═ Line    1 Col   3 ═";
+        assert!(rows[0].ends_with(asks), "{}", rows[0]);
+        assert_eq!(rows[1], "a middle");
+        let question = rows[0].chars().count() - asks.chars().count() + 2;
+        assert_eq!(cursor, (question as u16 + 19, 0));
+        assert_eq!(reversed(&mut app), [(2, 1), (3, 1), (4, 1)]);
+        // Y replaces, and it asks on at the next place, here in the same
+        // note.
+        keys(&mut app, "y");
+        let rows = draw(&mut app, 64, 8).rows;
+        assert_eq!(rows[1..4], ["a xdle", "none", "the mid"]);
+        assert!(rows[0].contains("Replace (Y/N/A/Q)?"), "{}", rows[0]);
+        assert_eq!(reversed(&mut app), [(4, 3), (5, 3), (6, 3)]);
+        // Q ends it, and the status line says in how many places it replaced.
+        keys(&mut app, "q");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert!(rows[0].contains("═ Replaced in 1 place ═"), "{}", rows[0]);
+        assert_eq!(cursor, (4, 3));
+        assert!(reversed(&mut app).is_empty());
+        // The note's undo takes it back.
+        keys(&mut app, "a-bksp");
+        assert_eq!(draw(&mut app, 64, 8).rows[1], "a middle");
+
+        // A replacement that the note's line has no room for is not made.
+        keys(&mut app, "esc c-pgdn f9");
+        let url = format!("https://a.example/{}", "x".repeat(230));
+        app.paste(&url);
+        keys(&mut app, "esc c-q a x x x enter z z z z enter");
+        assert!(draw(&mut app, 64, 8).rows[0].contains("Replace (Y/N/A/Q)?"));
+        keys(&mut app, "y");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 100, 8);
+        let said = "═ Not replaced: a line of a note holds 248 characters ═";
+        assert!(rows[0].contains(said), "{}", rows[0]);
+        assert!(app.refused);
+        assert_eq!(rows[1], url[..100]);
+        assert_eq!(cursor, (18, 1));
+        let note = app.ed.current().and_then(|h| h.note.clone());
+        assert_eq!(note, Some(url.into_bytes()));
+
+        // With Notes NO the notes are left out.
+        keys(
+            &mut app,
+            "esc c-q o down down enter esc c-pgup c-q f m i d enter",
+        );
+        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
+        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert_eq!(cursor, (7, 2));
+    }
+
     /// A headline whose note holds a URL has the link's mark where the note's
     /// is, and in the open note the URL is underlined.
     #[test]
@@ -2149,6 +2562,12 @@ mod tests {
         hold("not this");
         keys(&mut app, "c-v y");
         assert_eq!(app.ed.urls(), ["https://a.example/x"]);
+        // Into the box that asks for a text to find.
+        hold("mid\n");
+        keys(&mut app, "c-q f c-v");
+        let Drawn { rows, .. } = draw(&mut app, 64, 6);
+        assert!(rows[0].contains("═ Find: mid   ═"), "{}", rows[0]);
+        keys(&mut app, "esc");
         // Nothing to paste, and why.
         hold(" \n");
         keys(&mut app, "c-v");

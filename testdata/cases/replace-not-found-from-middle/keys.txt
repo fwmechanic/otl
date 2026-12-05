@@ -1,0 +1,10 @@
+down
+down
+down
+c-q
+a
+text:zebra
+enter
+text:x
+enter
+esc

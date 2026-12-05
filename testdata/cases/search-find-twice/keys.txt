@@ -1,0 +1,8 @@
+c-q
+f
+text:apple
+enter
+c-q
+f
+text:apple
+enter

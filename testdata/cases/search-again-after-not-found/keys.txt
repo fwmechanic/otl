@@ -1,0 +1,12 @@
+c-q
+f
+text:apple
+enter
+c-l
+c-l
+c-l
+c-l
+c-l
+c-l
+esc
+c-l

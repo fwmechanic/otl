@@ -1,0 +1,13 @@
+c-q
+o
+down
+down
+enter
+esc
+c-q
+a
+text:a
+enter
+text:aa
+enter
+c-l

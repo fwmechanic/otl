@@ -1,0 +1,6 @@
+right
+c-q
+f
+text:apple
+esc
+c-l
