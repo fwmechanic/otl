@@ -1,0 +1,12 @@
+f9
+c-pgdn
+c-q
+p
+down
+down
+down
+right
+up
+left
+c-q
+p

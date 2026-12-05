@@ -104,7 +104,7 @@ SKPlus reads all three correctly.
 |-----|---------|
 | 80h | A note follows the record. |
 | 40h | Shown at the left edge, whatever its level. SKPlus honors and keeps the bit (run). It has code that flips it, turning the indent into leading spaces and back, but no key or menu entry in `SKPOTL.EXE` leads there, and no file has the bit. |
-| 20h | The cursor was on this headline when the file was saved. Exactly one record has it. SKPlus does not go back to it: after a load the cursor is on the first headline (run). |
+| 20h | The cursor was on this headline when the file was saved. Exactly one record has it in a file that SKPlus wrote. After a load the cursor is on the first headline all the same, and this headline is the previous position, where `c-q p` goes; with the bit on two records it is the later one, and with the bit on none there is no previous position (run). |
 | 08h | A later headline is a sibling of this one. SKPlus ignores the stored value and works the bit out again from the deltas as it loads (code). |
 | 04h | The headline is in the marked block (*Block Mark Line*, *Start*, *End*). See below. |
 | 10h, 02h, 01h | Unused: never set in a file, and nothing in the outliner's code tests or sets them. |
@@ -265,3 +265,4 @@ What the runs showed:
 | a closed headline with nothing under it | no arrow on screen |
 | marks after `c-k-h` | the marked headlines drawn as bars |
 | a file with bit 20h on the fourth headline, and one with it on a hidden headline | the cursor starts on the first headline; the save puts the bit there |
+| the same two files, then `c-q p` | the cursor goes to the headline that has the bit; the closed headline that hid it is opened |

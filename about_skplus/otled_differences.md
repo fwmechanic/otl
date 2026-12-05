@@ -21,6 +21,10 @@ in SKPlus. Those are the places where it is likely to depart next.
 
 The first four are for a keyboard without a numeric keypad.
 
+The keypad's Enter is Enter, with any modifier: Alt with it is *Insert
+Headline Deeper Level*, as `a-enter` is. In SKPlus the keypad's Enter does
+what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
+
 ## The file
 
 - The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
@@ -64,7 +68,9 @@ counts these as changes too, though they change nothing:
   (`col-past-end-delete-before`);
 - a space or `c-i` at the end, which is not kept (`trail-type`,
   `trail-type-home-end`, `trail-type-leave-and-back`, `tab-at-end`);
-- `c-q l` with nothing to take back (`undo-nothing`, `undo-after-save`);
+- `c-q l` with nothing to take back, in a headline and in a note
+  (`undo-nothing`, `undo-after-save`, `note-undo-nothing`,
+  `note-undo-after-close`);
 - `bksp` at the start of a headline that is too long to join the one above
   (`join-before-254`, `join-before-255`, `join-before-256`,
   `join-before-too-long`);
@@ -75,14 +81,22 @@ counts these as changes too, though they change nothing:
   (`note-bksp-note-start`, `note-bksp-past-end`), and `del` at the note's end
   (`note-del-note-end`).
 
+## Moving
+
+- *Go to Previous Position* (`c-q p`) says "No previous position" and does
+  nothing when there is none: in a new outline, after the load of a file in
+  which no headline has the cursor's bit, and once the headline that was the
+  previous position has been deleted or joined to another. SKPlus stops
+  taking keys then, `f2` included, so nothing more can be saved
+  (`previous-after-load-no-bit`, `previous-none-stops-skplus`,
+  `previous-gone-delete`, `previous-gone-delete-hidden`,
+  `previous-gone-join`).
+
 ## The outline's shape
 
 - At "Delete hidden headlines (Y/N)?" `esc` is a No, as at otled's own
   questions. SKPlus takes only Y or N there
   (`delete-headline-closed-other-key`).
-- Marks go with the text: both parts of a marked headline cut in two with
-  `enter` are marked, and a headline joined from a marked one is marked. In
-  SKPlus the marks of a loaded file are gone by then (see "The file").
 
 ## Notes
 
@@ -124,8 +138,8 @@ counts these as changes too, though they change nothing:
   and at the right "Line n Level n". Between them is what otled has to say or
   ask. In a narrow window the name gives way to that, then the line and level.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
-  its question before it deletes hidden headlines) is on the status line, with
-  the cursor after it. As in SKPlus, the next key only takes a "Cannot"
+  its question before it deletes hidden headlines) is on the status line,
+  with the cursor after it. As in SKPlus, the next key only takes a "Cannot"
   message away.
 - The window is as large as the terminal, not 45 rows of 78 columns.
 - A window that a long headline has moved sideways is back at the outline's
@@ -157,6 +171,9 @@ counts these as changes too, though they change nothing:
   wide as it is tall; today's fonts draw `►` as a flat arrowhead, and `▶`
   as the triangle. The same character in a headline's text stays `►`.
 - *Headline Indentation* is the option `--indent N`, not a menu entry.
+- Where otled shows a key on the status line, a function key has a
+  capital: `F2`, `F9`. This document, the recordings and
+  the tools write `f2`, and otled reads both.
 
 ## Not built
 
@@ -167,8 +184,8 @@ that move, type and delete in a headline do the same across the note's lines,
 and goes from note to note.
 
 Still left out: blocks, search, Insert File, Write, Print, numbering, line
-drawing, date and time, several outlines at once, Browse mode, `c-w`/`c-z`,
-`c-home`/`c-end`, `c-q-p`, the menus and the help. In a note also the
+drawing, date and time, several outlines at once, Browse mode, the menus and
+the help. In a note also the
 Notepad's other commands: its blocks and search, reformatting a paragraph,
 and its margin, indent and tab settings (the margin is 65 and "Indent" is on,
 as SKPlus is installed). A key for one of these says so on the status line.
@@ -204,11 +221,23 @@ Looks like a mistake:
 - An outline without headlines, which a file can hold, takes no key at all:
   it can never get a headline (`show-empty-keys`, `empty-type`,
   `enter-empty`).
-- The file holds which headline the cursor was on, and a load does not use
-  it: the cursor is on the first headline every time (`load-cursor-bit`,
-  `load-cursor-bit-hidden`).
+- The file holds which headline the cursor was on, and a load does not put
+  the cursor there: it is on the first headline every time, and `c-q p` takes
+  it to the other (`load-cursor-bit`, `load-cursor-bit-hidden`,
+  `previous-after-load`). The handbook names that use of `c-q p`.
+- *Go to Previous Position* forgets where the cursor was as soon as a
+  headline is opened, closed, promoted, demoted or moved, or `bksp` is
+  pressed at the start of a text or `c-t` at its end: each makes the cursor's
+  own headline the previous position, also when it changes nothing or SKPlus
+  refuses it (`previous-set-close`, `previous-set-promote-refused`,
+  `previous-set-join-refused`).
+- Deleting the outline's last headline makes the headline before it the
+  previous position, whatever it was (`previous-delete-last`).
+- `c-q p` to a headline one row below the window leaves the cursor on the
+  window's last row, which it otherwise keeps off, and `down` then keeps it
+  there (`previous-window-one-below`, `previous-window-one-below-down`).
 - `left`, `right`, `home`, `end`, `ins` and `del` leave a headline's changes
-  open to `c-q l`; the Ctrl keys that do the same things (`c-s`, `c-d`,
+  open to `c-q l`; the letter keys that do the same things (`c-s`, `c-d`,
   `c-q s`, `c-q d`, `c-v`, `c-g`) make them final
   (`undo-after-moving-in-line`, `undo-after-wordstar-left`,
   `undo-after-delete-char`, `undo-after-wordstar-delete`).
@@ -229,6 +258,11 @@ Looks like a mistake:
 - From inside a note, `c-q z` and `c-q w` close the note's window even when
   there is no other note to go to (`note-next-from-note-none`,
   `note-previous-from-note-none`).
+- In a note the previous position is set by the Ctrl-letter keys and not by
+  the named keys that do the same: `c-q p` comes back after `c-x`, and not
+  after `down` (`note-position-set-down`, `note-position-kept-arrows`). It
+  is a line and a column, so text typed before it leaves it behind
+  (`note-position-typed-before`).
 
 Not what one expects:
 
@@ -239,6 +273,16 @@ Not what one expects:
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it
   (`promote-kids`, `promote-closed`, `demote-kids`).
+- In a note, `c-q l` takes back nothing that was typed before some keys
+  that leave the cursor on its line: `pgup`, `pgdn`, `c-pgup` and `c-pgdn`,
+  `c-q x`, `c-q p`, `c-y` on the last line, `c-w` and `c-z` when the window
+  moved, `tab` below the first line, and a character typed beyond the margin
+  (`note-undo-after-page-up`, `note-undo-after-note-start`,
+  `note-undo-after-window-end`, `note-undo-after-previous`,
+  `note-undo-last-line-deleted`, `note-undo-after-scroll`,
+  `note-undo-after-tab`, `note-undo-beyond-margin`). The Ctrl keys that move
+  inside the line leave everything open there, though in a headline they
+  make changes final (`note-undo-after-words`, `note-undo-after-line-ends`).
 - `f2` does nothing while a note is open: there is no saving from inside a
   note. otled says that the key is not a command there.
 - In a note, typing before the margin never wraps the line, however long it
@@ -259,3 +303,6 @@ Not what one expects:
   down by a whole page stays and the cursor goes to the last headline; going
   up it moves as far as it can and the cursor keeps its row
   (`page-down-thrice`, `page-up-window-less-than-a-page`).
+- `c-z` goes on scrolling until the outline's last headline is alone on the
+  window's first row, in an outline that fits the window as well
+  (`scroll-window-down-short-15`).

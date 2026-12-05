@@ -1,0 +1,11 @@
+f9
+down
+down
+c-q
+p
+down
+down
+bksp
+c-pgup
+c-q
+p

@@ -1,0 +1,13 @@
+down
+down
+down
+down
+c-pgdn
+c-q
+p
+end
+home
+bksp
+end
+c-q
+p

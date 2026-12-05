@@ -1,0 +1,12 @@
+down
+down
+down
+down
+c-pgdn
+c-q
+p
+right
+right
+enter
+c-q
+p

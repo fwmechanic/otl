@@ -1,0 +1,6 @@
+f9
+down
+text:abc
+c-w
+c-q
+l

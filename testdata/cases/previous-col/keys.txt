@@ -1,0 +1,7 @@
+down
+right
+right
+right
+c-pgdn
+c-q
+p

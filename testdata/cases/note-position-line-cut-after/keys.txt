@@ -1,0 +1,10 @@
+f9
+right
+right
+c-q
+p
+end
+enter
+up
+c-q
+p

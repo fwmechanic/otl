@@ -1,0 +1,7 @@
+c-pgdn
+c-pgup
+c-q
+z
+esc
+c-q
+p

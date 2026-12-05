@@ -1,0 +1,14 @@
+down
+down
+down
+down
+c-pgdn
+c-q
+p
+c-z
+c-z
+c-z
+c-z
+c-z
+c-q
+p

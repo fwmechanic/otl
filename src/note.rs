@@ -61,6 +61,11 @@ enum Command {
     PageDown,
     Start,
     End,
+    WindowStart,
+    WindowEnd,
+    ScrollUp,
+    ScrollDown,
+    Previous,
     InsertMode,
     NewLine,
     Tab,
@@ -69,6 +74,7 @@ enum Command {
     DeleteWord,
     DeleteLine,
     DeleteRest,
+    RestoreLine,
 }
 
 /// The text of one note, cut into its lines, with the cursor and the window on it.
@@ -83,6 +89,11 @@ pub struct Note {
     /// The line on the window's first row and the column at its left edge.
     top: usize,
     left: usize,
+    /// The previous position, where *Go to Previous Position* goes: a line and a
+    /// column, from 0. It starts at the note's first character each time the
+    /// window is opened. SKPlus's Notepad puts the cursor's place there before a
+    /// command given by a Ctrl-letter key, and by no other (see `key`).
+    previous: (usize, usize),
     /// The window's size in rows and columns.
     rows: usize,
     cols: usize,
@@ -93,26 +104,28 @@ pub struct Note {
     changed: bool,
     /// The text changed by the last key.
     edited: bool,
+    /// The cursor's line as it was when the cursor came to it: what *Delete Undo
+    /// Line* (`c-q l`) puts back. See `key` for the keys after which the line as
+    /// it is then takes its place.
+    kept: Vec<u8>,
 }
 
 impl Note {
     /// Open a headline's note, or a new one for a headline without: the cursor at
     /// the start of its first line.
     pub(crate) fn open(text: Option<&[u8]>, rows: usize, cols: usize, overwrite: bool) -> Note {
-        let text = text.unwrap_or(b"");
-        let mut lines = Vec::new();
-        let mut start = 0;
-        while let Some(at) = find(&text[start..], LINE_END) {
-            lines.push(text[start..start + at].to_vec());
-            start += at + LINE_END.len();
-        }
-        lines.push(text[start..].to_vec());
+        let lines: Vec<Vec<u8>> = lines_of(text.unwrap_or(b""))
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
         let mut note = Note {
+            kept: lines[0].clone(),
             lines,
             row: 0,
             col: 0,
             top: 0,
             left: 0,
+            previous: (0, 0),
             rows: 1,
             cols: 1,
             overwrite,
@@ -208,7 +221,11 @@ impl Note {
                     (Base::Char('q'), 'd') => LineEnd,
                     (Base::Char('q'), 'r') => Start,
                     (Base::Char('q'), 'c') => End,
+                    (Base::Char('q'), 'e') => WindowStart,
+                    (Base::Char('q'), 'x') => WindowEnd,
+                    (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
+                    (Base::Char('q'), 'l') => RestoreLine,
                     (Base::Char('q'), 'w') => return Step::PreviousNote,
                     (Base::Char('q'), 'z') => return Step::NextNote,
                     _ => return Step::Unknown(key),
@@ -233,9 +250,13 @@ impl Note {
                 Base::Char('c') if ctrl => PageDown,
                 Base::PageUp if ctrl => Start,
                 Base::PageDown if ctrl => End,
+                Base::Home if ctrl => WindowStart,
+                Base::End if ctrl => WindowEnd,
+                Base::Char('w') if ctrl => ScrollUp,
+                Base::Char('z') if ctrl => ScrollDown,
                 Base::Insert if none => InsertMode,
                 Base::Char('v') if ctrl => InsertMode,
-                Base::Enter | Base::KeypadEnter if none => NewLine,
+                Base::Enter if none => NewLine,
                 Base::Char('m') if ctrl => NewLine,
                 Base::Tab if none => Tab,
                 Base::Char('i') if ctrl => Tab,
@@ -259,12 +280,56 @@ impl Note {
                 _ => return Step::Unknown(key),
             },
         };
-        self.change(|note| note.run(command))
+        // The previous position is the cursor's place before a command that came
+        // by a letter key, the second key of `c-q` included. The same command
+        // by an arrow or another named key leaves it alone, and so do `c-v`,
+        // `c-i` and `c-m`.
+        let by_letter = match (first, key.base) {
+            (Some(_), _) => true,
+            (None, Base::Char(c)) => ctrl && !matches!(c, 'v' | 'i' | 'm'),
+            _ => false,
+        };
+        let top = self.top;
+        let step = self.change(|note| {
+            if by_letter && command != Previous {
+                note.previous = (note.row, note.col);
+            }
+            // `tab` looks at the line above, and the cursor's line is as it is
+            // for good before that: only the spaces `tab` puts in can be taken
+            // back.
+            if command == Tab && note.row > 0 {
+                note.keep_line();
+            }
+            note.run(command)
+        });
+        // What *Delete Undo Line* puts back is the cursor's line as it was when
+        // the cursor came to it (`change` sees to that). These commands make the
+        // line as it is the one to put back even when the cursor stays on it:
+        // going a page, to the note's start or end, to the window's end and to
+        // the previous position, and deleting the line, which only empties the
+        // note's last one; the two that scroll when the window did move.
+        let moved = match command {
+            PageUp | PageDown | Start | End | WindowEnd | Previous | DeleteLine => true,
+            ScrollUp | ScrollDown => self.top != top,
+            _ => false,
+        };
+        if moved {
+            self.keep_line();
+        }
+        step
+    }
+
+    /// From here on *Delete Undo Line* puts back the cursor's line as it is now.
+    fn keep_line(&mut self) {
+        self.kept.clone_from(&self.lines[self.row]);
     }
 
     /// Do what a key says. If the text comes out other than it was, the note has
     /// changed; if a line or the note comes out longer than it can be, the key
     /// is refused and nothing has happened.
+    ///
+    /// A key that took the cursor to another line, or changed more than the
+    /// cursor's line, leaves nothing for *Delete Undo Line* to put back.
     fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
         let before = self.clone();
         change(self);
@@ -288,6 +353,13 @@ impl Note {
         // The cursor's farthest place, also behind a longer line from a file.
         self.col = self.col.min(MAX_LINE_CHARS);
         self.follow();
+        let line_alone = self.row == before.row
+            && self.lines.len() == before.lines.len()
+            && (self.lines.iter().zip(&before.lines).enumerate())
+                .all(|(row, (now, was))| row == self.row || now == was);
+        if !line_alone {
+            self.keep_line();
+        }
         Step::Done
     }
 
@@ -318,6 +390,33 @@ impl Note {
             }
             Command::Start => (self.row, self.col) = (0, 0),
             Command::End => (self.row, self.col) = (last, self.lines[last].len()),
+            // The window's first row, and the row before its last: the cursor
+            // keeps its column.
+            Command::WindowStart => self.row = self.top,
+            Command::WindowEnd => self.row = (self.top + self.rows - 2).min(last),
+            // The window goes a line toward the note's start. The cursor stays
+            // on its line, but keeps off the window's last row.
+            Command::ScrollUp => {
+                if self.top > 0 {
+                    self.top -= 1;
+                    self.row = self.row.min(self.top + self.rows - 2);
+                }
+            }
+            // The window goes a line toward the note's end, until its last row
+            // is empty. The cursor stays on its line, or on the first row.
+            Command::ScrollDown => {
+                if self.top + self.rows <= self.lines.len() {
+                    self.top += 1;
+                    self.row = self.row.max(self.top);
+                }
+            }
+            // The two places change: the cursor goes to the previous position,
+            // and where it was is the previous position then.
+            Command::Previous => {
+                let to = self.previous;
+                self.previous = (self.row, self.col);
+                (self.row, self.col) = (to.0.min(last), to.1);
+            }
             Command::InsertMode => self.overwrite = !self.overwrite,
             Command::NewLine => self.new_line(),
             Command::Tab => self.tab(),
@@ -329,6 +428,7 @@ impl Note {
             Command::DeleteLine => {
                 if self.row < last {
                     self.lines.remove(self.row);
+                    self.line_out(self.row, false);
                 } else {
                     self.lines[self.row].clear();
                 }
@@ -339,6 +439,18 @@ impl Note {
                     self.delete_from(self.col, len);
                 }
             }
+            // The line is again as it was when the cursor came to it. The
+            // cursor keeps its column.
+            Command::RestoreLine => self.lines[self.row].clone_from(&self.kept),
+        }
+    }
+
+    /// A line is out of the note at `row`: taken out, or joined to the line above
+    /// it. A previous position on a later line moves up with its line; one on a
+    /// joined line goes to the line above, in the column it had.
+    fn line_out(&mut self, row: usize, joined: bool) {
+        if self.previous.0 > row || (joined && self.previous.0 == row) {
+            self.previous.0 -= 1;
         }
     }
 
@@ -445,6 +557,8 @@ impl Note {
         self.col += 1;
         if self.col > MARGIN && self.lines[self.row].len() > MARGIN {
             self.wrap();
+            // Wrapped or not, *Delete Undo Line* takes back nothing typed so far.
+            self.keep_line();
         }
     }
 
@@ -475,18 +589,9 @@ impl Note {
         }
         let mut out = Vec::new();
         while text.len() > MARGIN {
-            // Only a space after the line's first word parts it: what is cut off
-            // is then shorter than the text was, however far the line is
-            // indented, and the cutting comes to an end.
-            let parts = |i: &usize| *i > indent && text[*i] == b' ';
-            let within = (0..=MARGIN).rev().find(parts);
-            let Some(at) = within.or_else(|| (MARGIN + 1..text.len()).find(parts)) else {
+            let Some((at, after)) = cut_place(&text, indent) else {
                 break;
             };
-            let after = text[at..]
-                .iter()
-                .position(|&b| b != b' ')
-                .map_or(text.len(), |n| at + n);
             let mut rest = vec![b' '; indent];
             rest.extend_from_slice(&text[after..]);
             if let Some(pos) = cursor {
@@ -505,6 +610,14 @@ impl Note {
             (self.row, self.col) = (first + out.len(), pos);
         }
         out.push(text);
+        // A previous position after the paragraph moves with its line; one in it
+        // keeps its line's number as far as the paragraph still has that line.
+        let now = first + out.len();
+        self.previous.0 = match self.previous.0 {
+            row if row >= end => row + now - end,
+            row if row >= first => row.min(now - 1),
+            row => row,
+        };
         self.lines.splice(first..end, out);
         self.left = 0;
     }
@@ -532,6 +645,9 @@ impl Note {
             lower.extend(line.drain(at..));
         }
         self.lines.insert(self.row + 1, lower);
+        if self.previous.0 > self.row {
+            self.previous.0 += 1;
+        }
         (self.row, self.col) = (self.row + 1, indent);
         self.left = 0;
     }
@@ -588,6 +704,7 @@ impl Note {
             self.delete_from(self.col, self.col + 1);
         } else if self.row > 0 {
             let line = self.lines.remove(self.row);
+            self.line_out(self.row, true);
             self.row -= 1;
             self.col = self.lines[self.row].len();
             self.lines[self.row].extend(line);
@@ -618,6 +735,7 @@ impl Note {
             return;
         }
         let next = self.lines.remove(self.row + 1);
+        self.line_out(self.row + 1, true);
         let line = &mut self.lines[self.row];
         if !next.is_empty() {
             line.resize(self.col, b' ');
@@ -650,8 +768,37 @@ impl Note {
 }
 
 /// Where `what` starts in `text`, if it is there.
+/// The lines of a note as the file holds it, as `Note::open` takes them.
+pub(crate) fn lines_of(text: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while let Some(at) = find(&text[start..], LINE_END) {
+        lines.push(&text[start..start + at]);
+        start += at + LINE_END.len();
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
 fn find(text: &[u8], what: &[u8]) -> Option<usize> {
     text.windows(what.len()).position(|w| w == what)
+}
+
+/// Where a text longer than the margin is cut, if anywhere: at the last space
+/// that leaves a line no longer than the margin, or, where a word is longer than
+/// that, at the first space after it; and where the next line's text starts,
+/// behind that space and any that follow it. Only a space after the line's
+/// first word parts it: what is cut off is then shorter than the text was,
+/// however far the line is indented, and the cutting comes to an end.
+fn cut_place(text: &[u8], indent: usize) -> Option<(usize, usize)> {
+    let parts = |i: &usize| *i > indent && text[*i] == b' ';
+    let within = (0..=MARGIN).rev().find(parts);
+    let at = within.or_else(|| (MARGIN + 1..text.len()).find(parts))?;
+    let after = text[at..]
+        .iter()
+        .position(|&b| b != b' ')
+        .map_or(text.len(), |n| at + n);
+    Some((at, after))
 }
 
 /// A letter or a digit: what the commands that go by words take for part of one.
@@ -868,10 +1015,23 @@ mod tests {
     }
 
     /// No run of random keys leaves a note that is not sound, or one that grew
-    /// beyond what the keys can have typed.
+    /// beyond what the keys can have typed. All of it can be taken back, to the
+    /// note as it was given, and put back again.
     #[test]
     fn no_keys_break_a_note() {
-        const KEYS: [&str; 34] = [
+        const KEYS: [&str; 46] = [
+            "c-q",
+            "l",
+            "c-home",
+            "c-end",
+            "c-w",
+            "c-z",
+            "c-z",
+            "c-q",
+            "p",
+            "p",
+            "e",
+            "c-x",
             "up",
             "down",
             "left",
@@ -930,6 +1090,10 @@ mod tests {
                 typed.push(key);
                 keys(&mut note, key);
                 let said = typed.join(" ");
+                assert!(
+                    note.previous.0 < note.lines.len(),
+                    "the previous position is below the note after {said}"
+                );
                 assert!(
                     note.row < note.lines.len(),
                     "the cursor is below the note after {said}"

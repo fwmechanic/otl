@@ -1,5 +1,7 @@
 //! A key, named as the handbook names it (about_skplus/cmds_key_mappings.md):
-//! `kp+`, `c-kp-`, `c-i`, `a-enter`, `s-tab`, `f2`, `left`, or a plain character.
+//! `kp+`, `c-kp-`, `c-i`, `a-enter`, `s-tab`, `F2`, `left`, or a plain character.
+//! A function key is written with a capital, `F2`, and read with a small `f`
+//! too, which is how the recordings and the tools write it.
 //!
 //! The handbook has no way to write two modifiers held at once, and its `c-k-d` means
 //! `c-k` and then `d`. So two modifiers are written run together before one dash:
@@ -14,7 +16,7 @@ pub enum Base {
     Char(char),
     /// A character key of the numeric keypad: `+ - * / .` and the digits.
     Keypad(char),
-    KeypadEnter,
+    /// Also the keypad's Enter: the two are one key here, with any modifier.
     Enter,
     Tab,
     Backspace,
@@ -43,7 +45,7 @@ pub struct Key {
     pub shift: bool,
 }
 
-const NAMED: [(&str, Base); 15] = [
+const NAMED: [(&str, Base); 14] = [
     ("enter", Base::Enter),
     ("tab", Base::Tab),
     ("bksp", Base::Backspace),
@@ -58,7 +60,6 @@ const NAMED: [(&str, Base); 15] = [
     ("down", Base::Down),
     ("left", Base::Left),
     ("right", Base::Right),
-    ("kpenter", Base::KeypadEnter),
 ];
 
 impl Key {
@@ -115,6 +116,11 @@ fn parse_base(s: &str) -> Option<Base> {
     if s == "space" {
         return Some(Base::Char(' '));
     }
+    // The keypad's Enter, as the recordings and the tools name the key that
+    // SKPlus was sent. Here it is Enter.
+    if s == "kpenter" {
+        return Some(Base::Enter);
+    }
     let mut chars = s.chars();
     match (chars.next(), chars.next(), chars.next()) {
         (Some(c), None, _) => return Some(Base::Char(c)),
@@ -123,7 +129,7 @@ fn parse_base(s: &str) -> Option<Base> {
         }
         _ => {}
     }
-    let n: u8 = s.strip_prefix('f')?.parse().ok()?;
+    let n: u8 = s.strip_prefix(['f', 'F'])?.parse().ok()?;
     (1..=12).contains(&n).then_some(Base::F(n))
 }
 
@@ -142,7 +148,7 @@ impl fmt::Display for Key {
             Base::Char(' ') => write!(f, "space"),
             Base::Char(c) => write!(f, "{c}"),
             Base::Keypad(c) => write!(f, "kp{c}"),
-            Base::F(n) => write!(f, "f{n}"),
+            Base::F(n) => write!(f, "F{n}"),
             other => {
                 let name = NAMED.iter().find(|(_, base)| *base == other);
                 write!(f, "{}", name.map_or("?", |(name, _)| name))
@@ -159,8 +165,8 @@ mod tests {
     fn handbook_names_read_and_print_the_same() {
         for name in [
             "kp+", "kp-", "kp*", "c-kp+", "c-kp-", "c-i", "c-m", "c-h", "a-enter", "s-tab", "tab",
-            "enter", "bksp", "del", "ins", "esc", "f2", "f10", "left", "c-left", "c-pgup", "home",
-            "a-1", "a-=", "a--", "ca-=", "ca--", "-", "+", "a", "A", "space", "c-space", "kpenter",
+            "enter", "bksp", "del", "ins", "esc", "F2", "F10", "left", "c-left", "c-pgup", "home",
+            "a-1", "a-=", "a--", "ca-=", "ca--", "-", "+", "a", "A", "space", "c-space",
         ] {
             let key = Key::parse(name).unwrap_or_else(|| panic!("{name} is a key"));
             assert_eq!(key.to_string(), name);
@@ -177,13 +183,21 @@ mod tests {
         assert_ne!(Key::parse("kp+"), Key::parse("+"));
         assert_ne!(Key::parse("c-i"), Key::parse("tab"));
         assert_ne!(Key::parse("c-m"), Key::parse("enter"));
+        // A function key is read with a small f too, and written with a capital.
+        assert_eq!(Key::parse("f2"), Key::parse("F2"));
+        assert_eq!(Key::parse("s-f10").unwrap().to_string(), "s-F10");
+        // The keypad's Enter is Enter, with any modifier.
+        assert_eq!(Key::parse("kpenter"), Key::parse("enter"));
+        assert_eq!(Key::parse("a-kpenter"), Key::parse("a-enter"));
         let k = Key::parse("ca-=").unwrap();
         assert!(k.ctrl && k.alt && k.base == Base::Char('='));
     }
 
     #[test]
     fn what_is_not_a_key() {
-        for name in ["", "c-", "f0", "f13", "kp", "kpx", "enterr", "x-a"] {
+        for name in [
+            "", "c-", "f0", "f13", "F0", "F13", "Ff1", "kp", "kpx", "enterr", "x-a",
+        ] {
             assert_eq!(Key::parse(name), None, "{name:?}");
         }
     }

@@ -1,0 +1,5 @@
+c-pgdn
+c-pgup
+up
+c-q
+p

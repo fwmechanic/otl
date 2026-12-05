@@ -1,0 +1,12 @@
+down
+down
+down
+down
+c-pgdn
+c-q
+p
+text:x
+c-q
+l
+c-q
+p

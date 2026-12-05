@@ -47,7 +47,9 @@ lines. On DOSBox's 80x50 screen the window is 45 rows of 78 columns.
 
 The cursor is on the first headline, at the start of its text, whichever
 headline has the cursor's bit in the file (`load-cursor-bit`,
-`load-cursor-bit-hidden`). The window starts at the first headline.
+`load-cursor-bit-hidden`). The window starts at the first headline. The
+headline that has the bit is the previous position, one key away; see "The
+previous position".
 
 ## Moving from headline to headline
 
@@ -115,6 +117,138 @@ A page is the window less one row (44 headlines in a window of 45).
   `file-end-wordstar-ctrl`, `page-up-from-end`, `fit46-file-end`).
 - The second key of a two-key command counts the same with or without Ctrl:
   `c-q c` and `c-q c-c` (`file-end-wordstar-keys`, `file-end-wordstar-ctrl`).
+
+## The ends of the window
+
+- *Go to Start of Window* (`c-home`, `c-q e`) takes the cursor to the headline
+  on the window's first row, wherever the window is in the outline
+  (`window-start`, `window-start-wordstar-keys`, `window-start-at-end`,
+  `window-start-past-end`).
+- *Go to End of Window* (`c-end`, `c-q x`) takes it to the row before the
+  window's last, which is as far down as the cursor goes by itself, or to the
+  outline's last headline if that is higher up (`window-end`,
+  `window-end-wordstar-keys`, `window-end-fit`, `window-end-short`,
+  `window-end-at-end`, `window-end-past-end`, `window-end-after-scroll`).
+- The window stays, and the cursor keeps its column as it does for `up` and
+  `down` (`window-start-col`, `window-end-col`, `window-end-start-short`,
+  `window-start-undo`).
+
+## The window alone
+
+- *Scroll Up* (`c-w`) and *Scroll Down* (`c-z`) move the window by one
+  headline, toward the outline's start and toward its end. The cursor stays
+  on its headline (`scroll-window-up`, `scroll-window-up-from-row-43`,
+  `scroll-window-down-from-row-6`).
+- It gives way where it would come to a row it keeps off. Scrolling up, from
+  the window's last row it goes to the headline on the row before
+  (`scroll-window-up-from-row-44`, `scroll-window-up-50`). Scrolling down,
+  from the first row or from above the window it goes to the headline on the
+  second row (`scroll-window-down`, `scroll-window-down-thrice`,
+  `scroll-window-down-from-row-2`, `scroll-window-down-60`,
+  `scroll-window-up-down`). It keeps its column (`scroll-window-up-col`,
+  `scroll-window-down-col`).
+- Up, the window stops at the outline's first headline
+  (`scroll-window-up-at-top`, `scroll-window-up-50`). Down, it goes on until
+  the outline's last headline is alone on its first row, with the cursor on
+  it (`scroll-window-down-at-end`, `scroll-window-down-to-last`). An outline
+  shorter than the window scrolls in the same way
+  (`scroll-window-down-short`, `scroll-window-down-short-11`,
+  `scroll-window-down-short-12`, `scroll-window-down-short-15`,
+  `scroll-window-down-up-short`, `scroll-window-down-12-up-short`).
+- From there `up` brings the window back a headline at a time, as it does
+  from any first row (`scroll-window-down-short-15-up`,
+  `scroll-window-down-then-up`).
+- Both make the changes to the cursor's headline final, though the cursor
+  stays on it (`scroll-window-down-undo`).
+
+## The previous position
+
+- SKPlus keeps one headline as the previous position. *Go to Previous
+  Position* (`c-q p`) puts the cursor at the start of that headline's text,
+  whatever column it was in there, and the headline it leaves is the previous
+  position then: a second `c-q p` goes back (`previous-file-end`,
+  `previous-file-end-twice`, `previous-col`, `previous-col-end`,
+  `previous-there-and-back`, `previous-back-again`, `previous-back-thrice`).
+- After a load it is the headline that has the cursor's bit in the file. So
+  `c-q p` as the first key takes the cursor to where it was at the save
+  (`previous-after-load`, `previous-after-load-far`). If that headline does
+  not show, the closed headlines it is under are opened, without the dot for
+  a changed outline (`previous-after-load-hidden`,
+  `previous-after-load-hidden-deep`, `previous-after-load-hidden-back`). If
+  it is the first headline, the cursor only goes to the start of its text
+  (`previous-after-load-first`, `previous-after-load-typed`). Of two headlines
+  with the bit it is the later one (`previous-after-load-two-bits`).
+- These commands make the cursor's headline the previous position before they
+  do anything, whether they then go anywhere or not:
+  - `up`, `down`, `pgup`, `pgdn`, `c-pgup`, `c-pgdn`, `c-home` and `c-end`
+    (`previous-down`, `previous-down-up`, `previous-page-down`,
+    `previous-set-up`, `previous-set-down`, `previous-set-page-up`,
+    `previous-set-page-down`, `previous-set-file-start`,
+    `previous-set-window-start`, `previous-set-window-end`), also where they
+    do not move the cursor (`previous-set-up-at-top`,
+    `previous-set-down-at-end`, `previous-set-window-end-twice`);
+  - `enter` and `a-enter`. Where `enter` cuts a headline in two, the previous
+    position is the upper part
+    (`previous-set-enter`, `previous-set-enter-at-end`,
+    `previous-set-enter-inside`, `previous-set-enter-deeper`);
+  - the four commands that open and close (`previous-set-close`,
+    `previous-set-close-all`, `previous-set-open`, `previous-set-open-all`);
+  - promoting, demoting and moving a headline, also when SKPlus says "Cannot"
+    (`previous-set-promote`, `previous-set-demote`,
+    `previous-set-promote-refused`, `previous-set-move-up`,
+    `previous-set-move-down`);
+  - `bksp` at the start of a headline's text and `c-t` at its end or beyond,
+    whether two headlines then join or not (`previous-set-join-refused`,
+    `previous-set-join-both-noted`, `previous-set-join-next`,
+    `previous-set-join-next-refused`).
+
+  After the ones that leave the cursor on its headline, `c-q p` only takes
+  the cursor to the start of the text: where it was before is forgotten.
+- No other command changes it: not moving inside a headline, typing, `ins`,
+  deleting characters, a word or the rest of a headline, *Delete Undo
+  Headline*, a note's window, going to another note, nor scrolling, even
+  where it takes the cursor to another headline (`previous-kept-right`,
+  `previous-kept-end`, `previous-kept-home`, `previous-kept-next-word`,
+  `previous-kept-type`, `previous-kept-insert-mode`, `previous-kept-tab`,
+  `previous-kept-delete-before`, `previous-kept-delete`,
+  `previous-kept-delete-word`, `previous-kept-delete-rest`,
+  `previous-kept-undo`, `previous-kept-note`, `previous-kept-note-typed`,
+  `previous-kept-next-note`, `previous-kept-previous-note`,
+  `previous-kept-scroll-up`, `previous-kept-scroll-down`,
+  `previous-kept-scroll-down-moved`, `previous-kept-scroll-down-moved-tall`).
+- *Delete Headline* leaves it too (`previous-kept-delete-headline`), with one
+  exception: when the outline's last headline is deleted, the previous
+  position is then the headline before the new, empty one, whatever it was
+  (`previous-delete-last`, `previous-delete-last-back`). In an outline of one
+  headline it stays on that headline (`previous-delete-only`).
+- The window stays if the headline is on one of its rows other than the first
+  and the last (`previous-window-second-row`, `previous-window-row-44`). On
+  the first row, or one row above the window, the window moves up by one
+  headline (`previous-window-first-row`, `previous-window-first-row-same`,
+  `previous-window-one-above`). On the last row, or one row below, it moves
+  down by one (`previous-window-last-row`, `previous-window-one-below`).
+  Farther away, the window is put with the headline on its second row
+  (`previous-window-two-above`, `previous-window-far-above`,
+  `previous-window-two-below`, `previous-window-far-below`,
+  `previous-after-load-far`).
+- That can leave the cursor on the window's last row, which it otherwise
+  keeps off (`previous-window-one-below`). From there `down`, `enter` and
+  `pgdn` move the window as they do from the row before, and the cursor stays
+  on the last row (`previous-window-one-below-down`,
+  `previous-window-one-below-enter`, `previous-window-one-below-page-down`);
+  `up`, `c-end` and `c-w` take it off that row
+  (`previous-window-one-below-up`, `previous-window-one-below-window-end`,
+  `previous-window-one-below-scroll-up`).
+- Without a previous position `c-q p` stops SKPlus: it took no key after it
+  in any run, not `down`, `home`, a letter or `f2`. That is so in a new
+  outline (a run with `tools/skplus-run.sh` of `new text:abc c-q p text:zzz`
+  showed "abc" and saved no file), after the load of a file in which no
+  headline has the cursor's bit (`previous-after-load-no-bit`,
+  `previous-none-stops-skplus`), and once the headline that was the previous
+  position is gone: deleted (`previous-gone-delete`,
+  `previous-gone-delete-hidden`), or joined to the one above it by `bksp`
+  (`previous-gone-join`). These cases have the file as it was given: SKPlus
+  wrote none.
 
 ## Opening and closing
 
@@ -350,6 +484,8 @@ Changes become final:
   `deeper-last`, `deeper-twice`). Everything that was under the cursor's
   headline goes one level deeper with it, under the new headline. A closed
   headline is opened, so what it hid shows (`deeper-closed`).
+- Alt with the keypad's Enter is not that command, nor any other: it does
+  nothing (`enter-keypad-alt`).
 - In an outline without headlines neither command does anything
   (`enter-empty`, `enter-empty-type`, `enter-empty-twice-type`,
   `deeper-empty`).
@@ -567,6 +703,13 @@ paragraph, its settings) were not looked at.
   `c-r` and `c-c` for a screen (`note-wordstar-moves`,
   `note-wordstar-line-end`, `note-wordstar-line-start`,
   `note-wordstar-note-start`, `note-wordstar-pages`).
+- `c-home` (`c-q e`) goes to the window's first row, and `c-end` (`c-q x`) to
+  the row before its last, or to the note's last line if that is higher up.
+  The cursor keeps its column and the text does not move (`note-window-start`,
+  `note-window-start-wordstar-keys`, `note-window-start-col`,
+  `note-window-start-at-end`, `note-window-end`,
+  `note-window-end-wordstar-keys`, `note-window-end-col`,
+  `note-window-end-short`, `note-window-end-at-end`).
 - *Word Right* (`c-f`). A word is letters and digits; everything else stands
   between words. The cursor goes to the start of the next word on its line,
   and after the line's last word to the line's end (`note-word-right-3`,
@@ -596,12 +739,80 @@ paragraph, its settings) were not looked at.
   shorter than the window does so at once (`note-page-down-short`). `pgup`
   takes both 7 lines up, as far as there are lines (`note-page-down-up`,
   `note-page-up-from-end`, `note-page-up-near-top`).
+- `c-w` and `c-z` move the text by one line and leave the cursor on its line
+  (`note-scroll-window-up`, `note-scroll-window-down-from-row-2`,
+  `note-scroll-window-down-from-row-4`, `note-scroll-window-up-down`). `c-w`
+  shows one more line above, up to the note's first
+  (`note-scroll-window-up-at-top`); a cursor that would come to the window's
+  last row goes up a line instead (`note-scroll-window-up-from-row-7`,
+  `note-scroll-window-up-thrice`). `c-z`
+  shows one more line below; a cursor on the window's first row goes down
+  with it, and here stays on the first row (`note-scroll-window-down`,
+  `note-scroll-window-down-thrice`, `note-scroll-window-down-then-up`). It
+  goes on only until the window's last row is empty, so a note of seven lines
+  or fewer does not scroll (`note-scroll-window-down-25`,
+  `note-scroll-window-down-at-end`, `note-scroll-window-down-short`,
+  `note-scroll-window-down-7-lines`, `note-scroll-window-down-8-lines`,
+  `note-scroll-window-down-9-lines`). The cursor keeps its column
+  (`note-scroll-window-down-col`).
 - Sideways the text moves as little as it takes, in both directions, and the
   cursor can stand on the window's first and last column (`note-wide-end`,
   `note-wide-end-left-30`, `note-wide-end-left-60`, `note-wide-right-47`,
   `note-wide-right-50`, `note-wide-right-50-left-10`); `home` brings it back
   to the left edge (`note-wide-end-home`). So does a new line
   (`note-enter-wide`) and the wrapping of a line (`note-wrap-wide-end`).
+
+## A note's previous position
+
+- The Notepad keeps a line and a column as the previous position. `c-q p`
+  puts the cursor there, and where the cursor was is the previous position
+  then: a second `c-q p` goes back (`note-position-back`,
+  `note-position-col`). The text moves as for any jump
+  (`note-position-window`).
+- When a note's window opens, it is the note's first character, also in a
+  note that was open before (`note-position-at-open`,
+  `note-position-reopen`).
+- A command given by a Ctrl-letter key makes the cursor's place the previous
+  position before it does anything: `c-x`, `c-e`, `c-d`, `c-s`, `c-f`,
+  `c-a`, `c-r`, `c-c`, `c-w`, `c-z`, `c-g`, `c-h`, `c-t`, `c-y`, and after
+  `c-q` the keys `s`, `d`, `r`, `c`, `e`, `x` and `y`
+  (`note-position-set-down`, `note-position-set-up`,
+  `note-position-set-right`, `note-position-set-left`,
+  `note-position-set-word-right`, `note-position-set-word-left`,
+  `note-position-set-page-up`, `note-position-set-page-down`,
+  `note-position-set-scroll-up`, `note-position-set-scroll-down`,
+  `note-position-set-delete`, `note-position-set-delete-before`,
+  `note-position-set-join`, `note-position-set-delete-word`,
+  `note-position-set-delete-line`, `note-position-set-line-start`,
+  `note-position-set-line-end`, `note-position-set-note-start`,
+  `note-position-set-note-end`, `note-position-set-window-start`,
+  `note-position-set-window-end`, `note-position-set-delete-rest`).
+- The same commands by their other keys leave it alone: the arrows, `home`,
+  `end`, `pgup`, `pgdn`, `c-pgup`, `c-home`, `c-end`, `bksp` and `del`. So do
+  typing, `enter`, and three Ctrl-letter keys: `c-m`, `c-i` and `c-v`
+  (`note-position-kept-arrows`, `note-position-kept-line-ends`,
+  `note-position-kept-pages`, `note-position-kept-note-start`,
+  `note-position-kept-window-ends`, `note-position-kept-join`,
+  `note-position-kept-join-next`, `note-position-kept-delete`,
+  `note-position-kept-type`, `note-position-kept-enter`,
+  `note-position-kept-enter-wordstar`, `note-position-kept-tab`,
+  `note-position-kept-insert-mode`).
+- It is a line and a column, not a place in the text. Characters typed or
+  deleted before it on its line leave it in its column
+  (`note-position-typed-before`, `note-position-rest-deleted`), and so does
+  `enter` on its line, before or after it: it stays on the upper part
+  (`note-position-line-cut`, `note-position-line-cut-after`). Lines put in or
+  taken out above it move it with its line (`note-position-kept-enter`,
+  `note-position-kept-join`, `note-position-kept-join-next`). When its line
+  is joined to the one above, it goes to that line, in its column
+  (`note-position-line-joined`, `note-position-next-line-joined`,
+  `note-position-set-join`). When a paragraph is filled again and has fewer
+  lines, a previous position on a line that is gone is on the paragraph's
+  last line (`note-position-wrapped-above`, `note-position-wrapped`).
+- `c-y` makes the cursor's place the previous position like the other
+  Ctrl-letter keys, so it is then on the line that took the deleted one's
+  place, or on the note's last line, emptied (`note-position-line-deleted`,
+  `note-position-last-line-deleted`).
 
 ## Typing in a note
 
@@ -733,6 +944,62 @@ paragraph, its settings) were not looked at.
   (`note-delete-line-last`).
 - `c-q y` takes out the rest of the line from the cursor on (`note-delete-rest`,
   `note-delete-rest-last-word`).
+
+## Taking changes back in a note
+
+The Notepad has *Delete Undo Line* on `c-q l` as well. It puts the cursor's
+line back as it was when the cursor came to it, and the cursor stays in its
+column (`note-undo-typed`, `note-undo-deleted`, `note-undo-word`,
+`note-undo-rest`, `note-undo-overwrite`, `note-undo-beyond-end`). A second
+`c-q l` changes nothing (`note-undo-twice`), and what is typed after the
+first is taken back by the next (`note-undo-then-type`, `note-undo-again`).
+Only the cursor's line comes back: a line changed earlier, and left since,
+stays as it is (`note-undo-second-line`).
+
+- With nothing to take back the text stays, but the window's dot and the
+  outline's go on (`note-undo-nothing`, `note-undo-after-close`).
+- It comes by a Ctrl letter, so the cursor's place becomes the previous
+  position (`note-undo-sets-previous`).
+- The line stays open to it over the keys that move inside the line or
+  change the typing mode: `right`, `home`, `c-f` and `c-a`, `c-q d` and
+  `c-q s`, `ins` (`note-undo-after-right`, `note-undo-after-home`,
+  `note-undo-after-words`, `note-undo-after-line-ends`,
+  `note-undo-after-insert-mode`). Unlike in a headline, the Ctrl keys count
+  as the plain ones do. It also stays open over a key that does nothing
+  where the cursor is: `up` on the first line and `down` on the last
+  (`note-undo-after-up-at-top`, `note-undo-after-down-at-end`), `c-home` on
+  the window's first row (`note-undo-after-window-start`), `c-w` while the
+  window shows the note's start (`note-undo-after-scroll-none`), `c-i` on
+  the first line (`note-undo-after-tab-first-line`), and `f9`
+  (`note-undo-after-f9`).
+- Nothing is left to take back once the cursor has been off the line
+  (`note-undo-left-line`) or the window has been closed
+  (`note-undo-after-close`).
+- Some keys end it although the cursor stays on its line: `pgup` on the
+  note's first line (`note-undo-after-page-up`), `c-pgup` there
+  (`note-undo-after-note-start`), `c-pgdn` on the last line
+  (`note-undo-after-note-end`), `c-q x` on the row it goes to
+  (`note-undo-after-window-end`), `c-q p` (`note-undo-after-previous`), and
+  `c-z` and `c-w` when they did move the window (`note-undo-after-scroll`,
+  `note-undo-after-scroll-up`).
+- `tab` below the first line ends it as well, and before it does its own
+  work: what was typed before the `tab` stays (`note-undo-after-tab`,
+  `note-undo-after-tab-overwrite`), and the spaces that the `tab` put in
+  are taken back (`note-undo-tab-spaces`), with what was typed after it
+  (`note-undo-after-tab-typed`).
+- A line break, a join and a deleted line are not taken back
+  (`note-undo-enter`, `note-undo-join`, `note-undo-line-deleted`), and
+  neither is the note's last line, which `c-y` only empties
+  (`note-undo-last-line-deleted`). What is typed after one of them is taken
+  back, to the line as it was left (`note-undo-after-enter`,
+  `note-undo-after-join`, `note-undo-after-join-above`,
+  `note-undo-after-line-deleted`).
+- After typing that wrapped the line the cursor is on a new line, and that
+  line comes back as the wrap left it (`note-undo-wrap`); right after the
+  wrap there is nothing to take back (`note-undo-at-wrap`). A character
+  typed beyond the margin, on a line longer than the margin, ends it even
+  when nothing can be wrapped: of 70 letters typed without a space none is
+  taken back (`note-undo-beyond-margin`).
 
 ## Spaces at the end of a note's line
 

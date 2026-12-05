@@ -1,0 +1,8 @@
+down
+c-pgdn
+c-q
+p
+end
+kp-
+c-q
+p

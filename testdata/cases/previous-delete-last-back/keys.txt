@@ -1,0 +1,9 @@
+c-pgdn
+c-pgup
+c-pgdn
+c-y
+c-q
+p
+text:x
+c-q
+p

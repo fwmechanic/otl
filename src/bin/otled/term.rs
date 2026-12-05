@@ -159,7 +159,7 @@ pub fn key_of(ev: &KeyEvent) -> Option<Key> {
     let base = match ev.code {
         KeyCode::Char(c) if keypad => Base::Keypad(c),
         KeyCode::Char(c) => Base::Char(typed(c, ev)),
-        KeyCode::Enter if keypad => Base::KeypadEnter,
+        // The keypad's Enter too.
         KeyCode::Enter => Base::Enter,
         KeyCode::Tab | KeyCode::BackTab => Base::Tab,
         KeyCode::Backspace => Base::Backspace,
@@ -232,13 +232,14 @@ mod tests {
         assert_eq!(name(KeyCode::Char('m'), ctrl, none), "c-m");
         assert_eq!(name(KeyCode::Enter, plain, none), "enter");
         assert_eq!(name(KeyCode::Enter, alt, none), "a-enter");
-        assert_eq!(name(KeyCode::Enter, plain, pad), "kpenter");
+        assert_eq!(name(KeyCode::Enter, plain, pad), "enter");
+        assert_eq!(name(KeyCode::Enter, alt, pad), "a-enter");
         assert_eq!(name(KeyCode::Char('h'), ctrl, none), "c-h");
         assert_eq!(name(KeyCode::Backspace, plain, none), "bksp");
         assert_eq!(name(KeyCode::Left, ctrl, none), "c-left");
         assert_eq!(name(KeyCode::Home, plain, pad), "home");
         assert_eq!(name(KeyCode::Char('='), ctrl | alt, none), "ca-=");
-        assert_eq!(name(KeyCode::F(2), plain, none), "f2");
+        assert_eq!(name(KeyCode::F(2), plain, none), "F2");
         assert_eq!(name(KeyCode::CapsLock, plain, none), "none");
     }
 

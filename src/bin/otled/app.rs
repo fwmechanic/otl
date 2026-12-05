@@ -23,15 +23,6 @@ enum Asking {
     Overwrite { leave: bool },
 }
 
-impl Asking {
-    fn question(self) -> &'static str {
-        match self {
-            Asking::Abandon => "Abandon changes? (Y/N)",
-            Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)",
-        }
-    }
-}
-
 /// The mark of a closed headline as it is drawn. The library has SKPlus's own
 /// character, code page 437's 16, which Unicode calls a pointer (U+25BA) and
 /// today's fonts draw as a flat arrowhead. In SKPlus's font it is a triangle
@@ -42,7 +33,6 @@ const CLOSED_AS_DRAWN: char = '▶';
 /// and a rule's from the text toward the background.
 const BAR_STRENGTH: f32 = 0.22;
 const RULE_STRENGTH: f32 = 0.5;
-
 /// The color that is `share` of the way from one color to another.
 fn between(from: Rgb, to: Rgb, share: f32) -> Color {
     let part = |from: u8, to: u8| {
@@ -61,8 +51,8 @@ struct Look {
     bar: Style,
     /// The marks before a headline: of a note, and of a closed headline.
     mark: Style,
-    /// A note's mark on the bar.
-    mark_on_bar: Style,
+    /// A mark on the bar keeps its color.
+    mark_on_band: bool,
     /// The dot for a changed outline.
     changed: Style,
     /// What otled says when it has not done what a key asked.
@@ -80,21 +70,21 @@ impl Look {
     /// the terminal dims them.
     fn new(colors: Option<Colors>) -> Look {
         let mark = Style::new().fg(Color::Cyan);
-        let (bar, mark_on_bar, rule) = match colors {
+        let (bar, rule) = match colors {
             Some(Colors { text, background }) => {
                 let bar = Style::new().bg(between(background, text, BAR_STRENGTH));
                 let rule = Style::new().fg(between(text, background, RULE_STRENGTH));
-                (bar, bar.patch(mark), rule)
+                (bar, rule)
             }
             None => {
-                let bar = Style::new().add_modifier(Modifier::REVERSED);
-                (bar, bar, Style::new().add_modifier(Modifier::DIM))
+                let reversed = Style::new().add_modifier(Modifier::REVERSED);
+                (reversed, Style::new().add_modifier(Modifier::DIM))
             }
         };
         Look {
             bar,
             mark,
-            mark_on_bar,
+            mark_on_band: colors.is_some(),
             changed: Style::new().fg(Color::Yellow),
             refusal: Style::new().fg(Color::Red),
             rule,
@@ -200,18 +190,26 @@ impl App {
         Ok(())
     }
 
+    /// What the status line asks while `asking` is open.
+    fn question(&self, asking: Asking) -> String {
+        match asking {
+            Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
+            Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+        }
+    }
+
     fn key(&mut self, key: Key) {
         if let Some(asking) = self.asking {
-            match key.base {
-                Base::Char('y' | 'Y') => {
-                    self.asking = None;
-                    match asking {
-                        Asking::Abandon => self.leaving = true,
-                        Asking::Overwrite { leave } => self.write(leave),
-                    }
-                }
-                Base::Char('n' | 'N') | Base::Esc => self.asking = None,
-                _ => {}
+            let yes = match key.base {
+                Base::Char('y' | 'Y') => true,
+                Base::Char('n' | 'N') | Base::Esc => false,
+                _ => return,
+            };
+            self.asking = None;
+            match (asking, yes) {
+                (Asking::Abandon, true) => self.leaving = true,
+                (Asking::Overwrite { leave }, true) => self.write(leave),
+                (_, false) => {}
             }
             return;
         }
@@ -223,6 +221,7 @@ impl App {
             Outcome::Leave => self.leaving = true,
             Outcome::Abandon if self.ed.changed() => self.asking = Some(Asking::Abandon),
             Outcome::Abandon => self.leaving = true,
+            Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
@@ -279,16 +278,17 @@ impl App {
         };
         for row in outline {
             // The bar runs on from the text to the window's edge.
+            let band = row.current.then_some(look.bar);
             let cells: Vec<char> = row.text.chars().collect();
-            let end = if row.current { width } else { cells.len() };
+            let end = if band.is_some() { width } else { cells.len() };
             lines.push(line_of((0..end).map(|col| {
-                let on_bar = row.current && col >= row.bar_from;
+                let band = band.filter(|_| col >= row.bar_from);
                 let mark = row.marks.contains(&col);
-                let style = match (on_bar, mark) {
-                    (true, true) => look.mark_on_bar,
-                    (true, false) => look.bar,
-                    (false, true) => look.mark,
-                    (false, false) => Style::new(),
+                let style = match (band, mark) {
+                    (Some(band), true) if look.mark_on_band => band.patch(look.mark),
+                    (Some(band), _) => band,
+                    (None, true) => look.mark,
+                    (None, false) => Style::new(),
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
@@ -298,7 +298,7 @@ impl App {
         }
         frame.render_widget(Paragraph::new(lines), area);
 
-        let at = match (question_end, note) {
+        let at = match (question_end, self.ed.note()) {
             (Some(col), _) => (col, 0),
             (None, Some(note)) => (note.cursor_col(), 1 + note.cursor_row()),
             (None, None) => (self.ed.cursor_col(), 1 + self.ed.cursor_row()),
@@ -330,7 +330,7 @@ impl App {
         let notice = self.ed.notice();
         let asks = self.asking.is_some() || notice.is_some();
         let (said, refused) = match (self.asking, notice, self.ed.prefix()) {
-            (Some(asking), _, _) => (asking.question().to_string(), false),
+            (Some(asking), _, _) => (self.question(asking), false),
             (None, Some(notice), _) => (notice.text().to_string(), !notice.is_question()),
             (None, None, Some(key)) => (key.to_string(), false),
             (None, None, None) => (self.message.clone(), self.refused),
@@ -360,7 +360,8 @@ impl App {
         // headline the start is kept, as much as there is room for.
         let others = taken(&parts) + if parts.is_empty() { 0 } else { 3 };
         let room = width.saturating_sub(others + len(&right));
-        let headline = self.ed.current().filter(|_| self.ed.note().is_some());
+        let noted = self.ed.note().is_some();
+        let headline = self.ed.current().filter(|_| noted);
         if let Some(headline) = headline {
             let text = headline.text.iter().map(|&b| screen_char(b));
             let shown: String = [MARK_NOTE, ' ']
@@ -412,6 +413,7 @@ impl App {
             put(&mut line, &text[first..], rest);
             put(&mut line, " ", plain);
         }
+        // The cursor: a space behind a question.
         let question_end = asks.then_some(line.len());
         if asks {
             put(&mut line, "  ", plain);
@@ -605,9 +607,9 @@ mod tests {
         assert!(draw(&mut app, 64, 6).rows[0].contains("Abandon changes? (Y/N)"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
         // (The file's name has given way to the message.)
-        keys(&mut app, "n f7");
+        keys(&mut app, "n f6");
         let (buffer, _) = cells(&mut app, 64, 6);
-        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ • Insert ═ f7 is not a command"));
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ • Insert ═ F6 is not a command"));
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Red),
             cols(13, 48, 0)
@@ -714,10 +716,10 @@ mod tests {
     #[test]
     fn a_key_that_is_not_a_command_is_named_on_the_status_line() {
         let (mut app, _scratch) = app("unknown");
-        keys(&mut app, "f7");
+        keys(&mut app, "f6");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ Insert ═ f7 is not a command in this version ═"),
+            rows[0].starts_with("═ T.OTL ═ Insert ═ F6 is not a command in this version ═"),
             "{}",
             rows[0]
         );
@@ -738,34 +740,34 @@ mod tests {
     #[test]
     fn in_a_narrow_window_the_name_gives_way_then_line_and_level() {
         let (mut app, _scratch) = app("narrow");
-        keys(&mut app, "f7");
+        keys(&mut app, "f6");
         // Of a path, as much of its end as there is room for.
         app.name = "some/where/T.OTL".to_string();
         assert_eq!(
             draw(&mut app, 88, 4).rows[0],
-            "═ some/where/T.OTL ═ Insert ═ f7 is not a command in this version ═ Line    1 Level  1 ═"
+            "═ some/where/T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
         );
         assert_eq!(
             draw(&mut app, 80, 4).rows[0],
-            "═ re/T.OTL ═ Insert ═ f7 is not a command in this version ═ Line    1 Level  1 ═"
+            "═ re/T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
         );
         assert_eq!(
             draw(&mut app, 77, 4).rows[0],
-            "═ T.OTL ═ Insert ═ f7 is not a command in this version ═ Line    1 Level  1 ═"
+            "═ T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
         );
         // The file's own name shows whole or not at all.
         assert_eq!(
             draw(&mut app, 76, 4).rows[0],
-            "═ Insert ═ f7 is not a command in this version ════════ Line    1 Level  1 ═"
+            "═ Insert ═ F6 is not a command in this version ════════ Line    1 Level  1 ═"
         );
         // Then the line and level go, and then the message is cut.
         assert_eq!(
             draw(&mut app, 68, 4).rows[0],
-            "═ Insert ═ f7 is not a command in this version ═════════════════════"
+            "═ Insert ═ F6 is not a command in this version ═════════════════════"
         );
         assert_eq!(
             draw(&mut app, 30, 4).rows[0],
-            "═ Insert ═ f7 is not a command"
+            "═ Insert ═ F6 is not a command"
         );
         // Without a message there is room.
         keys(&mut app, "down");
@@ -926,7 +928,7 @@ mod tests {
         let (mut app, _scratch) = app("note-refused");
         // F2 does nothing in SKPlus's window for a note either.
         keys(&mut app, "f9 f2");
-        assert_eq!(app.message, "f2 is not a command in this version");
+        assert_eq!(app.message, "F2 is not a command in this version");
         app.key(Key::new(Base::Char('€'), false, false, false));
         assert_eq!(app.message, "An .OTL file cannot hold the character €");
         assert!(!app.ed.changed());
