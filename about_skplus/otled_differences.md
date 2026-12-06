@@ -18,10 +18,12 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `ca-=` | *Headline Open All Levels*, as `c-kp+` |
 | `ca--` | *Headline Close All Levels*, as `c-kp-` |
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
-| `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser |
+| `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser; on a WikiWord, go to the headline that begins with it ("WikiWords") |
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
 | `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
 | `as-bksp` | put back the change that `a-bksp` took back last |
+| `a-right` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
+| `a-left` | leave the hoist |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -242,6 +244,40 @@ change:
   others) stay as the record of what SKPlus's undo does, and are not
   replayed. Six of them switch the typing mode too: with the 33 of "A
   headline's text", 118 of the 1,209 recordings are not replayed.
+
+## Hoisting
+
+SKPlus always has the whole outline in its window. otled can hoist a
+headline, as other outliners do (MORE had the name for it):
+
+- `a-right` hoists the cursor's headline. It stands at the window's top, on
+  the top level, with all that is under it, and nothing else of the outline
+  shows. The status line names it after the file, behind a `▲`, if the
+  window has room for both.
+- Every command then has these headlines for the whole outline: the keys
+  that move, the outline's start and end, new headlines, promote and
+  demote, the block commands, the time and date at the outline's end.
+  *Search Find* and *Search Replace* look in them alone.
+- A headline that is made beside the hoisted one, on its level, shows with
+  it, and is beside it afterwards.
+- `a-left` leaves the hoist: the outline is whole again, with the cursor on
+  the headline it is on and the window where it is. A headline can be
+  hoisted inside a hoist, and each `a-left` leaves one.
+- `a-right` on a headline that has everything in sight under it already
+  says "Nothing is outside this headline", and `a-left` with nothing
+  hoisted "No headline is hoisted".
+- What needs something outside the hoist leaves it: `a-bksp` and `as-bksp`
+  when the change they take back or put back is not inside it, and `a-h`
+  when the place of what it brings back is not under the hoisted headline.
+  A change inside the hoist is taken back inside it. (A headline that
+  `a-bksp` brings back right behind the hoist's last, on the hoisted
+  headline's level, shows beside it.)
+- Nothing of a hoist is in the file. A save writes the whole outline,
+  hoisted or not, with the cursor's bit where the cursor is, and otled
+  starts with the whole outline. The headlines outside stay as they were,
+  open or closed, marked or not.
+- Hoisting is no change: the dot does not come on for it, and `a-bksp` has
+  nothing to take back of it.
 
 ## Moving
 
@@ -533,6 +569,46 @@ is an ordinary note.
   up to that line's first space. SKPlus shows the same lines and leaves them
   as they are. The cost: a URL of exactly 248 characters, followed by a line
   that starts with text, is read as one with that line's first word.
+
+## WikiWords
+
+To SKPlus a word is a word. In otled a word can name a headline, as a
+WikiWord names a page in a wiki, and lead to it from wherever it stands.
+Nothing of it is in the file: a link is a word, and where it leads is found
+by looking.
+
+- A WikiWord is a word, which is a run of letters and digits, with two or
+  more capitals in it: `WikiWord`, `OTL`, `PDF`. Capitals count in telling
+  two apart: `OTL` is not `Otl`. Of code page 437's letters only the plain
+  ones are a word's, so an accented letter ends a word. A word inside a URL
+  or the path of a file belongs to that, and is no WikiWord.
+- A WikiWord's headline is a headline that begins with it: the word is the
+  first run of letters and digits in the headline's text. It is looked for
+  in the whole outline, also while a headline is hoisted.
+- A WikiWord that has a headline is underlined wherever else it stands, in
+  a headline's text and in a note's window. The word that a headline begins
+  with is that headline's name and not underlined there; a WikiWord that no
+  headline begins with is drawn as any word.
+- `a-u` is the key, as for a URL. It takes the first of these that is there,
+  in the outline and in a note's window:
+  - the URL or path that the cursor is in, in a note's window: it is opened
+    ("URLs");
+  - the WikiWord that the cursor is in or right behind, if a headline begins
+    with it, and it is not the word that the cursor's own headline begins
+    with: the cursor goes to that headline, at the start of its text, and
+    what hides the headline is opened. A note's window closes for it, and a
+    hoist that the headline is outside of is left. `c-q p` goes back;
+  - the URLs in the headline's note: opened, or listed if there are several;
+  - the WikiWord that the cursor is in, if no headline begins with it: otled
+    asks "No headline begins with ... Make one? (Y/N)", and Y makes it at
+    the outline's end, on the top level, with the cursor behind the word.
+    That is one change for `a-bksp`.
+- So with the cursor in an underlined word, on a headline whose note holds
+  a URL, `a-u` goes to the word's headline and does not open the URL.
+  Anywhere else on that headline it opens the URL.
+- If several headlines begin with the word, they are listed in the
+  outline's place, as several URLs are: `up` and `down` choose, `enter` goes
+  to the chosen one, `esc` goes back.
 
 ## The screen
 

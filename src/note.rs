@@ -10,6 +10,7 @@ use crate::history::History;
 use crate::key::{Base, Key, KeyGroup};
 use crate::outline::{cp437_byte, screen_char};
 use crate::url::{self, Url};
+use crate::wiki;
 use std::ops::Range;
 
 /// SKPlus's window for a note: the size the recordings were made at.
@@ -141,7 +142,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("esc", "Close the note"),
             ("c-c", "Copy note to the clipboard"),
             ("c-v", "Paste from the clipboard"),
-            ("a-u", "Open the URL at the cursor, or the note's"),
+            ("a-u", "Open a URL, or follow a WikiWord"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
             ("F1", "This list of keys"),
@@ -378,9 +379,35 @@ impl Note {
 
     /// For each row of the window, the columns of it that show a part of a URL.
     pub fn window_links(&self) -> Vec<Vec<Range<usize>>> {
+        self.in_window(self.urls().into_iter().flat_map(|url| url.parts))
+    }
+
+    /// The WikiWord that the cursor is in or right behind, if it is at one
+    /// (`crate::wiki`).
+    pub fn wiki_at_cursor(&self) -> Option<Vec<u8>> {
+        let at_cursor = |(row, at): &(usize, Range<usize>)| {
+            *row == self.row && at.start <= self.col && self.col <= at.end
+        };
+        let (row, at) = wiki::wiki_words(&self.lines).into_iter().find(at_cursor)?;
+        Some(self.lines[row][at].to_vec())
+    }
+
+    /// For each row of the window, the columns of it that show a WikiWord
+    /// that `is_name` knows: one that some headline begins with.
+    pub fn window_wiki(&self, is_name: impl Fn(&[u8]) -> bool) -> Vec<Vec<Range<usize>>> {
+        let words = wiki::wiki_words(&self.lines).into_iter();
+        self.in_window(words.filter(|(row, at)| is_name(&self.lines[*row][at.clone()])))
+    }
+
+    /// Columns of the note's lines as columns of the window's rows, as far as
+    /// the window shows them.
+    fn in_window(
+        &self,
+        parts: impl Iterator<Item = (usize, Range<usize>)>,
+    ) -> Vec<Vec<Range<usize>>> {
         let rows = self.lines.len().saturating_sub(self.top).min(self.rows);
         let mut links = vec![Vec::new(); rows];
-        for (row, cols) in self.urls().into_iter().flat_map(|url| url.parts) {
+        for (row, cols) in parts {
             let from = cols.start.max(self.left) - self.left;
             let to = cols
                 .end

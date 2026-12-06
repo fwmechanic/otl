@@ -36,6 +36,25 @@ enum Asking {
     /// address with a query string has a third answer: S puts it into the note
     /// without that.
     UrlIntoNote,
+    /// `a-u` on a WikiWord that no headline begins with (`App::wiki_word`):
+    /// Y makes the headline, at the outline's end.
+    MakeHeadline,
+}
+
+/// A row of the list that `a-u` puts in the outline's place: a URL of a note,
+/// or a headline that begins with a WikiWord, with its place in the outline.
+#[derive(Debug, Clone, PartialEq)]
+enum Listed {
+    Url(String),
+    Headline(usize, String),
+}
+
+impl Listed {
+    fn text(&self) -> &str {
+        match self {
+            Listed::Url(text) | Listed::Headline(_, text) => text,
+        }
+    }
 }
 
 /// How much of a pasted URL's query string the question shows, so that one
@@ -58,6 +77,8 @@ const OPTIONS_KEYS: &str = "Search Options: up, down; enter changes, esc goes ba
 
 /// What the status line says while the list of a note's URLs is up.
 const URL_LIST_KEYS: &str = "URLs: up, down; enter opens, c-c copies, esc goes back";
+/// And of the headlines that begin with a WikiWord.
+const HEADLINE_LIST_KEYS: &str = "Headlines: up, down; enter goes there, esc goes back";
 
 /// What the status line says while the list of what the saves took away is up.
 const LOST_KEYS: &str = "enter brings back, esc goes back";
@@ -407,6 +428,8 @@ enum Part {
     Name,
     /// The mark of a note and its headline's text, while the note is open.
     Headline,
+    /// The mark of a hoist and the hoisted headline's text.
+    Hoist,
     /// The dot for a changed outline.
     State,
     /// What otled says or asks.
@@ -415,6 +438,11 @@ enum Part {
 
 /// The dot for a changed outline: a save is owed.
 const CHANGED: &str = "●";
+
+/// The mark before a hoisted headline's text on the status line, and how
+/// much of the text is shown there.
+const MARK_HOIST: char = '▲';
+const HOIST_CHARS: usize = 30;
 
 /// The columns between two columns of the list of keys.
 const KEY_LIST_GAP: usize = 3;
@@ -509,14 +537,17 @@ pub struct App {
     /// A text that `c-c` copied, on its way to the host's clipboard.
     copied: Option<String>,
     /// The URLs of a note, listed in the outline's place for `a-u` to open one
-    /// of, and the one chosen.
-    urls: Option<(Vec<String>, usize)>,
+    /// of, or the headlines that begin with a WikiWord, for it to go to one;
+    /// and the one chosen.
+    urls: Option<(Vec<Listed>, usize)>,
     /// What the saves took away, listed in the outline's place for `a-h` to
     /// bring one back; and how many rows the list had when it was last drawn.
     lost: Option<LostList>,
     lost_page: usize,
     /// A URL pasted on a headline, while `Asking::UrlIntoNote` is open.
     pasted_url: Option<String>,
+    /// The WikiWord that has no headline, while `Asking::MakeHeadline` is open.
+    wiki_word: Option<String>,
     /// What opens a URL: the desktop, through xdg-open.
     opener: Opener,
     /// The home folder, for a path that starts with `~/`.
@@ -567,6 +598,7 @@ impl App {
             lost: None,
             lost_page: 1,
             pasted_url: None,
+            wiki_word: None,
             // No test ever reaches the desktop: each gives its own opener and
             // its own clipboard.
             #[cfg(not(test))]
@@ -638,6 +670,10 @@ impl App {
         match asking {
             Asking::Abandon => "Abandon changes? (Y/N)".to_string(),
             Asking::Overwrite { .. } => "The file changed on disk. Overwrite it? (Y/N)".to_string(),
+            Asking::MakeHeadline => {
+                let word = self.wiki_word.as_deref().unwrap_or_default();
+                format!("No headline begins with {word}. Make one? (Y/N)")
+            }
             Asking::UrlIntoNote => {
                 let url = self.pasted_url.as_deref().unwrap_or_default();
                 let answers = match url::query_start(url) {
@@ -738,13 +774,20 @@ impl App {
                 Base::Up => *chosen = chosen.saturating_sub(1),
                 Base::Down => *chosen = (*chosen + 1).min(urls.len() - 1),
                 Base::Char('c') if ctrl => {
-                    self.copied = Some(urls[*chosen].clone());
-                    self.say("Copied the URL");
+                    if let Listed::Url(url) = &urls[*chosen] {
+                        self.copied = Some(url.clone());
+                        self.say("Copied the URL");
+                    }
                 }
                 Base::Enter => {
-                    let url = urls.swap_remove(*chosen);
+                    let chosen = urls.swap_remove(*chosen);
                     self.urls = None;
-                    self.open(&url);
+                    match chosen {
+                        Listed::Url(url) => self.open(&url),
+                        Listed::Headline(at, _) => {
+                            self.ed.go_to_headline(at);
+                        }
+                    }
                 }
                 Base::Esc => self.urls = None,
                 _ => {}
@@ -773,6 +816,11 @@ impl App {
             match (asking, yes) {
                 (Asking::Abandon, true) => self.leaving = true,
                 (Asking::Overwrite { leave }, true) => self.write(leave),
+                (Asking::MakeHeadline, true) => {
+                    let word = self.wiki_word.take().unwrap_or_default();
+                    self.ed.make_headline(&word);
+                    self.say(format!("Made the headline {word}, at the outline's end"));
+                }
                 (Asking::UrlIntoNote, _) => {
                     let mut url = self.pasted_url.take().unwrap_or_default();
                     let left_out = strip.map_or(0, |at| url[at..].chars().count());
@@ -830,6 +878,8 @@ impl App {
             Outcome::NoPrevious => self.refuse("No previous position"),
             Outcome::NothingToUndo => self.refuse("No change to take back"),
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
+            Outcome::NothingToHoist => self.refuse("Nothing is outside this headline"),
+            Outcome::NotHoisted => self.refuse("No headline is hoisted"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
@@ -964,12 +1014,31 @@ impl App {
         if let Some(url) = self.ed.url_at_cursor() {
             return self.open(&url);
         }
+        // A WikiWord at the cursor that a headline begins with comes before
+        // the note's URLs: the cursor goes to that headline, or to one chosen
+        // from a list if several begin with the word. A WikiWord without a
+        // headline comes after them.
+        let wiki = self.ed.wiki_at_cursor();
+        if let Some(wiki) = wiki.as_ref().filter(|wiki| !wiki.headlines.is_empty()) {
+            let mut headlines = wiki.headlines.clone();
+            if headlines.len() == 1 {
+                self.ed.go_to_headline(headlines.remove(0).0);
+            } else {
+                let listed = |(at, text)| Listed::Headline(at, text);
+                self.urls = Some((headlines.into_iter().map(listed).collect(), 0));
+            }
+            return;
+        }
         let mut urls = self.ed.urls();
-        match urls.len() {
-            0 if self.ed.note().is_some() => self.refuse("No URL in this note"),
-            0 => self.refuse("No URL in this headline's note"),
-            1 => self.open(&urls.remove(0)),
-            _ => self.urls = Some((urls, 0)),
+        match (urls.len(), wiki) {
+            (0, Some(wiki)) => {
+                self.wiki_word = Some(wiki.word);
+                self.asking = Some(Asking::MakeHeadline);
+            }
+            (0, None) if self.ed.note().is_some() => self.refuse("No URL in this note"),
+            (0, None) => self.refuse("No URL in this headline's note"),
+            (1, _) => self.open(&urls.remove(0)),
+            _ => self.urls = Some((urls.into_iter().map(Listed::Url).collect(), 0)),
         }
     }
 
@@ -1055,7 +1124,7 @@ impl App {
             let first = (chosen + 2).saturating_sub(height);
             chosen_row = Some(1 + chosen - first);
             for (n, url) in urls.iter().enumerate().skip(first).take(height - 1) {
-                let cells = [' ', ' '].into_iter().chain(url.chars()).take(width);
+                let cells = [' ', ' '].into_iter().chain(url.text().chars()).take(width);
                 let cells: Vec<char> = cells.collect();
                 let end = if n == *chosen { width } else { cells.len() };
                 lines.push(line_of((0..end).map(|col| {
@@ -1124,6 +1193,12 @@ impl App {
             // A URL in the note is set off, and so is the text that a Search
             // Replace asks about.
             let links = note.window_links();
+            // And so is a WikiWord that a headline begins with.
+            let wiki = self.ed.note_wiki_links();
+            let links = links
+                .into_iter()
+                .zip(wiki)
+                .map(|(urls, wiki)| [urls, wiki].concat());
             let asked = self.ed.note_asked();
             let rows = note.window().into_iter().zip(links).enumerate();
             for (at, (row, links)) in rows {
@@ -1167,6 +1242,11 @@ impl App {
                     (Some(band), _) => band,
                     (None, true) => look.mark,
                     (None, false) => Style::new(),
+                };
+                // A WikiWord that a headline begins with is a link.
+                let style = match row.links.iter().any(|link| link.contains(&col)) {
+                    true => style.patch(look.link),
+                    false => style,
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
@@ -1305,7 +1385,13 @@ impl App {
             }
             // The list of URLs says its keys, unless one of them just said more.
             (None, None, None, None) if self.urls.is_some() && self.message.is_empty() => {
-                (URL_LIST_KEYS.to_string(), false)
+                let headlines = self.urls.as_ref().is_some_and(|(listed, _)| {
+                    matches!(listed.first(), Some(Listed::Headline(..)))
+                });
+                match headlines {
+                    true => (HEADLINE_LIST_KEYS.to_string(), false),
+                    false => (URL_LIST_KEYS.to_string(), false),
+                }
             }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
@@ -1341,6 +1427,19 @@ impl App {
         }
         let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
         let file = name.iter().rev().take_while(|&&c| c != '/').count();
+        // A hoisted headline is named after the file, its start at least, if
+        // the window has room for both.
+        let hoisted = self.ed.hoisted().filter(|_| headline.is_none() && !listed);
+        let hoisted = hoisted.map(|h| {
+            let text = h.text.iter().map(|&b| screen_char(b)).take(HOIST_CHARS);
+            let shown: String = [MARK_HOIST, ' '].into_iter().chain(text).collect();
+            shown.trim_end().to_string()
+        });
+        let mut room = room;
+        if let Some(hoisted) = hoisted.filter(|shown| room >= file + 3 + len(shown)) {
+            room -= 3 + len(&hoisted);
+            parts.insert(0, (Part::Hoist, hoisted));
+        }
         if headline.is_none() && room >= file && !listed {
             let name: String = name[name.len().saturating_sub(room)..].iter().collect();
             parts.insert(0, (Part::Name, name));
@@ -1364,7 +1463,7 @@ impl App {
             // The first character of a note's headline is a mark.
             let first = text.chars().next().map_or(0, char::len_utf8);
             let (mark, rest) = match part {
-                Part::Headline => (look.mark, plain),
+                Part::Headline | Part::Hoist => (look.mark, plain),
                 Part::State => (look.changed, look.changed),
                 Part::Said if refused => (look.refusal, look.refusal),
                 Part::Name | Part::Said => (plain, plain),
@@ -1670,7 +1769,7 @@ mod tests {
     fn f1_lists_the_keys_until_the_next_key() {
         let (mut app, _scratch) = app("keys");
         keys(&mut app, "down f1");
-        let Drawn { rows, cursor, bar } = draw(&mut app, 120, 42);
+        let Drawn { rows, cursor, bar } = draw(&mut app, 120, 46);
         assert!(
             rows[0].starts_with("═ Keys in the outline: any key goes back   ═"),
             "{}",
@@ -1696,7 +1795,7 @@ mod tests {
             "  c-q b          Go to Start of Block                Notes"
         );
         assert_eq!(rows[15..18], [
-            "  left, c-s      Go to Previous Character              a-u            Open the URL in the note",
+            "  left, c-s      Go to Previous Character              a-u            Follow a WikiWord, or open a URL",
             "  right, a-d     Go to Next Character",
             "  c-a            Go to Previous Word                 Searching",
         ]);
@@ -1728,10 +1827,12 @@ mod tests {
             "  a-bksp         Undo last change to the outline       F2, c-k d      Save Outline to File",
             "  as-bksp        Redo it                               a-h            Bring back what a save took away",
         ]);
-        assert_eq!(
-            rows[41],
-            "                                                       F1             This list of keys"
-        );
+        assert_eq!(rows[39..43], [
+            "                                                       esc            Leave, saving a changed outline",
+            "Hoist                                                  c-k q          Leave without saving",
+            "  a-right        Hoist Headline: work in it alone      F1             This list of keys",
+            "  a-left         Leave the hoist",
+        ]);
         // Every command is there, under its keys.
         let all = rows.join("\n");
         for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
@@ -1742,7 +1843,7 @@ mod tests {
             );
         }
         // The titles are bold, and nothing else is.
-        let (buffer, _) = cells(&mut app, 120, 42);
+        let (buffer, _) = cells(&mut app, 120, 46);
         let bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
         assert_eq!(bold[..6], (0..6).map(|x| (x, 1)).collect::<Vec<_>>());
         let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
@@ -3257,6 +3358,129 @@ mod tests {
 
     /// The undo says when it has nothing to take back or to put back, and
     /// nothing when it did its work: the outline's, and a note's.
+    /// `a-u` on a WikiWord goes to the headline that begins with it, from a
+    /// list if several do, and asks whether to make one if none does. A
+    /// WikiWord that has a headline is underlined, and comes before the
+    /// note's URL.
+    #[test]
+    fn a_u_follows_a_wiki_word() {
+        let (mut app, _scratch) = app("wiki");
+        let opened = opened(&mut app);
+        keys(&mut app, "O T L space down end space O T L");
+        assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
+        // The word is underlined where it is a link, and nowhere else.
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
+        assert_eq!(
+            where_cells(&buffer, underlined),
+            [(11, 2), (12, 2), (13, 2)]
+        );
+
+        // It comes before a URL in the headline's note: the cursor goes to
+        // the word's headline, and nothing is opened.
+        app.ed.paste_url("https://a.example/x").unwrap();
+        keys(&mut app, "a-u");
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
+        assert!(opened.borrow().is_empty() && app.message.is_empty());
+        // Back, and with the cursor off the word, `a-u` opens the URL.
+        keys(&mut app, "c-q p home a-u");
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
+        assert_eq!(opened.borrow()[..], ["https://a.example/x"]);
+
+        // Several headlines begin with the word: they are listed in the
+        // outline's place, and `enter` goes to the chosen one.
+        keys(&mut app, "c-pgdn home O T L space c-pgup down end a-u");
+        assert!(app.urls.is_some());
+        let rows = draw(&mut app, 70, 12).rows;
+        assert!(
+            rows[0].starts_with("═ ● ═ Headlines: up, down; enter goes there, esc goes back ═"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(rows[1..4], ["  OTL A top", "  OTL F open leaf", ""]);
+        keys(&mut app, "down enter");
+        assert!(app.urls.is_none());
+        assert_eq!(app.ed.line_and_level(), Some((7, 1)));
+
+        // No headline begins with the word, and the note has no URL: `a-u`
+        // asks, and Y makes the headline at the outline's end.
+        keys(&mut app, "end space P D F a-u");
+        assert_eq!(app.asking, Some(Asking::MakeHeadline));
+        let rows = draw(&mut app, 70, 12).rows;
+        assert!(
+            rows[0].contains("No headline begins with PDF. Make one? (Y/N)"),
+            "{}",
+            rows[0]
+        );
+        keys(&mut app, "y");
+        assert_eq!(app.asking, None);
+        assert_eq!(app.ed.headlines().len(), 8);
+        assert_eq!(app.ed.headlines()[7].text, b"PDF");
+        assert_eq!(app.ed.line_and_level(), Some((8, 1)));
+        assert_eq!(app.message, "Made the headline PDF, at the outline's end");
+        // N makes none.
+        keys(&mut app, "space X Y a-u n");
+        assert_eq!((app.asking, app.ed.headlines().len()), (None, 8));
+        assert_eq!(opened.borrow().len(), 1);
+    }
+
+    /// A hoisted headline is all that the window shows, on the top level, and
+    /// the status line names it after the file. A save writes the whole
+    /// outline all the same.
+    #[test]
+    fn a_hoist_shows_the_headline_alone_and_names_it() {
+        let (mut app, scratch) = app("hoist");
+        keys(&mut app, "a-left");
+        assert_eq!(app.message, "No headline is hoisted");
+        assert!(app.refused);
+        keys(&mut app, "down a-right");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(rows[0].starts_with("═ T.OTL ═ ▲ B mid ═══"), "{}", rows[0]);
+        assert_eq!(
+            rows[1..5],
+            ["  ▌B mid", "     C deep", "       D deepest", ""]
+        );
+        // Nothing is outside it now that it could be hoisted out of.
+        keys(&mut app, "a-right");
+        assert_eq!(app.message, "Nothing is outside this headline");
+        assert!(app.refused && !app.ed.changed());
+        // In a window too narrow for all of the line, the hoisted headline's
+        // name gives way before the file's.
+        let narrow = draw(&mut app, 50, 12).rows;
+        assert!(
+            narrow[0].starts_with("═ T.OTL ═ Nothing is outside this headline ═"),
+            "{}",
+            narrow[0]
+        );
+
+        // A save writes the whole outline.
+        keys(&mut app, "x f2");
+        let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
+        assert_eq!(saved.headlines().len(), 7);
+        assert_eq!(saved.headlines()[1].text, b"xB mid");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ xB mid ═ Saved ═"),
+            "{}",
+            rows[0]
+        );
+
+        // Left, the outline is whole, and the window is where it was.
+        keys(&mut app, "a-left");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert_eq!(
+            rows[1..5],
+            [
+                "    ▌xB mid",
+                "       C deep",
+                "         D deepest",
+                "     B2 mid leaf"
+            ]
+        );
+    }
+
     #[test]
     fn an_undo_says_when_it_has_nothing() {
         let (mut app, _scratch) = app("note-undo");
