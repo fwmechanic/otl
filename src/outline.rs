@@ -387,7 +387,6 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Inserting",
         commands: &[
-            ("ins, a-v", "Options Insert Mode"),
             ("c-i", "Insert Tab"),
             ("c-d, c-q t", "Insert Time & Date at Cursor"),
             ("c-q u", "Insert Time & Date at End of File"),
@@ -517,7 +516,6 @@ enum Command {
     NextWord,
     StartOfLine,
     EndOfLine,
-    InsertMode,
     InsertTab,
     DeletePreviousChar,
     DeleteChar,
@@ -607,8 +605,6 @@ pub struct Editor {
     /// The column at the window's left edge: more than 0 once the cursor has gone
     /// beyond the window's width.
     left: usize,
-    /// Typing replaces the characters under the cursor instead of pushing them on.
-    overwrite: bool,
     /// What *Delete Undo Headline* brings back: the text of the cursor's headline
     /// before the changes that are not final yet. `None` when there are none.
     undo: Option<Vec<u8>>,
@@ -629,11 +625,9 @@ pub struct Editor {
     /// to it. What it changes is in the headline at once.
     note: Option<Note>,
     /// The size of a note's window (SKPlus's own is 8 by 48, over the outline's
-    /// corner), and whether typing overwrites in it: the Notepad has its own
-    /// mode, which a note's window takes over from the one before it.
+    /// corner).
     note_rows: usize,
     note_cols: usize,
-    note_overwrite: bool,
     /// Where the cursor goes once SKPlus's box is taken away (a refused *Block
     /// Copy*).
     after_box: Option<usize>,
@@ -708,7 +702,6 @@ impl Editor {
             previous: None,
             col: 0,
             left: 0,
-            overwrite: false,
             undo: None,
             rows: SKPLUS_ROWS,
             cols: SKPLUS_COLS,
@@ -719,7 +712,6 @@ impl Editor {
             note: None,
             note_rows: SKPLUS_NOTE_ROWS,
             note_cols: SKPLUS_NOTE_COLS,
-            note_overwrite: false,
             after_box: None,
             block_shown: false,
             search: Search::default(),
@@ -817,16 +809,6 @@ impl Editor {
         self.changed = changed;
     }
 
-    /// Typing replaces characters (`ins` or `a-v` turns it on and off). The
-    /// outline and the notes each have their own mode; this is the one of the
-    /// window that is open.
-    pub fn overwrite(&self) -> bool {
-        match &self.note {
-            Some(note) => note.overwrite(),
-            None => self.overwrite,
-        }
-    }
-
     /// The note whose window is open, if one is.
     pub fn note(&self) -> Option<&Note> {
         self.note.as_ref()
@@ -884,12 +866,11 @@ impl Editor {
     ///
     /// With a note's window open, all of it goes into the note at the cursor.
     /// In the outline, one line goes into the text of the cursor's headline at
-    /// the cursor, inserted whatever the typing mode. Several lines go to the
-    /// end of that headline's note, on a line of their own, for a headline is one
-    /// line; but if the headline has no text yet, the first line becomes its
-    /// text and the rest goes into the note. A line the headline has no room
-    /// for goes into the note as well. Empty lines before and after the text
-    /// are left out there.
+    /// the cursor. Several lines go to the end of that headline's note, on a
+    /// line of their own, for a headline is one line; but if the headline has
+    /// no text yet, the first line becomes its text and the rest goes into the
+    /// note. A line the headline has no room for goes into the note as well.
+    /// Empty lines before and after the text are left out there.
     ///
     /// Characters are taken as typed ones are (`cp437_byte`), and a tab becomes
     /// spaces up to the next tab stop.
@@ -1011,11 +992,10 @@ impl Editor {
 
     /// *Insert Time & Date at Cursor* (`c-d`, `c-q t`): the text, which the
     /// program has from its clock, goes into the headline at the cursor, or
-    /// into the open note. Nothing is typed over, whatever the typing mode,
-    /// and what was typed before is final, and so is this: *Delete Undo
-    /// Headline* takes neither back. A headline that has no room for all of
-    /// it gets none of it (SKPlus puts it in and cuts the headline off behind
-    /// its 255th character).
+    /// into the open note. What was typed before is final, and so is this:
+    /// *Delete Undo Headline* takes neither back. A headline that has no room
+    /// for all of it gets none of it (SKPlus puts it in and cuts the headline
+    /// off behind its 255th character).
     pub fn date(&mut self, text: &str) -> Outcome {
         if self.notice.is_some() || self.prompt.is_some() {
             return Outcome::Done;
@@ -1179,7 +1159,7 @@ impl Editor {
     ) -> Result<Pasted, NotPasted> {
         // The note's undo takes the paste back like any other change.
         let h = &mut self.lines[self.cur];
-        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols, false);
+        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols);
         note.set_history(std::mem::take(&mut h.note_history));
         let (step, added) = note.paste_at_end(lines);
         h.note_history = note.take_history();
@@ -1483,8 +1463,6 @@ impl Editor {
             Base::Char('f') if ctrl => NextWord,
             Base::Home if none => StartOfLine,
             Base::End if none => EndOfLine,
-            Base::Insert if none => InsertMode,
-            Base::Char('v') if alt => InsertMode,
             // Not the tab key, which is Headline Demote.
             Base::Char('i') if ctrl => InsertTab,
             Base::Backspace if none => DeletePreviousChar,
@@ -1538,13 +1516,13 @@ impl Editor {
             Base::Char(c) | Base::Keypad(c) if none => return self.type_char(c),
             _ => return Outcome::Unknown(key),
         };
-        // Characters and these six keys leave the changes to a headline open to
+        // Characters and these five keys leave the changes to a headline open to
         // *Delete Undo Headline*. Every other command makes them final before it
         // does anything, also `c-s`, `a-d` (SKPlus's `c-d`) and `c-g`, which
         // otherwise do what `left`, `right` and `del` do.
         let plain = matches!(
             key.base,
-            Base::Left | Base::Right | Base::Home | Base::End | Base::Insert | Base::Delete
+            Base::Left | Base::Right | Base::Home | Base::End | Base::Delete
         );
         if !plain {
             self.make_final();
@@ -1605,10 +1583,6 @@ impl Editor {
     }
 
     fn run(&mut self, command: Command) -> Outcome {
-        if command == Command::InsertMode {
-            self.overwrite = !self.overwrite;
-            return Outcome::Done;
-        }
         // Without headlines there is nothing to move over, open, close or
         // change. The boxes of the search commands open all the same.
         let asks = matches!(
@@ -1623,7 +1597,6 @@ impl Editor {
             self.previous = Some(self.cur);
         }
         match command {
-            Command::InsertMode => {}
             Command::PreviousChar => self.previous_char(),
             Command::NextChar => self.next_char(),
             Command::PreviousWord => self.previous_word(),
@@ -2032,7 +2005,7 @@ impl Editor {
         let h = &mut self.lines[at.head];
         let mut note = open.unwrap_or_else(|| {
             let (rows, cols) = (self.note_rows, self.note_cols);
-            let mut note = Note::open(h.note.as_deref(), rows, cols, self.note_overwrite);
+            let mut note = Note::open(h.note.as_deref(), rows, cols);
             note.set_history(std::mem::take(&mut h.note_history));
             note
         });
@@ -2315,12 +2288,7 @@ impl Editor {
     /// one if it has none.
     fn open_note(&mut self) {
         let h = &mut self.lines[self.cur];
-        let mut note = Note::open(
-            h.note.as_deref(),
-            self.note_rows,
-            self.note_cols,
-            self.note_overwrite,
-        );
+        let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols);
         note.set_history(std::mem::take(&mut h.note_history));
         self.note = Some(note);
         self.search.in_note = false;
@@ -2373,7 +2341,6 @@ impl Editor {
     fn note_key(&mut self, first: Option<Key>, key: Key) -> Outcome {
         let note = self.note.as_mut().expect("a note's window is open");
         let step = note.key(first, key);
-        self.note_overwrite = note.overwrite();
         if note.edited() {
             self.lines[self.cur].note = note.bytes();
             self.changed = true;
@@ -2785,34 +2752,25 @@ impl Editor {
 
     fn put(&mut self, byte: u8) -> Outcome {
         let (pos, len) = (self.pos(), self.text().len());
-        let replaces = self.overwrite && pos < len;
         // The cursor cannot go beyond the place after the last character a headline
         // can hold, so nothing can be typed there.
-        if pos >= MAX_TEXT_CHARS || (!replaces && len >= MAX_TEXT_CHARS) {
+        if pos >= MAX_TEXT_CHARS || len >= MAX_TEXT_CHARS {
             return Outcome::Full;
         }
         self.change(|text| {
             if pos > len {
                 text.resize(pos, b' ');
             }
-            if replaces {
-                text[pos] = byte;
-            } else {
-                text.insert(pos, byte);
-            }
+            text.insert(pos, byte);
         });
         self.col += 1;
         Outcome::Done
     }
 
-    /// *Insert Tab*: spaces up to the next tab stop; in overwrite mode only the
-    /// cursor goes there. The stops are eight columns apart.
+    /// *Insert Tab*: spaces up to the next tab stop. The stops are eight columns
+    /// apart.
     fn insert_tab(&mut self) {
         let stop = TEXT_COL + ((self.col - TEXT_COL) / TAB + 1) * TAB;
-        if self.overwrite {
-            self.col = stop.min(self.text_col(self.cur) + MAX_TEXT_CHARS);
-            return;
-        }
         while self.col < stop && self.put(b' ') == Outcome::Done {}
     }
 
@@ -3466,8 +3424,9 @@ mod tests {
             let (want, got) = (screen.changed, note.changed());
             wrong.push(format!("changed: SKPlus {want}, here {got}"));
         }
-        if note.overwrite() == screen.insert {
-            wrong.push(format!("insert mode: SKPlus {}", screen.insert));
+        // otled has no overwrite mode; no case that is replayed ends in it.
+        if !screen.insert {
+            wrong.push("insert mode: SKPlus false".to_string());
         }
         if let Some(want) = screen.cursor {
             let got = (note.cursor_row(), note.cursor_col());
@@ -3483,13 +3442,14 @@ mod tests {
     }
 
     /// otled's key for a key of a recording. The recordings hold SKPlus's keys,
-    /// and three of its commands are on other keys here: `c-c` and `c-v` are
-    /// the keys of the host's clipboard and `c-d` types the time and date, and
-    /// what SKPlus does on them is on `a-c`, `a-v` and `a-d`
-    /// (about_skplus/otled_differences.md, "Keys that SKPlus has for something
-    /// else"). The second key of `c-k` or `c-q` is the same in both.
+    /// and two of its commands are on other keys here: `c-c` is a key of the
+    /// host's clipboard and `c-d` types the time and date, and what SKPlus does
+    /// on them is on `a-c` and `a-d` (about_skplus/otled_differences.md, "Keys
+    /// that SKPlus has for something else"). The second key of `c-k` or `c-q`
+    /// is the same in both. (`c-v`, the clipboard's other key, is SKPlus's
+    /// *Options Insert Mode*: see `switches_typing_mode`.)
     fn otled_key(key: Key, second: bool) -> Key {
-        let moved = matches!(key.base, Base::Char('c' | 'v' | 'd')) && key.ctrl && !key.alt;
+        let moved = matches!(key.base, Base::Char('c' | 'd')) && key.ctrl && !key.alt;
         match moved && !second {
             true => Key::new(key.base, false, true, false),
             false => key,
@@ -3544,6 +3504,25 @@ mod tests {
             }
             None => row.to_string(),
         }
+    }
+
+    /// How many recordings switch SKPlus's typing mode.
+    const TYPING_MODE_CASES: usize = 33;
+
+    /// Whether a recording's keys switch SKPlus's typing mode (*Options Insert
+    /// Mode*: `ins`, or `c-v` when it is not the second key of `c-k` or `c-q`).
+    /// otled has no such mode, typing always inserts, and such a case is not
+    /// replayed: it stays as the record of what SKPlus does in overwrite mode
+    /// (about_skplus/otled_differences.md, "A headline's text").
+    fn switches_typing_mode(keys: &str) -> bool {
+        let mut second = false;
+        for token in keys.lines() {
+            if !second && matches!(token, "ins" | "c-v") {
+                return true;
+            }
+            second = !second && matches!(token, "c-k" | "c-q");
+        }
+        false
     }
 
     /// Replay one recorded case; say what differs from SKPlus, if anything. Each
@@ -3685,8 +3664,9 @@ mod tests {
             let (want, got) = (screen.changed, ed.changed());
             wrong.push(format!("changed: SKPlus {want}, here {got}"));
         }
-        if ed.overwrite() == screen.insert {
-            wrong.push(format!("insert mode: SKPlus {}", screen.insert));
+        // otled has no overwrite mode; no case that is replayed ends in it.
+        if !screen.insert {
+            wrong.push("insert mode: SKPlus false".to_string());
         }
         // With a box up the cursor is in the box.
         if let Some(want) = screen.cursor.filter(|_| screen.notice.is_none()) {
@@ -3768,7 +3748,7 @@ mod tests {
     }
 
     /// A paste of one line goes into the headline's text at the cursor, as if
-    /// typed in insert mode.
+    /// typed.
     #[test]
     fn a_paste_of_one_line_goes_into_the_text() {
         let mut ed = Editor::new();
@@ -3784,8 +3764,6 @@ mod tests {
         assert_eq!(ed.paste("12\n"), Ok(IN_TEXT));
         assert_eq!(ed.paste("\r\n\r\n34\r\n\r\n"), Ok(IN_TEXT));
         assert_eq!(ed.headlines()[0].text, b"abX1234c");
-        // Typing overwrites: a paste inserts all the same.
-        keys(&mut ed, "ins");
         assert_eq!(ed.paste("-"), Ok(IN_TEXT));
         assert_eq!(ed.headlines()[0].text, b"abX1234-c");
         // Delete Undo Headline takes it back with what was typed.
@@ -4318,8 +4296,7 @@ mod tests {
             [Outcome::Prefix, Outcome::DateAtEnd]
         );
         assert!(!ed.changed());
-        // At the cursor, which goes behind it; in overwrite mode too.
-        keys(&mut ed, "ins");
+        // At the cursor, which goes behind it.
         assert_eq!(ed.date(date), Outcome::Done);
         assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
         assert_eq!(ed.cursor_col(), 3 + 1 + date.len());
@@ -4925,7 +4902,8 @@ mod tests {
     }
 
     /// `c-v` asks for a paste: in the outline, in a note, and in a box that asks
-    /// for a text. What SKPlus has on `c-c` and `c-v` is on `a-c` and `a-v`.
+    /// for a text. What SKPlus has on `c-c` is on `a-c`; what it has on `c-v`,
+    /// its overwrite mode, is not in otled.
     #[test]
     fn the_clipboard_s_keys() {
         use Outcome::{Done, Paste, Prefix};
@@ -4946,17 +4924,23 @@ mod tests {
         assert_eq!(ed.line_and_level().map(|at| at.0), Some(7));
         assert!(!ed.changed());
 
-        // Go to Next Screen and Options Insert Mode, on their keys here.
+        // Go to Next Screen, on its key here.
         let after = |pressed: &str| {
             let mut ed = editor("view-close-all");
             ed.set_size(3, 40);
             keys(&mut ed, pressed);
-            (ed.line_and_level(), ed.overwrite())
+            ed.line_and_level()
         };
         assert_eq!(after("a-c"), after("pgdn"));
         assert_ne!(after("a-c"), after("up"));
-        assert_eq!(after("a-v"), after("ins"));
-        assert!(after("a-v").1);
+        // SKPlus's other command on these keys, Options Insert Mode, is not in
+        // otled, on no key: typing always inserts.
+        for key in ["ins", "a-v"] {
+            let mut ed = editor("view-close-all");
+            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
+            keys(&mut ed, "f9");
+            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
+        }
         // And in a note.
         let in_note = |pressed: &str| {
             let mut ed = Editor::new();
@@ -4966,13 +4950,10 @@ mod tests {
                 "f9 a enter b enter c enter d enter e enter f c-pgup",
             );
             keys(&mut ed, pressed);
-            let note = ed.note().unwrap();
-            (note.line_and_col(), note.overwrite())
+            ed.note().unwrap().line_and_col()
         };
         assert_eq!(in_note("a-c"), in_note("pgdn"));
         assert_ne!(in_note("a-c"), in_note("up"));
-        assert_eq!(in_note("a-v"), in_note("ins"));
-        assert!(in_note("a-v").1);
     }
 
     /// A note of the most bytes the file can hold is saved whole and comes back
@@ -5009,14 +4990,14 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 80] = [
+        const KEYS: [&str; 79] = [
             "c-q", "f", "o", "c-l", "c-l", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7",
             "f8", "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left",
             "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter",
             "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down",
             "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-",
-            "ins", "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home",
-            "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t", "u",
+            "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end",
+            "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t", "u",
         ];
         let mut seed: u32 = 1988;
         for round in 0..300 {
@@ -5135,7 +5116,7 @@ mod tests {
         }
         // What a note's undo would take back is what was done to that note.
         let fits = |h: &Headline| {
-            let mut note = Note::open(h.note.as_deref(), 2, 2, false);
+            let mut note = Note::open(h.note.as_deref(), 2, 2);
             note.set_history(h.note_history.clone());
             note.history_fits()
         };
@@ -5314,11 +5295,10 @@ mod tests {
         assert_eq!(ed.headlines()[1].text, b"sho   rt");
         assert_eq!(ed.cursor_col(), 5);
         assert_eq!(
-            keys(&mut ed, "c-q c-d a-v text:Z"),
-            [Outcome::Prefix, Outcome::Done, Outcome::Done, Outcome::Done]
+            keys(&mut ed, "c-q c-d text:Z"),
+            [Outcome::Prefix, Outcome::Done, Outcome::Done]
         );
         assert_eq!(ed.headlines()[1].text, b"sho   rtZ");
-        assert!(ed.overwrite());
     }
 
     /// The list that `f1` shows has every key that is a command and no other,
@@ -5672,8 +5652,14 @@ mod tests {
         dirs.sort();
         assert!(!dirs.is_empty());
         let mut failed = Vec::new();
+        let mut typing_mode = Vec::new();
         for dir in &dirs {
             let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            let keys = fs::read_to_string(dir.join("keys.txt")).expect("keys.txt");
+            if switches_typing_mode(&keys) {
+                typing_mode.push(name);
+                continue;
+            }
             let wrong = std::panic::catch_unwind(|| replay(dir))
                 .unwrap_or_else(|_| vec!["panicked".to_string()]);
             let parts: Vec<&str> = wrong.iter().map(|w| w.split(':').next().unwrap()).collect();
@@ -5688,7 +5674,10 @@ mod tests {
         }
         for (name, _) in DIFFERENT_ON_PURPOSE {
             assert!(cases.join(name).is_dir(), "{name}: no such case");
+            let replayed = !typing_mode.iter().any(|case| case == name);
+            assert!(replayed, "{name}: not replayed, so nothing differs");
         }
+        assert_eq!(typing_mode.len(), TYPING_MODE_CASES, "{typing_mode:?}");
         assert!(
             failed.is_empty(),
             "{} of {} cases differ from SKPlus:\n{}",

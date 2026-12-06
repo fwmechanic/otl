@@ -265,6 +265,20 @@ const RULE_STRENGTH: f32 = 0.5;
 /// background.
 const PALE_STRENGTH: f32 = 0.5;
 
+/// The color of the dot for a changed outline.
+const AMBER: Rgb = (0xe0, 0xa0, 0x30);
+/// How far the ground around that dot is from the terminal's background toward
+/// amber.
+const CHANGED_STRENGTH: f32 = 0.3;
+/// How far the dot is from amber toward the terminal's text color, on a light
+/// background.
+const CHANGED_DARKER: f32 = 0.4;
+
+/// How light a color is, from 0 to 255.
+fn luma(color: Rgb) -> f32 {
+    0.299 * f32::from(color.0) + 0.587 * f32::from(color.1) + 0.114 * f32::from(color.2)
+}
+
 /// The color that is `share` of the way from one color to another.
 fn between(from: Rgb, to: Rgb, share: f32) -> Color {
     let part = |from: u8, to: u8| {
@@ -277,6 +291,7 @@ fn between(from: Rgb, to: Rgb, share: f32) -> Color {
 /// The styles of the parts of the screen that otled sets off. The text of
 /// headlines and notes and the background are the terminal's own, and so are the
 /// three colors named here: its colors 6, 3 and 1, which follow its scheme.
+/// The amber of the changed dot is otled's own.
 #[derive(Debug, Clone, Copy)]
 struct Look {
     /// The bar on the cursor's headline.
@@ -289,7 +304,9 @@ struct Look {
     mark: Style,
     /// A mark on the bar or on the block's band keeps its color.
     mark_on_band: bool,
-    /// The dot for a changed outline.
+    /// The dot for a changed outline, with the cell on either side of it: an
+    /// amber dot on a soft amber ground. A terminal that has not told its
+    /// colors gets the dot in its yellow, and no ground.
     changed: Style,
     /// What otled says when it has not done what a key asked.
     refusal: Style,
@@ -346,7 +363,19 @@ impl Look {
             bar_in_block,
             mark,
             mark_on_band: colors.is_some(),
-            changed: Style::new().fg(Color::Yellow),
+            changed: match colors {
+                Some(Colors { text, background }) => {
+                    // On a light background amber alone is faint: the dot is
+                    // darker there.
+                    let darker = match luma(background) > luma(text) {
+                        true => CHANGED_DARKER,
+                        false => 0.0,
+                    };
+                    let ground = between(background, AMBER, CHANGED_STRENGTH);
+                    Style::new().fg(between(AMBER, text, darker)).bg(ground)
+                }
+                None => Style::new().fg(Color::Yellow),
+            },
             refusal: Style::new().fg(Color::Red),
             rule,
             link: Style::new().add_modifier(Modifier::UNDERLINED),
@@ -366,6 +395,16 @@ impl Look {
     }
 }
 
+/// The file's name as the status line shows it: a path in the user's home
+/// folder starts with `~/`, as a shell writes it.
+fn shown_name(name: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match name.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => name.to_string(),
+    }
+}
+
 /// A part of the status line between two of its rules.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Part {
@@ -373,11 +412,14 @@ enum Part {
     Name,
     /// The mark of a note and its headline's text, while the note is open.
     Headline,
-    /// The dot for a changed outline, and Insert.
+    /// The dot for a changed outline.
     State,
     /// What otled says or asks.
     Said,
 }
+
+/// The dot for a changed outline: a save is owed.
+const CHANGED: &str = "●";
 
 /// The columns between two columns of the list of keys.
 const KEY_LIST_GAP: usize = 3;
@@ -1150,33 +1192,28 @@ impl App {
     }
 
     /// The status line, and where the cursor goes on it while a question or a
-    /// "Cannot" message is up. From the left: the file's name; SKPlus's dot once
-    /// the outline has changed, and "Insert" unless typing overwrites; what otled
-    /// says or asks; at the right the cursor's line and level. SKPlus has these on
-    /// its frame's two lines and in a box over the window. While a note's window
-    /// is open, the name gives its place to the note's mark and the text of the
-    /// note's headline, and the level to the cursor's column, as on the frame of
-    /// SKPlus's window for a note.
+    /// "Cannot" message is up. From the left: the file's name (`shown_name`);
+    /// a dot once the outline has changed, set off as nothing else on the line
+    /// is; what otled says or asks; then a rule to the window's edge. SKPlus
+    /// has these on its frame's two lines and in a box over the window, with
+    /// the cursor's line and level, which otled does not show. While a note's
+    /// window is open, the name gives its place to the note's mark and the
+    /// text of the note's headline.
     fn status_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         let len = |s: &str| s.chars().count();
         let look = self.look;
         // A list in the outline's place (the keys, the Search Options, a
         // note's URLs, what the saves took away) has the line for what it is
-        // and for its keys: the file's name or the note's headline, Insert,
-        // and the line with its level or column say nothing about a list, and
-        // are left out. The dot stays.
+        // and for its keys: the file's name or the note's headline says
+        // nothing about a list, and is left out. The dot stays.
         let listed = self.help.is_some()
             || self.urls.is_some()
             || self.lost.is_some()
             || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
-        let mut state = Vec::new();
-        if self.ed.changed() {
-            state.push("•");
-        }
-        if !self.ed.overwrite() && !listed {
-            state.push("Insert");
-        }
-        let state = state.join(" ");
+        let state = match self.ed.changed() {
+            true => CHANGED.to_string(),
+            false => String::new(),
+        };
         // A question and a "Cannot" message have the cursor, as SKPlus's box has,
         // until a key answers.
         let notice = self.ed.notice();
@@ -1200,7 +1237,14 @@ impl App {
         let field = field
             .filter(|_| self.message.is_empty())
             .map(|(asks, field)| {
-                let room = width.saturating_sub(len(asks) + len(&state) + 9);
+                // Before the box's words a rule and a space, and the dot with
+                // its rule if it shows; behind the text a space, the cursor's
+                // cell and a space.
+                let before = match state.is_empty() {
+                    true => 2,
+                    false => len(&state) + 5,
+                };
+                let room = width.saturating_sub(before + len(asks) + 4);
                 let from = field.text.len().saturating_sub(room);
                 let text: String = field.text[from..].iter().map(|&b| screen_char(b)).collect();
                 (asks, text, field.offered())
@@ -1270,17 +1314,6 @@ impl App {
             }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
-        // An outline without headlines shows neither line nor level, as in SKPlus.
-        // Nor does a list: its rows are no lines of the outline.
-        let mut right = match (self.ed.note(), self.ed.line_and_level()) {
-            _ if listed => "═".to_string(),
-            (Some(note), _) => {
-                let (line, col) = note.line_and_col();
-                format!("═ Line {line:4} Col {col:3} ═")
-            }
-            (None, Some((line, level))) => format!("═ Line {line:4} Level {level:2} ═"),
-            (None, None) => "═".to_string(),
-        };
         let mut parts: Vec<(Part, String)> = [(Part::State, state), (Part::Said, said)]
             .into_iter()
             .filter(|(_, part)| !part.is_empty())
@@ -1291,12 +1324,12 @@ impl App {
             let text: usize = parts.iter().map(|(_, p)| len(p)).sum();
             3 + text + between + if asks { 2 } else { 0 }
         };
-        // In a narrow window the name gives way first: of a path its end is kept,
-        // as long as the file's own name shows whole. Then the line and level
-        // give way, and what is left is cut at the window's edge. Of a note's
-        // headline the start is kept, as much as there is room for.
+        // In a narrow window the name gives way: of a path its end is kept, as
+        // long as the file's own name shows whole. What is left is cut at the
+        // window's edge. Of a note's headline the start is kept, as much as
+        // there is room for. (The one more is the rule that ends the line.)
         let others = taken(&parts) + if parts.is_empty() { 0 } else { 3 };
-        let room = width.saturating_sub(others + len(&right));
+        let room = width.saturating_sub(others + 1);
         let noted = self.ed.note().is_some() && !listed;
         let headline = self.ed.current().filter(|_| noted);
         if let Some(headline) = headline {
@@ -1311,17 +1344,11 @@ impl App {
                 parts.insert(0, (Part::Headline, shown.trim_end().to_string()));
             }
         }
-        let name: Vec<char> = self.name.chars().collect();
+        let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
         let file = name.iter().rev().take_while(|&&c| c != '/').count();
-        if headline.is_some() {
-            if taken(&parts) + len(&right) > width {
-                right.clear();
-            }
-        } else if room >= file && !listed {
+        if headline.is_none() && room >= file && !listed {
             let name: String = name[name.len().saturating_sub(room)..].iter().collect();
             parts.insert(0, (Part::Name, name));
-        } else if taken(&parts) + len(&right) > width {
-            right.clear();
         }
 
         // The line as cells, each with its style: only the rules between the
@@ -1338,14 +1365,20 @@ impl App {
             if i > 0 {
                 put(&mut line, "═", look.rule);
             }
-            put(&mut line, " ", plain);
-            // The first character of two of the parts is a mark.
+            // The dot has its ground on the cell before it and the one after
+            // it too: a dot alone is easily overlooked.
+            let around = match part {
+                Part::State => look.changed,
+                _ => plain,
+            };
+            put(&mut line, " ", around);
+            // The first character of a note's headline is a mark.
             let first = text.chars().next().map_or(0, char::len_utf8);
             let (mark, rest) = match part {
                 Part::Headline => (look.mark, plain),
-                Part::State if text.starts_with('•') => (look.changed, plain),
+                Part::State => (look.changed, look.changed),
                 Part::Said if refused => (look.refusal, look.refusal),
-                Part::Name | Part::State | Part::Said => (plain, plain),
+                Part::Name | Part::Said => (plain, plain),
             };
             match offered.filter(|_| *part == Part::Said) {
                 Some(from) => {
@@ -1357,24 +1390,15 @@ impl App {
                     put(&mut line, &text[first..], rest);
                 }
             }
-            put(&mut line, " ", plain);
+            put(&mut line, " ", around);
         }
         // The cursor: a space behind a question, right behind a text.
         let question_end = asks.then_some(line.len() - usize::from(typed));
         if asks {
             put(&mut line, "  ", plain);
         }
-        let fill = width.saturating_sub(line.len() + len(&right));
+        let fill = width.saturating_sub(line.len());
         put(&mut line, &"═".repeat(fill), look.rule);
-        // At the right a rule, the line and level, and a rule; or one rule.
-        let inner = right.trim_matches('═');
-        if !right.is_empty() {
-            put(&mut line, "═", look.rule);
-        }
-        if !inner.is_empty() {
-            put(&mut line, inner, plain);
-            put(&mut line, "═", look.rule);
-        }
         line.truncate(width);
         (line_of(line), question_end)
     }
@@ -1554,12 +1578,12 @@ mod tests {
             [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
         );
         // Block Mark Hide/Display takes the band away, and brings it back.
+        // (The other background is the changed dot's, on the status line.)
         keys(&mut app, "c-k h");
         let (buffer, _) = cells(&mut app, 40, 9);
-        assert_eq!(
-            where_cells(&buffer, |cell| cell.bg != Color::Reset),
-            cols(2, 1)
-        );
+        let ground = between(DARK.background, AMBER, CHANGED_STRENGTH);
+        let banded = |cell: &Cell| cell.bg != Color::Reset && cell.bg != ground;
+        assert_eq!(where_cells(&buffer, banded), cols(2, 1));
         keys(&mut app, "c-k h down down");
 
         // A terminal that has not told its colors: reverse video for both, the
@@ -1585,7 +1609,7 @@ mod tests {
         assert_eq!(
             rows[..3],
             [
-                "═ T.OTL ═ • Insert ═ Cannot demote here   ═ Line    1 Level  1 ═",
+                "═ T.OTL ═ ● ═ Cannot demote here   ═════════════════════════════",
                 "  ▌A top",
                 "   ▶≡B mid",
             ]
@@ -1596,17 +1620,38 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             cols(3, 5, 2)
         );
+        // The dot is amber on a soft amber ground, the terminal's background
+        // taken some of the way to amber, with a cell of that ground on
+        // either side.
+        let amber = Color::Rgb(AMBER.0, AMBER.1, AMBER.2);
+        let ground = between(DARK.background, AMBER, CHANGED_STRENGTH);
+        assert_eq!(ground, Color::Rgb(67, 48, 14));
+        let chip = |cell: &Cell| (cell.fg, cell.bg) == (amber, ground);
+        assert_eq!(where_cells(&buffer, chip), cols(9, 12, 0));
+        // The one other ground on the screen is the bar's, on the row below.
+        let grounds = where_cells(&buffer, |cell| cell.bg != Color::Reset);
+        let on_status_line: Vec<_> = grounds.into_iter().filter(|at| at.1 == 0).collect();
+        assert_eq!(on_status_line, cols(9, 12, 0));
+        // On a light background the dot is darker, to show on its ground.
+        app.look = Look::new(Some(LIGHT));
+        let (light, _) = cells(&mut app, 64, 6);
         assert_eq!(
-            where_cells(&buffer, |cell| cell.fg == Color::Yellow),
-            cols(10, 11, 0)
+            light[(10, 0)].fg,
+            between(AMBER, LIGHT.text, CHANGED_DARKER)
         );
         assert_eq!(
+            light[(10, 0)].bg,
+            between(LIGHT.background, AMBER, CHANGED_STRENGTH)
+        );
+        app.look = Look::new(Some(DARK));
+        assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Red),
-            cols(21, 39, 0)
+            cols(14, 32, 0)
         );
         // The rules, halfway from the text's color to the background's. Without
         // the terminal's colors they are dim, as far as the terminal dims them.
-        let rules = [0, 8, 19, 42, 63].map(|x| (x, 0)).to_vec();
+        let rules = [cols(0, 1, 0), cols(8, 9, 0), cols(12, 13, 0)].concat();
+        let rules = [rules, cols(35, 64, 0)].concat();
         let half = Color::Rgb(0x59, 0x59, 0x59);
         assert_eq!(where_cells(&buffer, |cell| cell.fg == half), rules);
         assert!(where_cells(&buffer, |cell| cell.modifier.contains(Modifier::DIM)).is_empty());
@@ -1616,25 +1661,27 @@ mod tests {
             where_cells(&plain, |cell| cell.modifier.contains(Modifier::DIM)),
             rules
         );
+        // And the dot is the terminal's yellow, with no ground.
+        let dot = &plain[(10, 0)];
+        assert_eq!((dot.fg, dot.bg), (Color::Yellow, Color::Reset));
         app.look = Look::new(Some(DARK));
 
         // What is said without a refusal, and what is asked, are plain.
         keys(&mut app, "down f2");
         let (buffer, _) = cells(&mut app, 64, 6);
-        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Insert ═ Saved ═"));
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Saved ═"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
-        assert!(where_cells(&buffer, |cell| cell.fg == Color::Yellow).is_empty());
+        assert!(where_cells(&buffer, |cell| cell.bg == ground).is_empty());
         keys(&mut app, "x c-k q");
         let (buffer, _) = cells(&mut app, 64, 6);
         assert!(draw(&mut app, 64, 6).rows[0].contains("Abandon changes? (Y/N)"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
-        // (The file's name has given way to the message.)
         keys(&mut app, "n f6");
         let (buffer, _) = cells(&mut app, 64, 6);
-        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ • Insert ═ F6 is not a command"));
+        assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ ● ═ F6 is not a command"));
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Red),
-            cols(13, 48, 0)
+            cols(14, 49, 0)
         );
     }
 
@@ -1648,12 +1695,9 @@ mod tests {
             "{}",
             rows[0]
         );
-        // The list has the status line to itself: no name of the file, no
-        // Insert, no line and level.
+        // The list has the status line to itself: no name of the file.
         assert!(rows[0].ends_with("════"), "{}", rows[0]);
-        for left_out in ["T.OTL", "Insert", "Line", "Level"] {
-            assert!(!rows[0].contains(left_out), "{}", rows[0]);
-        }
+        assert!(!rows[0].contains("T.OTL"), "{}", rows[0]);
         // The cursor is after what is said, as with a question; no bar shows.
         assert_eq!(cursor, (41, 0));
         assert!(bar.is_empty());
@@ -1680,23 +1724,24 @@ mod tests {
             [
                 "                                                       c-l            Search Again",
                 "Inserting",
-                "  ins, a-v       Options Insert Mode                 Block",
+                "  c-i            Insert Tab                          Block",
             ]
         );
-        assert_eq!(rows[25..27], [
-            "  c-d, c-q t     Insert Time & Date at Cursor          F7, c-k b      Block Mark Start",
-            "  c-q u          Insert Time & Date at End of File     F8, c-k k      Block Mark End",
+        assert_eq!(rows[24..26], [
+            "  c-d, c-q t     Insert Time & Date at Cursor          c-k l          Block Mark Line",
+            "  c-q u          Insert Time & Date at End of File     F7, c-k b      Block Mark Start",
         ]);
-        assert_eq!(rows[30..33], [
-            "Deleting                                               c-k y          Block Delete",
-            "  bksp, c-h      Delete Previous Character",
-            "  del, c-g       Delete Character                    Clipboard",
+        assert_eq!(rows[29..32], [
+            "Deleting                                               c-k v          Block Transfer",
+            "  bksp, c-h      Delete Previous Character             c-k y          Block Delete",
+            "  del, c-g       Delete Character",
         ]);
-        assert_eq!(rows[33..37], [
-            "  c-t            Delete Word                           c-c            Copy headline to the clipboard",
-            "  c-q y          Delete Rest of Headline               c-v            Paste from the clipboard",
-            "  c-y            Delete Headline",
-            "  c-q l          Delete Undo Headline                File",
+        assert_eq!(rows[32..37], [
+            "  c-t            Delete Word                         Clipboard",
+            "  c-q y          Delete Rest of Headline               c-c            Copy headline to the clipboard",
+            "  c-y            Delete Headline                       c-v            Paste from the clipboard",
+            "  c-q l          Delete Undo Headline",
+            "                                                     File",
         ]);
         assert_eq!(
             rows[38],
@@ -1729,10 +1774,10 @@ mod tests {
         keys(&mut app, "down");
         let Drawn { rows, .. } = draw(&mut app, 120, 40);
         assert_eq!(rows[2], "    ▌B mid");
-        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert!(!rows[0].contains("Keys"));
         keys(&mut app, "down");
-        assert!(draw(&mut app, 120, 40).rows[0].ends_with("═ Line    3 Level  3 ═"));
+        assert_eq!(app.ed.line_and_level(), Some((3, 3)));
         assert!(!app.ed.changed());
     }
 
@@ -1788,14 +1833,12 @@ mod tests {
         keys(&mut app, "down f9 o n e f1");
         let Drawn { rows, cursor, .. } = draw(&mut app, 120, 40);
         assert!(
-            rows[0].starts_with("═ • ═ Keys in a note: any key goes back   ═"),
+            rows[0].starts_with("═ ● ═ Keys in a note: any key goes back   ═"),
             "{}",
             rows[0]
         );
-        // Nor the note's headline, nor its line and column; the dot stays.
-        for left_out in ["B mid", "Insert", "Line", "Col"] {
-            assert!(!rows[0].contains(left_out), "{}", rows[0]);
-        }
+        // Nor the note's headline; the dot stays.
+        assert!(!rows[0].contains("B mid"), "{}", rows[0]);
         assert_eq!(cursor.1, 0);
         assert!(rows[1].starts_with("Moving in a note"), "{}", rows[1]);
         assert!(rows
@@ -1843,7 +1886,7 @@ mod tests {
         // With the note open, its mark is before the headline's text at the top.
         keys(&mut app, "f9");
         let (buffer, _) = cells(&mut app, 50, 6);
-        assert!(draw(&mut app, 50, 6).rows[0].starts_with("═ ≡ B mid ═ • Insert ═"));
+        assert!(draw(&mut app, 50, 6).rows[0].starts_with("═ ≡ B mid ═ ● ═"));
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             [(2, 0)]
@@ -1875,7 +1918,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "═ T.OTL ═ Insert ══ Line    2 Level  2 ═",
+                "═ T.OTL ════════════════════════════════",
                 "   A top",
                 "    ▌B mid",
                 "     ▶ C deep",
@@ -1916,62 +1959,78 @@ mod tests {
         keys(&mut app, "f6");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ Insert ═ F6 is not a command in this version ═"),
+            rows[0].starts_with("═ T.OTL ═ F6 is not a command in this version ═"),
             "{}",
             rows[0]
         );
-        assert!(rows[0].ends_with("═ Line    1 Level  1 ═"), "{}", rows[0]);
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
         keys(&mut app, "down");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ Insert ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
         // The first key of a two-key command shows until the second comes.
         keys(&mut app, "c-k");
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
-        assert!(
-            rows[0].starts_with("═ T.OTL ═ Insert ═ c-k ═"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].starts_with("═ T.OTL ═ c-k ═"), "{}", rows[0]);
     }
 
     #[test]
-    fn in_a_narrow_window_the_name_gives_way_then_line_and_level() {
+    fn in_a_narrow_window_the_name_gives_way() {
         let (mut app, _scratch) = app("narrow");
         keys(&mut app, "f6");
         // Of a path, as much of its end as there is room for.
         app.name = "some/where/T.OTL".to_string();
         assert_eq!(
-            draw(&mut app, 88, 4).rows[0],
-            "═ some/where/T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
+            draw(&mut app, 58, 4).rows[0],
+            "═ some/where/T.OTL ═ F6 is not a command in this version ═"
         );
         assert_eq!(
-            draw(&mut app, 80, 4).rows[0],
-            "═ re/T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
+            draw(&mut app, 50, 4).rows[0],
+            "═ re/T.OTL ═ F6 is not a command in this version ═"
         );
         assert_eq!(
-            draw(&mut app, 77, 4).rows[0],
-            "═ T.OTL ═ Insert ═ F6 is not a command in this version ═ Line    1 Level  1 ═"
+            draw(&mut app, 47, 4).rows[0],
+            "═ T.OTL ═ F6 is not a command in this version ═"
         );
         // The file's own name shows whole or not at all.
         assert_eq!(
-            draw(&mut app, 76, 4).rows[0],
-            "═ Insert ═ F6 is not a command in this version ════════ Line    1 Level  1 ═"
+            draw(&mut app, 46, 4).rows[0],
+            "═ F6 is not a command in this version ════════"
         );
-        // Then the line and level go, and then the message is cut.
-        assert_eq!(
-            draw(&mut app, 68, 4).rows[0],
-            "═ Insert ═ F6 is not a command in this version ═════════════════════"
-        );
-        assert_eq!(
-            draw(&mut app, 30, 4).rows[0],
-            "═ Insert ═ F6 is not a command"
-        );
+        // Then the message is cut.
+        assert_eq!(draw(&mut app, 21, 4).rows[0], "═ F6 is not a command");
         // Without a message there is room.
         keys(&mut app, "down");
+        assert_eq!(draw(&mut app, 20, 4).rows[0], "═ some/where/T.OTL ═");
+    }
+
+    /// A file in the user's home folder is named as a shell names it.
+    #[test]
+    fn a_path_in_the_home_folder_starts_with_a_tilde() {
         assert_eq!(
-            draw(&mut app, 50, 4).rows[0],
-            "═ some/where/T.OTL ═ Insert ═ Line    2 Level  2 ═"
+            shown_name("/home/me/SKPLUS/A.OTL", "/home/me"),
+            "~/SKPLUS/A.OTL"
         );
+        assert_eq!(shown_name("/home/me/A.OTL", "/home/me/"), "~/A.OTL");
+        // Not another user's folder, a path that only starts alike, a
+        // relative path, or a home that is not known.
+        for (name, home) in [
+            ("/home/men/A.OTL", "/home/me"),
+            ("/srv/home/me/A.OTL", "/home/me"),
+            ("SKPLUS/A.OTL", "/home/me"),
+            ("/home/me/A.OTL", ""),
+            ("/A.OTL", "/"),
+        ] {
+            assert_eq!(shown_name(name, home), name, "{home}");
+        }
+        let (mut app, _scratch) = app("home");
+        app.home = "/home/someone".to_string();
+        app.name = "/home/someone/notes/of/the/year/T.OTL".to_string();
+        assert_eq!(
+            draw(&mut app, 40, 4).rows[0],
+            "═ ~/notes/of/the/year/T.OTL ════════════"
+        );
+        // In a narrow window its end is kept, as of any path.
+        assert_eq!(draw(&mut app, 24, 4).rows[0], "═ es/of/the/year/T.OTL ═");
     }
 
     #[test]
@@ -1982,7 +2041,7 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
         assert_eq!(rows[1..4], ["   A top", "    ▌new", "       B mid"]);
         assert_eq!(cursor, (8, 2));
-        assert!(rows[0].starts_with("═ T.OTL ═ • Insert ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.OTL ═ ● ═══"), "{}", rows[0]);
         // enter in the middle of a text cuts the headline in two; bksp at the
         // start of the lower one joins them again.
         keys(&mut app, "left enter");
@@ -2008,14 +2067,14 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 62, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Insert ═ Cannot demote here   ═ Line    1 Level  1 ═"
+            "═ T.OTL ═ Cannot demote here   ═══════════════════════════════"
         );
         // The cursor is after the message, a space apart.
-        assert_eq!(cursor, (38, 0));
+        assert_eq!(cursor, (29, 0));
         // As in SKPlus the key that takes the message away does nothing else.
         keys(&mut app, "down");
         let Drawn { rows, cursor, .. } = draw(&mut app, 62, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ Insert ═══"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
         assert_eq!(cursor, (3, 1));
         assert!(!app.ed.changed());
     }
@@ -2026,11 +2085,11 @@ mod tests {
         keys(&mut app, "down c-kp- c-y");
         let Drawn { rows, cursor, .. } = draw(&mut app, 80, 8);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ Insert ═ Delete hidden headlines (Y/N)?   ═"),
+            rows[0].starts_with("═ T.OTL ═ Delete hidden headlines (Y/N)?   ═"),
             "{}",
             rows[0]
         );
-        assert_eq!(cursor, (50, 0));
+        assert_eq!(cursor, (41, 0));
         // Only an answer is taken; esc is a No, as at otled's own questions.
         keys(&mut app, "x esc");
         assert_eq!(app.ed.headlines().len(), 7);
@@ -2050,17 +2109,16 @@ mod tests {
         assert_eq!(rows[1], "  ▌Note A top");
         assert_eq!(cursor, (8, 1));
         // The dot says the outline has changed since it was saved.
-        assert!(rows[0].starts_with("═ T.OTL ═ • Insert ═"), "{}", rows[0]);
-        // In overwrite mode the word Insert goes, as in SKPlus.
+        assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
+        // Typing always inserts: SKPlus's key for its overwrite mode is no
+        // command here, and what is typed after it goes in as before.
         keys(&mut app, "ins");
-        let Drawn { rows, .. } = draw(&mut app, 60, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ • ═"), "{}", rows[0]);
+        let Drawn { rows, .. } = draw(&mut app, 80, 6);
+        let said = "═ T.OTL ═ ● ═ ins is not a command in this version ═";
+        assert!(rows[0].starts_with(said), "{}", rows[0]);
         keys(&mut app, "f2");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
         assert!(rows[0].starts_with("═ T.OTL ═ Saved ═"), "{}", rows[0]);
-        keys(&mut app, "ins");
-        let Drawn { rows, .. } = draw(&mut app, 60, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ Insert ═"), "{}", rows[0]);
         keys(&mut app, "! esc");
         assert!(app.leaving);
         let saved = fs::read(&scratch.path).unwrap();
@@ -2080,7 +2138,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "═ ≡ B mid ═ • Insert ═════════ Line    2 Col   4 ═",
+                "═ ≡ B mid ═ ● ════════════════════════════════════",
                 "one",
                 "two",
                 "",
@@ -2090,14 +2148,16 @@ mod tests {
         );
         assert_eq!(cursor, (3, 2));
         assert!(bar.is_empty());
-        // In a narrow window the headline is cut, then left out.
+        // In a narrow window the headline is cut, then left out. (Here what
+        // otled says takes the room: F6 is no command.)
+        keys(&mut app, "f6");
         for (width, top) in [
-            (43, "═ ≡ B mid ═ • Insert ══ Line    2 Col   4 ═"),
-            (42, "═ ≡ B mid ═ • Insert ═ Line    2 Col   4 ═"),
-            (41, "═ ≡ B mi ═ • Insert ═ Line    2 Col   4 ═"),
-            (39, "═ ≡ B ═ • Insert ══ Line    2 Col   4 ═"),
-            (38, "═ ≡ B ═ • Insert ═ Line    2 Col   4 ═"),
-            (37, "═ • Insert ══════ Line    2 Col   4 ═"),
+            (54, "═ ≡ B mid ═ ● ═ F6 is not a command in this version ══"),
+            (53, "═ ≡ B mid ═ ● ═ F6 is not a command in this version ═"),
+            (52, "═ ≡ B mi ═ ● ═ F6 is not a command in this version ═"),
+            (50, "═ ≡ B ═ ● ═ F6 is not a command in this version ══"),
+            (49, "═ ≡ B ═ ● ═ F6 is not a command in this version ═"),
+            (48, "═ ● ═ F6 is not a command in this version ══════"),
         ] {
             assert_eq!(draw(&mut app, width, 6).rows[0], top, "{width} wide");
         }
@@ -2105,7 +2165,7 @@ mod tests {
         // the mark of a note, and nothing is saved yet.
         keys(&mut app, "esc");
         let Drawn { rows, cursor, .. } = draw(&mut app, 50, 6);
-        assert!(rows[0].starts_with("═ T.OTL ═ • Insert ═"), "{}", rows[0]);
+        assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
         assert_eq!(rows[2], "    ≡B mid");
         assert_eq!(cursor, (5, 2));
         assert!(!app.leaving);
@@ -2132,11 +2192,7 @@ mod tests {
         // The first key of a two-key command shows while it waits for the second.
         keys(&mut app, "c-q");
         let Drawn { rows, .. } = draw(&mut app, 60, 6);
-        assert!(
-            rows[0].starts_with("═ ≡ A top ═ Insert ═ c-q ═"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].starts_with("═ ≡ A top ═ c-q ═"), "{}", rows[0]);
         keys(&mut app, "d");
         for _ in 0..300 {
             keys(&mut app, "x");
@@ -2160,7 +2216,7 @@ mod tests {
         assert!(!app.refused);
         let Drawn { rows, .. } = draw(&mut app, 80, 6);
         assert!(
-            rows[0].starts_with("═ T.OTL ═ • Insert ═ Pasted 3 lines into the note ═"),
+            rows[0].starts_with("═ T.OTL ═ ● ═ Pasted 3 lines into the note ═"),
             "{}",
             rows[0]
         );
@@ -2266,18 +2322,18 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Insert ═ Find:   ════════════ Line    1 Level  1 ═"
+            "═ T.OTL ═ Find:   ══════════════════════════════════════════"
         );
-        assert_eq!(cursor, (25, 0));
+        assert_eq!(cursor, (16, 0));
         // The outline stays below it.
         assert!(rows[1].ends_with("▌A top"), "{}", rows[1]);
         keys(&mut app, "m i x bksp");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Insert ═ Find: mi   ═════════ Line    1 Level  1 ═"
+            "═ T.OTL ═ Find: mi   ═══════════════════════════════════════"
         );
-        assert_eq!(cursor, (27, 0));
+        assert_eq!(cursor, (18, 0));
         // A character that no file holds is refused, and the box is back with
         // the next key.
         app.key(Key::new(Base::Char('€'), false, false, false));
@@ -2291,8 +2347,8 @@ mod tests {
         assert!(draw(&mut app, 60, 6).rows[0].contains("═ Find: mid   ═"));
         // Found: the cursor is on it, here and at the next place.
         keys(&mut app, "enter");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
-        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        let Drawn { cursor, .. } = draw(&mut app, 60, 8);
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert_eq!(cursor, (7, 2));
         keys(&mut app, "c-l");
         assert_eq!(draw(&mut app, 60, 8).cursor, (8, 5));
@@ -2306,8 +2362,8 @@ mod tests {
         assert_eq!(Some(buffer[(said, 0)].fg), app.look.refusal.fg);
         assert_eq!(cursor, (said + 24, 0));
         keys(&mut app, "down");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
-        assert!(rows[0].ends_with("═ Line    5 Level  2 ═"), "{}", rows[0]);
+        let Drawn { cursor, .. } = draw(&mut app, 60, 8);
+        assert_eq!(app.ed.line_and_level(), Some((5, 2)));
         assert_eq!(cursor, (8, 5));
         // The text is offered again, drawn as chosen: a character takes its
         // place.
@@ -2333,8 +2389,14 @@ mod tests {
         keys(&mut app, "c-q f");
         app.paste(&"0123456789".repeat(9));
         let Drawn { rows, cursor, .. } = draw(&mut app, 40, 6);
-        assert_eq!(rows[0], "═ Insert ═ Find: 01234567890123456789");
+        assert_eq!(rows[0], "═ Find: 12345678901234567890123456789");
         assert_eq!(cursor, (37, 0));
+        // The dot takes four of its cells.
+        app.ed.set_changed(true);
+        let Drawn { rows, cursor, .. } = draw(&mut app, 40, 6);
+        assert_eq!(rows[0], "═ ● ═ Find: 5678901234567890123456789");
+        assert_eq!(cursor, (37, 0));
+        app.ed.set_changed(false);
         keys(&mut app, "esc");
 
         // Search Replace asks for two texts, then at each place.
@@ -2350,9 +2412,9 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
         assert_eq!(
             rows[0],
-            "═ T.OTL ═ Insert ═ Replace (Y/N/A/Q)?   ═══ Line    1 Level  1 ═"
+            "═ T.OTL ═ Replace (Y/N/A/Q)?   ═════════════════════════════════"
         );
-        assert_eq!(cursor, (38, 0));
+        assert_eq!(cursor, (29, 0));
         // The text it asks about is set off from the bar it is on: where the
         // bar is reverse video, those cells are not, and are bold.
         let top = col(&rows[1], "top");
@@ -2372,7 +2434,7 @@ mod tests {
         // says in how many places it replaced.
         keys(&mut app, "y");
         let Drawn { rows, cursor, .. } = draw(&mut app, 70, 6);
-        let said = "═ T.OTL ═ • Insert ═ Replaced in 1 place ═";
+        let said = "═ T.OTL ═ ● ═ Replaced in 1 place ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
         assert!(!app.refused);
         assert!(rows[1].ends_with("▌A x"), "{}", rows[1]);
@@ -2466,24 +2528,24 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(
             rows[0],
-            "═ ≡ A top ═ • Insert ═══════════════════════ Line    1 Col   3 ═"
+            "═ ≡ A top ═ ● ══════════════════════════════════════════════════"
         );
         assert_eq!(rows[1..4], ["a middle", "none", "the mid"]);
         assert_eq!(cursor, (2, 1));
         // `c-l` inside the note goes on in it, and from it to the outline.
         keys(&mut app, "c-l");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
-        assert!(rows[0].ends_with("═ Line    3 Col   5 ═"), "{}", rows[0]);
+        let Drawn { cursor, .. } = draw(&mut app, 64, 8);
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (3, 5));
         assert_eq!(cursor, (4, 3));
         keys(&mut app, "c-l");
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
-        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert!(rows[2].ends_with("▌B mid"), "{}", rows[2]);
         assert_eq!(cursor, (7, 2));
         // After `esc` the search goes on behind the place in the note.
         keys(&mut app, "c-pgup c-l esc c-l");
-        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
-        assert!(rows[0].ends_with("═ Line    3 Col   5 ═"), "{}", rows[0]);
+        let Drawn { cursor, .. } = draw(&mut app, 64, 8);
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (3, 5));
         assert_eq!(cursor, (4, 3));
         assert!(reversed(&mut app).is_empty());
 
@@ -2491,10 +2553,12 @@ mod tests {
         // is reverse video there.
         keys(&mut app, "esc c-q a enter x enter");
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
-        let asks = "═ Replace (Y/N/A/Q)?   ═ Line    1 Col   3 ═";
-        assert!(rows[0].ends_with(asks), "{}", rows[0]);
+        let asks = "═ Replace (Y/N/A/Q)?   ═";
+        assert!(rows[0].contains(asks), "{}", rows[0]);
+        assert_eq!(app.ed.note().unwrap().line_and_col(), (1, 3));
         assert_eq!(rows[1], "a middle");
-        let question = rows[0].chars().count() - asks.chars().count() + 2;
+        let before = rows[0].split(asks).next().unwrap();
+        let question = before.chars().count() + 2;
         assert_eq!(cursor, (question as u16 + 19, 0));
         assert_eq!(reversed(&mut app), [(2, 1), (3, 1), (4, 1)]);
         // Y replaces, and it asks on at the next place, here in the same
@@ -2535,8 +2599,8 @@ mod tests {
             &mut app,
             "esc c-q o down down enter esc c-pgup c-q f m i d enter",
         );
-        let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
-        assert!(rows[0].ends_with("═ Line    2 Level  2 ═"), "{}", rows[0]);
+        let Drawn { cursor, .. } = draw(&mut app, 64, 8);
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert_eq!(cursor, (7, 2));
     }
 
@@ -2550,7 +2614,7 @@ mod tests {
         app.look = Look::new(Some(DARK));
         let (buffer, _) = cells(&mut app, 40, 9);
         let Drawn { rows, .. } = draw(&mut app, 40, 9);
-        assert_eq!(rows[0], "═ ↗ B m ═ • Insert ═ Line    1 Col  25 ═");
+        assert_eq!(rows[0], "═ ↗ B mid ═ ● ══════════════════════════");
         assert_eq!(buffer[(2, 0)].fg, Color::Cyan);
         assert_eq!(rows[1], "see https://a.example/x.");
         let underlined = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::UNDERLINED));
@@ -2603,7 +2667,7 @@ mod tests {
         let Drawn { rows, cursor, bar } = draw(&mut app, 70, 6);
         assert_eq!(
             rows[0],
-            "═ • ═ URLs: up, down; enter opens, c-c copies, esc goes back ═════════"
+            "═ ● ═ URLs: up, down; enter opens, c-c copies, esc goes back ═════════"
         );
         assert_eq!(
             rows[1..5],
@@ -2841,11 +2905,7 @@ mod tests {
                 "   F open leaf",
             ]
         );
-        assert!(
-            drawn.rows[0].ends_with("═ Line    2 Level  2 ═"),
-            "{}",
-            drawn.rows[0]
-        );
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         // Its row is paler now: the outline has the text again.
         keys(&mut app, "a-h");
         assert_eq!(
@@ -3013,7 +3073,7 @@ mod tests {
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 6);
         assert_eq!(
             rows[0],
-            "═ Insert ═ URL: into the note? (Y/N)   ════ Line    1 Level  1 ═"
+            "═ T.OTL ═ URL: into the note? (Y/N)   ══════════════════════════"
         );
         assert_eq!(cursor.1, 0);
         // Nothing has gone anywhere yet, and no other key answers.
@@ -3344,13 +3404,10 @@ mod tests {
         let (mut app, scratch) = app("abandon");
         keys(&mut app, "x c-k q");
         assert!(!app.leaving);
-        // In 60 columns the question takes the name's place.
-        let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
-        assert_eq!(
-            rows[0],
-            "═ • Insert ═ Abandon changes? (Y/N)   ═ Line    1 Level  1 ═"
-        );
-        assert_eq!(cursor, (36, 0));
+        // In 39 columns the question takes the name's place.
+        let Drawn { rows, cursor, .. } = draw(&mut app, 39, 6);
+        assert_eq!(rows[0], "═ ● ═ Abandon changes? (Y/N)   ════════");
+        assert_eq!(cursor, (29, 0));
         // Any other key leaves the question standing; n takes it back.
         keys(&mut app, "down");
         assert!(app.asking.is_some());

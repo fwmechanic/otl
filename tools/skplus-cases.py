@@ -566,12 +566,13 @@ RECORDED = {
     "word-prev-18": ("edit", " ".join(["end"] + ["c-a"] * 18)),
     "word-prev-at-start": ("edit", "down c-a"),
     "word-prev-mid-word": ("edit", "right right right c-a"),
-    # which characters part words: in overwrite mode an X goes on each stop
-    "seps-word-next": ("seps", "ins " + " ".join(["c-f", "text:X"] * 24)),
-    "seps-word-prev": ("seps", "ins end " + " ".join(["c-a", "text:X", "left"] * 24)),
-    "spaces-word-next": ("spaces", "ins " + " ".join(["c-f", "text:X"] * 4)),
-    "spaces-word-prev": ("spaces", "ins end " + " ".join(["c-a", "text:X", "left"] * 4)),
-    "high-word-next": ("high", "ins " + " ".join(["c-f", "text:X"] * 8)),
+    # which characters part words: an X goes in at each stop (typed in insert
+    # mode, the only one otled has)
+    "seps-word-next": ("seps", " ".join(["c-f", "text:X"] * 24)),
+    "seps-word-prev": ("seps", "end " + " ".join(["c-a", "text:X", "left"] * 24)),
+    "spaces-word-next": ("spaces", " ".join(["c-f", "text:X"] * 4)),
+    "spaces-word-prev": ("spaces", "end " + " ".join(["c-a", "text:X", "left"] * 4)),
+    "high-word-next": ("high", " ".join(["c-f", "text:X"] * 8)),
     "high-delete-word": ("high", "c-t c-t"),
     # spaces at the end of a headline
     "trail-type": ("edit", "down end space space"),

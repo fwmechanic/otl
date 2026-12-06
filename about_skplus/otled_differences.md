@@ -36,17 +36,17 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-c` | *Go to Next Screen*, as `pgdn` | copy the text of the cursor's headline, or all of the open note, to the host's clipboard |
 | `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
 | `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
-| `a-v` | nothing | *Options Insert Mode*, as SKPlus's `c-v` |
+| `ins` | *Options Insert Mode* | nothing: otled has no overwrite mode ("A headline's text") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
 | `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
 
-- Copy and paste are on the keys they have everywhere else. `pgdn` and `ins`
-  are what they are in SKPlus; only the second key for each has moved.
-- `a-c` and `a-v` do all that SKPlus's `c-c` and `c-v` do, also where a
-  letter key does not do what the named key does: in a note `a-c` sets the
-  previous position, which `pgdn` does not, and in a headline `a-v` makes
-  the changes final, which `ins` does not. The recordings that press `c-c`
-  or `c-v` are replayed with `a-c` and `a-v` in their place.
+- Copy and paste are on the keys they have everywhere else. `pgdn` is what
+  it is in SKPlus; only its second key has moved. SKPlus's command on `c-v`,
+  *Options Insert Mode*, is on no key here.
+- `a-c` does all that SKPlus's `c-c` does, also where a letter key does not
+  do what the named key does: in a note `a-c` sets the previous position,
+  which `pgdn` does not. The recordings that press `c-c` are replayed with
+  `a-c` in its place.
 - As the second key of `c-k` or `c-q` the two are what they are in SKPlus,
   with Ctrl or without: `c-q c-c` is *Go to End of File*, `c-k c-c` *Block
   Copy*, `c-k c-v` *Block Transfer*.
@@ -145,6 +145,14 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
   taken as the plain ones.
+- Typing always inserts, in a headline and in a note: otled has no overwrite
+  mode. SKPlus's *Options Insert Mode* (`ins`, `c-v`) is no command here, and
+  the status line has no "Insert". The 33 recordings whose keys switch
+  SKPlus's mode (`type-overwrite`, `tab-overwrite`, `enter-overwrite`,
+  `note-type-overwrite`, `note-open-own-insert-mode` and the others with
+  `ins` or a first `c-v` among their keys) stay as the record of what SKPlus
+  does in overwrite mode, and are not replayed. Every recording that is
+  replayed ends with SKPlus in insert mode.
 
 ## The time and date
 
@@ -226,9 +234,10 @@ counts these as changes too, though they change nothing:
   as the terminal. SKPlus opens a window of 8 rows and 48 columns over the
   outline's corner. As there, the cursor keeps off the last row.
 - While a note is open the status line holds `≡` and the headline's text
-  where the file's name was, and "Line n Col n" at the right. SKPlus has those
-  on the note window's frame, with "Indent" and "Margin 65", which otled does
-  not show: neither can be changed yet.
+  where the file's name was. SKPlus has those on the note window's frame,
+  with "Line n Col n", "Indent" and "Margin 65", which otled does not show:
+  no command uses the line and column, and neither of the other two can be
+  changed yet.
 - The dot on the status line is the outline's, also while a note is open: the
   outline, this note included, has changed since it was saved. SKPlus's note
   window has a dot of its own, for what was changed since the window opened
@@ -390,8 +399,8 @@ mouse, or a key of the terminal's) arrives whole and marked as one and is
 taken the same way, and `c-c` hands the terminal a text for the clipboard.
 
 - A paste of one line goes into the text of the cursor's headline at the
-  cursor, inserted whatever the typing mode. A line break at its end does not
-  count, nor do empty lines around it.
+  cursor. A line break at its end does not count, nor do empty lines around
+  it.
 - A paste of several lines goes into the note of the cursor's headline, at
   the note's end and on a line of its own, for a headline is one line; a
   headline without a note gets one. If the headline has no text, the first
@@ -490,15 +499,24 @@ is an ordinary note.
 
 - No frame, no key legend, no clock and no outline number: one status line
   at the top, and the outline below it down to the screen's last row. The
-  status line holds what SKPlus has on its frame's top and bottom lines: the
-  file's name, the dot for a changed outline, Insert unless typing overwrites,
-  and at the right "Line n Level n". Between them is what otled has to say or
-  ask. In a narrow window the name gives way to that, then the line and level.
+  status line holds the file's name, the dot for a changed outline, and what
+  otled has to say or ask, and then a rule to the window's edge. In a narrow
+  window the name gives way to what is said. Of what SKPlus has on its
+  frame's top and bottom lines, two things are not there: "Insert", since
+  typing always inserts, and "Line n Level n" (in a note "Line n Col n"),
+  which no command uses and the indentation shows. otled still knows the
+  cursor's line and level, and the replay of the recordings compares them
+  with SKPlus's.
+- A file in the user's home folder is named as a shell names it:
+  `~/SKPLUS/OUTLINE.OTL`, not `/home/NAME/SKPLUS/OUTLINE.OTL`.
+- The dot for a changed outline is a large one (`●`), amber on a soft amber
+  ground, with a cell of that ground on either side, so that it is seen
+  without being loud: a save is owed. SKPlus's is a small dot (`•`) on its
+  frame's bottom line.
 - While a list is in the outline's place (the keys of `f1`, the Search
   Options, the URLs of `a-u`, what the saves took away), the status line
   holds only the dot and what the list is, with its keys: the file's name
-  (or the note's headline), Insert, and the line with its level or column
-  say nothing about a list, and are left out.
+  (or the note's headline) says nothing about a list, and is left out.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
   "Search string not found", its questions before it deletes hidden
   headlines and before it replaces) is on the status line, with the cursor
@@ -525,15 +543,16 @@ is an ordinary note.
   | a headline of the marked block | a paler band, taken 12% of the way, from the column before its text to the window's edge, as the bar |
   | the bar on a headline of the marked block | a stronger band, taken 34% of the way |
   | the marks `≡` and `►` | cyan |
-  | the dot for a changed outline | yellow |
+  | the dot for a changed outline | amber (`#e0a030`), on a ground that is the terminal's background taken 30% of the way to amber, with the cell before it and the one after it; on a light background the dot is darker |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
   | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |
 
-  Cyan, yellow and red are the terminal's colors 6, 3 and 1, so they follow
-  its color scheme. otled asks the terminal for its two colors when it
-  starts. A terminal that does not tell them gets the bar in reverse video,
-  with a note's mark on it uncolored, the marked block in reverse video with
-  the dim attribute, and the rules with the dim attribute.
+  Cyan and red are the terminal's colors 6 and 1, so they follow its color
+  scheme; the amber is otled's own. otled asks the terminal for its two
+  colors when it starts. A terminal that does not tell them gets the bar in
+  reverse video, with a note's mark on it uncolored, the marked block in
+  reverse video with the dim attribute, the rules with the dim attribute,
+  and the dot in its yellow (its color 3) with no ground.
 - SKPlus draws a headline of the marked block gray over the whole row, and
   the cursor's headline with its bar whether it is in the block or not. In
   otled the cursor's headline shows which it is.
@@ -664,10 +683,9 @@ Looks like a mistake:
 - `c-q p` to a headline one row below the window leaves the cursor on the
   window's last row, which it otherwise keeps off, and `down` then keeps it
   there (`previous-window-one-below`, `previous-window-one-below-down`).
-- `left`, `right`, `home`, `end`, `ins` and `del` leave a headline's changes
-  open to `c-q l`; the letter keys that do the same things (`c-s`, `c-d`,
-  `c-q s`, `c-q d`, `c-g`, and SKPlus's `c-v`, which is `a-v` here) make
-  them final
+- `left`, `right`, `home`, `end` and `del` leave a headline's changes open
+  to `c-q l`; the letter keys that do the same things (`c-s`, SKPlus's `c-d`,
+  which is `a-d` here, `c-q s`, `c-q d`, `c-g`) make them final
   (`undo-after-moving-in-line`, `undo-after-wordstar-left`,
   `undo-after-delete-char`, `undo-after-wordstar-delete`).
 - After "Cannot promote here" and the like, the next key only takes the
@@ -680,8 +698,8 @@ Looks like a mistake:
   does nothing (`note-next-on-last`, `note-previous-first`).
 - In a note, `tab` with the cursor at the end of the line above or beyond it
   goes to the first character of the cursor's own line, or of a line below,
-  and that can be to the left. Pressed again and again in insert mode, it
-  moves an indented line right by its indentation each time
+  and that can be to the left. Pressed again and again, it moves an
+  indented line right by its indentation each time
   (`note-tab-beyond-line-above`, `note-tab-past-line-above`,
   `note-tab-past-line-above-twice`, `note-tab-beyond-empty-then-indent`).
 - From inside a note, `c-q z` and `c-q w` close the note's window even when
@@ -722,9 +740,6 @@ Not what one expects:
 - In a note the cursor keeps off the window's last row going down, as in the
   outline, and `pgdn` can leave the note's last line alone at the top
   (`note-scroll-down-7`, `note-page-down-thrice`).
-- A note has its own insert and overwrite mode: `ins` in the outline does not
-  reach it, and `ins` in a note stays for the next note
-  (`note-open-own-insert-mode`, `note-reopen-overwrite`).
 - A line of a note takes 248 characters, which is SKPlus's limit
   (`note-line-248`). otled keeps to it so that SKPlus's Notepad shows the
   line as it was saved.

@@ -7,7 +7,7 @@ use std::io::{self, Write};
 
 /// The keys to ask for, with what to press. The first lines are the ones a terminal
 /// is most likely to get wrong.
-const WANTED: [(&str, &str); 30] = [
+const WANTED: [(&str, &str); 29] = [
     ("kp+", "plus on the numeric keypad"),
     ("kp-", "minus on the numeric keypad"),
     ("kp*", "star on the numeric keypad"),
@@ -24,7 +24,6 @@ const WANTED: [(&str, &str); 30] = [
     ("bksp", "Backspace"),
     ("c-h", "Ctrl with H"),
     ("del", "Delete"),
-    ("ins", "Insert"),
     ("c-left", "Ctrl with left arrow"),
     ("c-right", "Ctrl with right arrow"),
     ("c-up", "Ctrl with up arrow"),

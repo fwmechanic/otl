@@ -103,7 +103,6 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Inserting",
         commands: &[
-            ("ins, a-v", "Options Insert Mode"),
             ("c-d, c-q t", "Insert Time & Date at Cursor"),
             ("enter, c-m", "New Line"),
             ("tab, c-i", "Tab, to under the line above"),
@@ -170,7 +169,6 @@ enum Command {
     ScrollUp,
     ScrollDown,
     Previous,
-    InsertMode,
     NewLine,
     Tab,
     DeleteBefore,
@@ -270,7 +268,6 @@ pub struct Note {
     /// The window's size in rows and columns.
     rows: usize,
     cols: usize,
-    overwrite: bool,
     /// The text changed since the window was opened: SKPlus's dot on the window's
     /// frame. Like the outline's, it is set here only by a key that left the text
     /// other than it was.
@@ -287,7 +284,7 @@ pub struct Note {
 impl Note {
     /// Open a headline's note, or a new one for a headline without: the cursor at
     /// the start of its first line.
-    pub(crate) fn open(text: Option<&[u8]>, rows: usize, cols: usize, overwrite: bool) -> Note {
+    pub(crate) fn open(text: Option<&[u8]>, rows: usize, cols: usize) -> Note {
         let lines: Vec<Vec<u8>> = lines_of(text.unwrap_or(b""))
             .into_iter()
             .map(<[u8]>::to_vec)
@@ -303,7 +300,6 @@ impl Note {
             previous: (0, 0),
             rows: 1,
             cols: 1,
-            overwrite,
             changed: false,
             edited: false,
         };
@@ -408,10 +404,6 @@ impl Note {
     /// The text changed by the last key.
     pub(crate) fn edited(&self) -> bool {
         self.edited
-    }
-
-    pub fn overwrite(&self) -> bool {
-        self.overwrite
     }
 
     /// The cursor's line and column, from 1: SKPlus's "Line n Col n".
@@ -543,8 +535,6 @@ impl Note {
                 Base::End if ctrl => WindowEnd,
                 Base::Char('w') if ctrl => ScrollUp,
                 Base::Char('z') if ctrl => ScrollDown,
-                Base::Insert if none => InsertMode,
-                Base::Char('v') if alt => InsertMode,
                 Base::Enter if none => NewLine,
                 Base::Char('m') if ctrl => NewLine,
                 Base::Tab if none => Tab,
@@ -583,12 +573,12 @@ impl Note {
         };
         // The previous position is the cursor's place before a command that came
         // by a letter key, the second key of `c-q` included. The same command
-        // by an arrow or another named key leaves it alone, and so do `a-v`,
-        // `c-i` and `c-m`. (In SKPlus the letter keys are all Ctrl keys; here
-        // its `c-c` and `c-v` are `a-c` and `a-v`.)
+        // by an arrow or another named key leaves it alone, and so do `c-i`
+        // and `c-m`. (In SKPlus the letter keys are all Ctrl keys; here its
+        // `c-c` and `c-d` are `a-c` and `a-d`.)
         let by_letter = match (first, key.base) {
             (Some(_), _) => true,
-            (None, Base::Char(c)) => (ctrl || alt) && !matches!(c, 'v' | 'i' | 'm'),
+            (None, Base::Char(c)) => (ctrl || alt) && !matches!(c, 'i' | 'm'),
             _ => false,
         };
         let top = self.top;
@@ -798,7 +788,6 @@ impl Note {
                 self.previous = (self.row, self.col);
                 (self.row, self.col) = (to.0.min(last), to.1);
             }
-            Command::InsertMode => self.overwrite = !self.overwrite,
             Command::NewLine => self.new_line(),
             Command::Tab => self.tab(),
             Command::DeleteBefore => self.delete_before(),
@@ -925,16 +914,7 @@ impl Note {
         if col > line.len() {
             line.resize(col, b' ');
         }
-        if self.overwrite && col < line.len() {
-            let over = std::mem::replace(&mut line[col], byte);
-            // A space over the line's last character takes it away.
-            if byte == b' ' && col + 1 == line.len() {
-                line.pop();
-                end_after_delete(line, &[over]);
-            }
-        } else {
-            line.insert(col, byte);
-        }
+        line.insert(col, byte);
         self.col += 1;
         if self.col > MARGIN && self.lines[self.row].len() > MARGIN {
             self.wrap();
@@ -1003,18 +983,10 @@ impl Note {
         self.left = 0;
     }
 
-    /// `enter`. Typing inserts: the line is cut in two at the cursor, and the
-    /// lower part starts with as many spaces as the upper one does, the cursor
-    /// after them. At the line's end the new line has no spaces yet. Typing overwrites: the cursor goes to the start of the next
-    /// line, and only after the note's last line is there a new one.
+    /// `enter`: the line is cut in two at the cursor, and the lower part starts
+    /// with as many spaces as the upper one does, the cursor after them. At the
+    /// line's end the new line has no spaces yet.
     fn new_line(&mut self) {
-        if self.overwrite {
-            if self.row + 1 == self.lines.len() {
-                self.lines.push(Vec::new());
-            }
-            (self.row, self.col) = (self.row + 1, 0);
-            return;
-        }
         let line = &mut self.lines[self.row];
         let at = self.col.min(line.len());
         let indent = line[..at].iter().take_while(|&&b| b == b' ').count();
@@ -1150,7 +1122,7 @@ impl Note {
                 .unwrap_or(0)
         };
         let line = &mut self.lines[self.row];
-        if !self.overwrite && self.col < line.len() && stop > self.col {
+        if self.col < line.len() && stop > self.col {
             let spaces = vec![b' '; stop - self.col];
             line.splice(self.col..self.col, spaces);
         }
@@ -1334,7 +1306,7 @@ mod tests {
 
     fn note(text: &[u8]) -> Note {
         let text = Some(text).filter(|t| !t.is_empty());
-        Note::open(text, SKPLUS_NOTE_ROWS, SKPLUS_NOTE_COLS, false)
+        Note::open(text, SKPLUS_NOTE_ROWS, SKPLUS_NOTE_COLS)
     }
 
     /// Give the note keys by name, and `text:...` to type; what each led to.
@@ -1543,8 +1515,6 @@ mod tests {
         assert_eq!(lines.paste(&pasted("top\n")), Step::Done);
         assert!(text(&lines).starts_with("top\r\nalpha beta one\r\n"));
         assert_eq!(lines.line_and_col(), (2, 1));
-        // Typing overwrites: a paste inserts all the same.
-        keys(&mut lines, "ins");
         assert_eq!(lines.paste(&pasted("X")), Step::Done);
         assert!(text(&lines).starts_with("top\r\nXalpha beta one\r\n"));
         // Beyond a line's end the gap is filled with spaces.
@@ -1887,7 +1857,7 @@ mod tests {
     /// note as it was given, and put back again.
     #[test]
     fn no_keys_break_a_note() {
-        const KEYS: [&str; 49] = [
+        const KEYS: [&str; 48] = [
             "a-bksp",
             "a-bksp",
             "as-bksp",
@@ -1927,7 +1897,6 @@ mod tests {
             "s",
             "c-a",
             "c-f",
-            "ins",
             "a",
             "b",
             "space",

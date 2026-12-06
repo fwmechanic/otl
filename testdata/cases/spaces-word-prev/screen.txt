@@ -1,5 +1,5 @@
 ╔ C:\OUTLINE.OTL ═════════════════════════════════════════ Line    1 Level  1  ╗
-║  ▌Xne  Xwo   Xhree Xour                                                      ║
+║  ▌Xone  Xtwo   Xthree Xfour                                                  ║
 ║   second                                                                     ║
 ║                                                                              ║
 ║                                                                              ║
@@ -44,7 +44,7 @@
 ║                                                                              ║
 ║                                                                              ║
 ║                                                                              ║
-╚ ○1 •        ════════════════════════════════════════════════════════ --:--xm ╝
+╚ ○1 • Insert ════════════════════════════════════════════════════════--:--xm ═╝
  F1 Help      F3 New File  F5 Zoom      F7 Begin Blk F9 Note       F11 Menu
  F2 Save File F4 Print     F6 Switch    F8 End Blk  F10 Menu       F12 Menu
  Keypad+/- Open/Close  Ctrl-+/- Open/Close All  Ctrl-←→↑↓ Move  Esc-Exit

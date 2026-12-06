@@ -1,4 +1,3 @@
-ins
 c-f
 text:X
 c-f
