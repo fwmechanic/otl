@@ -10,9 +10,10 @@ use crate::format::{
     depths, parse_otl, push_record, A_CURSOR, A_MARKED, A_NOINDENT, A_NOTE, A_SIBFOLLOWS,
     CP437_HIGH, MAGIC, MAX_TEXT_CHARS, OPEN_BIT, SECTION_END, TEXT_END, WORD_OPEN,
 };
+use crate::history::{History, Kept, Put};
 use crate::key::{Base, Key, KeyGroup};
 use crate::lost::Lost;
-use crate::note::{self, History, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
+use crate::note::{self, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use crate::search;
 use crate::url::{self, is_url, urls_in_note};
 use std::io;
@@ -49,7 +50,19 @@ pub struct Headline {
     pub marked: bool,
     /// The changes made to the note while otled runs, for its undo: they stay
     /// here while the note's window is closed.
-    note_history: History,
+    note_history: History<Vec<u8>>,
+}
+
+/// For the outline's undo a headline is its text, its note and its level.
+/// Opening, closing and marking it does not make it another.
+impl Kept for Headline {
+    fn is(&self, left: &Headline) -> bool {
+        self.text == left.text
+            && self.note == left.note
+            && self.level == left.level
+            && self.no_indent == left.no_indent
+            && self.term == left.term
+    }
 }
 
 impl Headline {
@@ -328,8 +341,8 @@ pub enum Outcome {
     DateAtEnd,
     /// *Go to Previous Position*, and there is none to go to.
     NoPrevious,
-    /// In a note, `a-bksp` with no change to take back, and `as-bksp` with none
-    /// to put back.
+    /// `a-bksp` with no change to take back, and `as-bksp` with none to put
+    /// back: in the outline, and in a note.
     NothingToUndo,
     NothingToRedo,
     /// A character was typed and the headline has no room for it.
@@ -402,7 +415,13 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-t", "Delete Word"),
             ("c-q y", "Delete Rest of Headline"),
             ("c-y", "Delete Headline"),
-            ("c-q l", "Delete Undo Headline"),
+        ],
+    },
+    KeyGroup {
+        title: "Undo",
+        commands: &[
+            ("a-bksp", "Undo last change to the outline"),
+            ("as-bksp", "Redo it"),
         ],
     },
     KeyGroup {
@@ -521,7 +540,6 @@ enum Command {
     DeleteChar,
     DeleteWord,
     DeleteRest,
-    UndoHeadline,
     OpenOneLevel,
     CloseOneLevel,
     OpenAllLevels,
@@ -605,9 +623,19 @@ pub struct Editor {
     /// The column at the window's left edge: more than 0 once the cursor has gone
     /// beyond the window's width.
     left: usize,
-    /// What *Delete Undo Headline* brings back: the text of the cursor's headline
-    /// before the changes that are not final yet. `None` when there are none.
-    undo: Option<Vec<u8>>,
+    /// The changes made to the outline while otled runs, for `a-bksp` and
+    /// `as-bksp`. A change is what one key did to the headlines: their texts,
+    /// their notes, their levels, which there are and in what order.
+    history: History<Headline>,
+    /// The headlines as `history` last saw them, and the cursor's headline and
+    /// column then: after the next key it compares them with what is there
+    /// (`keep`).
+    kept: Vec<Headline>,
+    kept_cursor: (usize, usize),
+    /// How many changes were made when the outline was read or last saved:
+    /// with that many made it is what the file holds. `None` once it cannot
+    /// come to that again.
+    saved: Option<usize>,
     /// The window's size in rows and columns of text (SKPlus's own is 45 by 78).
     rows: usize,
     cols: usize,
@@ -696,13 +724,16 @@ impl Editor {
 
     fn with(lines: Vec<Headline>) -> Editor {
         let mut ed = Editor {
+            history: History::default(),
+            kept: lines.clone(),
+            kept_cursor: (0, 0),
+            saved: Some(0),
             lines,
             cur: 0,
             top: 0,
             previous: None,
             col: 0,
             left: 0,
-            undo: None,
             rows: SKPLUS_ROWS,
             cols: SKPLUS_COLS,
             indent: 2,
@@ -723,6 +754,7 @@ impl Editor {
         if !ed.lines.is_empty() {
             ed.col = ed.text_col(0);
         }
+        ed.kept_cursor = (ed.cur, ed.col);
         ed
     }
 
@@ -805,8 +837,13 @@ impl Editor {
     }
 
     /// For the program that owns the file: after a save there is no change.
+    /// The outline is then what the file holds, and is so again whenever
+    /// `a-bksp` and `as-bksp` bring it back to this.
     pub fn set_changed(&mut self, changed: bool) {
         self.changed = changed;
+        self.saved = (!changed).then(|| self.history.count());
+        // What is typed from here on is a change of its own.
+        self.history.key();
     }
 
     /// The note whose window is open, if one is.
@@ -875,6 +912,10 @@ impl Editor {
     /// Characters are taken as typed ones are (`cp437_byte`), and a tab becomes
     /// spaces up to the next tab stop.
     pub fn paste(&mut self, text: &str) -> Result<Pasted, NotPasted> {
+        self.step(|ed| ed.do_paste(text))
+    }
+
+    fn do_paste(&mut self, text: &str) -> Result<Pasted, NotPasted> {
         if self.notice.is_some() {
             return Ok(Pasted::Nothing);
         }
@@ -992,11 +1033,14 @@ impl Editor {
 
     /// *Insert Time & Date at Cursor* (`c-d`, `c-q t`): the text, which the
     /// program has from its clock, goes into the headline at the cursor, or
-    /// into the open note. What was typed before is final, and so is this:
-    /// *Delete Undo Headline* takes neither back. A headline that has no room
+    /// into the open note. A headline that has no room
     /// for all of it gets none of it (SKPlus puts it in and cuts the headline
     /// off behind its 255th character).
     pub fn date(&mut self, text: &str) -> Outcome {
+        self.step(|ed| ed.do_date(text))
+    }
+
+    fn do_date(&mut self, text: &str) -> Outcome {
         if self.notice.is_some() || self.prompt.is_some() {
             return Outcome::Done;
         }
@@ -1007,9 +1051,8 @@ impl Editor {
             if self.pos().max(self.text().len()) + text.chars().count() > MAX_TEXT_CHARS {
                 return Outcome::Full;
             }
-            self.make_final();
         }
-        let outcome = match self.paste(text) {
+        match self.do_paste(text) {
             Err(NotPasted::NoSuchChar(c)) => Outcome::NoSuchChar(c),
             Err(NotPasted::LineFull) => Outcome::NoteLineFull,
             Err(NotPasted::NoteFull) => Outcome::NoteFull,
@@ -1017,11 +1060,7 @@ impl Editor {
                 beyond_skplus: true,
             }) => Outcome::NoteBeyondSkplus,
             Ok(_) => Outcome::Done,
-        };
-        if self.note.is_none() {
-            self.make_final();
         }
-        outcome
     }
 
     /// *Insert Time & Date at End of File* (`c-q u`): a new headline of the top
@@ -1029,6 +1068,10 @@ impl Editor {
     /// The previous position stays what it was. An outline without a headline
     /// gets none, as in SKPlus. Not while a note's window is open.
     pub fn date_at_end(&mut self, text: &str) -> Outcome {
+        self.step(|ed| ed.do_date_at_end(text))
+    }
+
+    fn do_date_at_end(&mut self, text: &str) -> Outcome {
         let busy = self.notice.is_some() || self.prompt.is_some() || self.note.is_some();
         if busy || self.lines.is_empty() {
             return Outcome::Done;
@@ -1045,7 +1088,6 @@ impl Editor {
             bytes.pop();
         }
         self.prefix = None;
-        self.make_final();
         let mut new = Headline::empty(0, self.lines[self.lines.len() - 1].no_indent);
         new.text = bytes;
         self.lines.push(new);
@@ -1065,6 +1107,10 @@ impl Editor {
     /// it. The cursor goes to it. Not while a note's window, a box or a
     /// question is open.
     pub fn bring_back(&mut self, lost: &Lost) -> Option<Back> {
+        self.step(|ed| ed.do_bring_back(lost))
+    }
+
+    fn do_bring_back(&mut self, lost: &Lost) -> Option<Back> {
         let busy = self.notice.is_some() || self.prompt.is_some() || self.note.is_some();
         if busy || lost.lines.is_empty() {
             return None;
@@ -1085,7 +1131,6 @@ impl Editor {
         }
         self.lines.splice(at..at, lines);
         self.prefix = None;
-        self.make_final();
         self.changed = true;
         self.jump_to(at);
         Some(back)
@@ -1127,6 +1172,10 @@ impl Editor {
     /// For the answer Y to the question the program asks when a URL is pasted
     /// on a headline; not while a note's window is open.
     pub fn paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
+        self.step(|ed| ed.do_paste_url(url))
+    }
+
+    fn do_paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
         if self.notice.is_some() || self.note.is_some() || self.lines.is_empty() {
             return Ok(Pasted::Nothing);
         }
@@ -1404,6 +1453,125 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
+        self.step(|ed| ed.do_key(key))
+    }
+
+    /// Whatever changes the outline is done through here: a key, a paste, the
+    /// time and date, a headline brought back. What it did to the headlines is
+    /// one change for `a-bksp` to take back (`keep`).
+    ///
+    /// While a note's window has the keys, what they change is the note's own
+    /// to take back, key by key. For the outline all of that is one change,
+    /// made when the window closes or when something else is done.
+    fn step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
+        let in_note = self.note.is_some() && self.notice.is_none() && self.prompt.is_none();
+        if !in_note {
+            self.keep();
+        }
+        self.history.key();
+        let done = act(self);
+        if !(in_note && self.note.is_some()) {
+            self.keep();
+        }
+        done
+    }
+
+    /// If the headlines are not what they were when this last looked, that is
+    /// a change, and it is kept: from the first headline that differs to the
+    /// last, as they were and as they are, with the cursor's place before and
+    /// after. Headlines that were only opened, closed or marked have not
+    /// changed.
+    fn keep(&mut self) {
+        let same = self.lines.len() == self.kept.len()
+            && self
+                .lines
+                .iter()
+                .zip(&self.kept)
+                .all(|(now, was)| now.is(was));
+        let cursor = (self.cur, self.col);
+        if !same {
+            // The outline will not be again what was saved, if that was among
+            // the changes that could be put back until now.
+            if self.saved.is_some_and(|saved| saved > self.history.count()) {
+                self.saved = None;
+            }
+            let was = std::mem::replace(&mut self.kept, self.lines.clone());
+            self.history
+                .record(was, self.kept_cursor, &self.lines, cursor);
+        } else if self.lines != self.kept {
+            self.kept.clone_from(&self.lines);
+        }
+        self.kept_cursor = cursor;
+    }
+
+    /// `a-bksp`: take back the latest change to the outline. The cursor goes
+    /// where it was before that change. SKPlus has *Delete Undo Headline*
+    /// (`c-q l`) alone, which puts back the text of the cursor's headline;
+    /// that is not here.
+    fn undo(&mut self) -> Outcome {
+        match self.history.take_back(&mut self.lines) {
+            Some(put) => self.after_put(put),
+            None => Outcome::NothingToUndo,
+        }
+    }
+
+    /// `as-bksp`: make again the change that `a-bksp` took back last. The
+    /// cursor goes where it was after that change.
+    fn redo(&mut self) -> Outcome {
+        match self.history.put_back(&mut self.lines) {
+            Some(put) => self.after_put(put),
+            None => Outcome::NothingToRedo,
+        }
+    }
+
+    /// Headlines have given way to those that were there before a change, or
+    /// after it. The headlines come as they were then, open or closed, marked
+    /// or not. The cursor goes to its place, on a headline that shows: what
+    /// hides it is opened. The dot is on unless the outline is now what the
+    /// file holds.
+    fn after_put(&mut self, put: Put) -> Outcome {
+        let Put {
+            at,
+            gone,
+            came,
+            cursor,
+        } = put;
+        self.changed = self.saved != Some(self.history.count());
+        // A headline that gave way is no place to go back to, unless as many
+        // came as went: then they are the same headlines, changed.
+        let moved = |i: usize| match i {
+            i if i < at => Some(i),
+            i if i >= at + gone => Some(i - gone + came),
+            i if gone == came => Some(i),
+            _ => None,
+        };
+        self.previous = self.previous.and_then(moved);
+        if self.lines.is_empty() {
+            (self.cur, self.top, self.col, self.left) = (0, 0, 0, 0);
+        } else {
+            let last = self.lines.len() - 1;
+            let cur = cursor.0.min(last);
+            let top = moved(self.top).unwrap_or(at).min(last);
+            let mut up = self.parent(cur);
+            while let Some(p) = up {
+                self.lines[p].open = true;
+                up = self.parent(p);
+            }
+            self.cur = cur;
+            let text_col = self.text_col(cur);
+            self.col = cursor.1.clamp(text_col, text_col + MAX_TEXT_CHARS);
+            // The window starts on a headline that shows, and has the cursor.
+            let showing = self.showing();
+            self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
+            self.keep_last_row_clear();
+            self.keep_last_column_clear();
+        }
+        self.kept.clone_from(&self.lines);
+        self.kept_cursor = (self.cur, self.col);
+        Outcome::Done
+    }
+
+    fn do_key(&mut self, key: Key) -> Outcome {
         // Where a search goes on after a note's window closed holds through
         // the keys of that search: a prefix, a box, the Search Options.
         let held = self.note.is_some() || self.prompt.is_some();
@@ -1436,6 +1604,7 @@ impl Editor {
         let shift = !key.ctrl && !key.alt && key.shift;
         let ctrl = key.ctrl && !key.alt && !key.shift;
         let alt = !key.ctrl && key.alt && !key.shift;
+        let alt_shift = !key.ctrl && key.alt && key.shift;
         let ctrl_alt = key.ctrl && key.alt && !key.shift;
         let command = match key.base {
             Base::Up if none => PreviousHeadline,
@@ -1493,10 +1662,7 @@ impl Editor {
             Base::F(7) if none => MarkStart,
             Base::F(8) if none => MarkEnd,
             Base::Char('l') if ctrl => SearchAgain,
-            Base::F(2) if none => {
-                self.make_final();
-                return Outcome::Save;
-            }
+            Base::F(2) if none => return Outcome::Save,
             Base::Esc if none => return Outcome::Leave,
             Base::F(1) if none => return Outcome::Help,
             // SKPlus has no such keys: it has no clipboard but its own.
@@ -1512,21 +1678,13 @@ impl Editor {
                 self.prefix = Some(key);
                 return Outcome::Prefix;
             }
+            // Nor an undo of whatever was changed.
+            Base::Backspace if alt => return self.undo(),
+            Base::Backspace if alt_shift => return self.redo(),
             // Any other character goes into the headline.
             Base::Char(c) | Base::Keypad(c) if none => return self.type_char(c),
             _ => return Outcome::Unknown(key),
         };
-        // Characters and these five keys leave the changes to a headline open to
-        // *Delete Undo Headline*. Every other command makes them final before it
-        // does anything, also `c-s`, `a-d` (SKPlus's `c-d`) and `c-g`, which
-        // otherwise do what `left`, `right` and `del` do.
-        let plain = matches!(
-            key.base,
-            Base::Left | Base::Right | Base::Home | Base::End | Base::Delete
-        );
-        if !plain {
-            self.make_final();
-        }
         self.run(command)
     }
 
@@ -1540,10 +1698,7 @@ impl Editor {
             _ => return Outcome::Unknown(key),
         };
         let command = match (first.base, letter) {
-            (Base::Char('k'), 'd') => {
-                self.make_final();
-                return Outcome::Save;
-            }
+            (Base::Char('k'), 'd') => return Outcome::Save,
             (Base::Char('k'), 'q') => return Outcome::Abandon,
             (Base::Char('q'), 'r') => Command::StartOfFile,
             (Base::Char('q'), 'c') => Command::EndOfFile,
@@ -1553,7 +1708,6 @@ impl Editor {
             (Base::Char('q'), 's') => Command::StartOfLine,
             (Base::Char('q'), 'd') => Command::EndOfLine,
             (Base::Char('q'), 'y') => Command::DeleteRest,
-            (Base::Char('q'), 'l') => Command::UndoHeadline,
             (Base::Char('q'), 'w') => Command::PreviousNote,
             (Base::Char('q'), 'z') => Command::NextNote,
             (Base::Char('k'), 'l') => Command::MarkLine,
@@ -1575,9 +1729,6 @@ impl Editor {
         // SKPlus takes no more keys after this; see `previous`.
         if command == Command::PreviousPosition && self.previous.is_none() {
             return Outcome::NoPrevious;
-        }
-        if command != Command::UndoHeadline {
-            self.make_final();
         }
         self.run(command)
     }
@@ -1608,7 +1759,6 @@ impl Editor {
             Command::DeleteChar => self.delete_char(),
             Command::DeleteWord => self.delete_word(),
             Command::DeleteRest => self.delete_rest(),
-            Command::UndoHeadline => self.undo_headline(),
             Command::PreviousHeadline => self.previous_headline(),
             Command::NextHeadline => self.next_headline(),
             Command::PreviousScreen => self.previous_screen(),
@@ -2466,9 +2616,6 @@ impl Editor {
     /// Put the cursor on a headline that shows. It keeps its column, but is never
     /// left of the start of the headline's text; it may be right of its end.
     fn go_to(&mut self, i: usize) {
-        if i != self.cur {
-            self.make_final(); // once the cursor leaves the headline
-        }
         self.cur = i;
         self.col = self.col.max(self.text_col(i));
     }
@@ -2674,8 +2821,7 @@ impl Editor {
         self.col = self.text_col(self.cur) + pos;
     }
 
-    /// Change the text of the cursor's headline. What it was before the first
-    /// change is kept for *Delete Undo Headline*, and spaces at the end of what
+    /// Change the text of the cursor's headline. Spaces at the end of what
     /// comes out are dropped: a headline that was changed never ends in one. If
     /// the text comes out as it was (a space typed at its end), nothing has
     /// changed; SKPlus shows its dot all the same.
@@ -2687,15 +2833,8 @@ impl Editor {
             text.pop();
         }
         if *text != before {
-            self.undo.get_or_insert(before);
             self.changed = true;
         }
-    }
-
-    /// The changes made to the cursor's headline so far are final: *Delete Undo
-    /// Headline* no longer takes them back.
-    fn make_final(&mut self) {
-        self.undo = None;
     }
 
     fn previous_char(&mut self) {
@@ -2745,6 +2884,7 @@ impl Editor {
         if self.lines.is_empty() {
             return Outcome::Done;
         }
+        self.history.typed();
         let outcome = self.put(byte);
         self.keep_last_column_clear();
         outcome
@@ -2857,7 +2997,6 @@ impl Editor {
     /// after its own: it keeps its place and whether it is open, has the note of
     /// whichever had one, and all that was under the second is under it.
     fn join_next(&mut self, at: usize) {
-        self.make_final();
         let second = self.lines.remove(self.cur + 1);
         self.forget(self.cur + 1, self.cur + 2);
         let first = &mut self.lines[self.cur];
@@ -2901,16 +3040,6 @@ impl Editor {
         let pos = self.pos();
         if pos < self.text().len() {
             self.change(|text| text.truncate(pos));
-        }
-    }
-
-    /// *Delete Undo Headline*: the text as it was before the changes that are not
-    /// final. The cursor stays where it is. With nothing to take back it changes
-    /// nothing; SKPlus shows its dot then too.
-    fn undo_headline(&mut self) {
-        if let Some(text) = self.undo.take() {
-            self.lines[self.cur].text = text;
-            self.changed = true;
         }
     }
 
@@ -3525,6 +3654,29 @@ mod tests {
         false
     }
 
+    /// How many recordings press SKPlus's undo. Some of them switch its typing
+    /// mode too.
+    const SKPLUS_UNDO_CASES: usize = 91;
+
+    /// Whether a recording's keys press SKPlus's undo: *Delete Undo Headline*,
+    /// or in a note *Delete Undo Line* (`c-q l`, the second key with Ctrl or
+    /// without). It puts back the text of the cursor's headline, or line, and
+    /// no more. otled has an undo of its own in its place (`a-bksp`), and such
+    /// a case is not replayed: it stays as the record of what SKPlus's does
+    /// (about_skplus/otled_differences.md, "Taking changes back").
+    fn presses_skplus_undo(keys: &str) -> bool {
+        let mut first = None;
+        for token in keys.lines() {
+            match first.take() {
+                Some("c-q") if matches!(token, "l" | "c-l") => return true,
+                Some(_) => {}
+                None if matches!(token, "c-k" | "c-q") => first = Some(token),
+                None => {}
+            }
+        }
+        false
+    }
+
     /// Replay one recorded case; say what differs from SKPlus, if anything. Each
     /// difference starts with what it is in, then a colon: `key`, `window` (the
     /// outline's or a note's), `box`, `file`, `line and level` (for a note `line
@@ -3766,9 +3918,9 @@ mod tests {
         assert_eq!(ed.headlines()[0].text, b"abX1234c");
         assert_eq!(ed.paste("-"), Ok(IN_TEXT));
         assert_eq!(ed.headlines()[0].text, b"abX1234-c");
-        // Delete Undo Headline takes it back with what was typed.
-        keys(&mut ed, "c-q l");
-        assert_eq!(ed.headlines()[0].text, b"");
+        // A paste is one change: `a-bksp` takes it back, and no more.
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.headlines()[0].text, b"abX1234c");
         assert_eq!(note_of(&ed), None);
 
         // Characters are taken as typed ones are, and a tab goes to the next stop.
@@ -3799,10 +3951,11 @@ mod tests {
         let mut ed = Editor::new();
         keys(&mut ed, "text:first f9 text:one enter text:two esc");
         assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
-        // The two keys are commands in a note's window only.
-        for key in ["a-bksp", "as-bksp"] {
-            assert!(matches!(keys(&mut ed, key)[..], [Outcome::Unknown(_)]));
-        }
+        // From the outline, all that the visit to the window changed is one
+        // change. Put back, the note has its own changes still.
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!(note_of(&ed), None);
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::Done]);
         assert_eq!(note_of(&ed).unwrap(), "one\r\ntwo");
         // In the window again: the typing, the line break, the typing before it.
         assert_eq!(keys(&mut ed, "f9 a-bksp"), [Outcome::Done, Outcome::Done]);
@@ -4226,6 +4379,12 @@ mod tests {
         assert_eq!(ed.bring_back(&lost[0]), Some(Back::AtStart));
         assert_eq!(shape(&ed), shape(&whole));
         assert_eq!(ed.line_and_level(), Some((1, 1)));
+        // What was brought back is one change: `a-bksp` takes it away again.
+        let with = ed.headlines().len();
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!(ed.headlines().len(), with - 6);
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::Done]);
+        assert_eq!(shape(&ed), shape(&whole));
         // What it was under is gone, and so is what was before it: it goes
         // after the cursor's headline and all under that, at that level.
         let mut ed = editor("block-copy");
@@ -4301,9 +4460,12 @@ mod tests {
         assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
         assert_eq!(ed.cursor_col(), 3 + 1 + date.len());
         assert!(ed.changed());
-        // It is final at once: Delete Undo Headline does not take it back.
-        keys(&mut ed, "c-q l");
+        // It is one change.
+        keys(&mut ed, "a-bksp");
+        assert_eq!(texts(&ed), ["abc", "def"]);
+        keys(&mut ed, "as-bksp");
         assert_eq!(texts(&ed), ["a20261205_1146 Sat bc", "def"]);
+        assert_eq!(ed.cursor_col(), 3 + 1 + date.len());
         // A headline without room for all of it gets none of it.
         keys(&mut ed, "ins down end");
         keys(
@@ -4893,12 +5055,12 @@ mod tests {
             (copied.text.as_str(), copied.note_lines),
             ("one\ntwö", Some(2))
         );
-        // Copying changes nothing, and leaves a headline's changes open to
-        // Delete Undo Headline.
+        // Copying changes nothing: there is nothing of it to take back.
         let mut ed = Editor::new();
-        keys(&mut ed, "text:abc c-c c-q l");
+        keys(&mut ed, "text:abc c-c a-bksp");
         assert_eq!(ed.headlines()[0].text, b"");
         assert_eq!(ed.copy(), None);
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
     }
 
     /// `c-v` asks for a paste: in the outline, in a note, and in a box that asks
@@ -5009,7 +5171,9 @@ mod tests {
                 // A long note with long lines, to wrap and to scroll in.
                 let line = [&b"word "[..]; 15].concat();
                 ed.lines[0].note = Some([&line[..]; 30].join(&b"\r\n"[..]));
+                ed.kept.clone_from(&ed.lines);
             }
+            let start = ed.headlines().to_vec();
             let mut typed = Vec::new();
             for _ in 0..200 {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -5048,6 +5212,33 @@ mod tests {
                     panic!("{what} after {}", typed.join(" "));
                 }
             }
+            // Out of a box, a two-key command and a note's window: then all
+            // that was done is taken back, to the outline as it started, and
+            // put back, to the outline as it was left.
+            for _ in 0..6 {
+                ed.key(Key::parse("esc").unwrap());
+            }
+            assert!(ed.note.is_none() && ed.notice.is_none() && ed.prompt.is_none());
+            let same = |now: &[Headline], then: &[Headline]| {
+                now.len() == then.len() && now.iter().zip(then).all(|(now, then)| now.is(then))
+            };
+            let typed = typed.join(" ");
+            let left = ed.headlines().to_vec();
+            let mut taken_back = 0;
+            while ed.key(Key::parse("a-bksp").unwrap()) == Outcome::Done {
+                taken_back += 1;
+                if let Err(what) = sound(&ed) {
+                    panic!("{what} after {typed} and a-bksp {taken_back} times");
+                }
+            }
+            assert!(same(ed.headlines(), &start), "not as it started: {typed}");
+            for _ in 0..taken_back {
+                assert_eq!(ed.key(Key::parse("as-bksp").unwrap()), Outcome::Done);
+                if let Err(what) = sound(&ed) {
+                    panic!("{what} after {typed}, all taken back and put back");
+                }
+            }
+            assert!(same(ed.headlines(), &left), "not as it was left: {typed}");
         }
     }
 
@@ -5123,6 +5314,13 @@ mod tests {
         check(lines.iter().all(fits), "a note's undo is another text's")?;
         let fits = |h: &Headline| h.note.as_ref().is_none_or(|n| n.len() <= MAX_NOTE_BYTES);
         check(lines.iter().all(fits), "a note too long")?;
+        // What the outline's undo would take back is what was done to this
+        // outline. (While a note's window is open, what it changed is not
+        // among the outline's changes yet.)
+        check(
+            ed.note.is_some() || ed.history.fits(lines),
+            "the outline's undo is another outline's",
+        )?;
         // Read back, the open word has what `open` says in its bit 0.
         let back = Editor::from_otl(&ed.to_otl()).map_err(|e| format!("the file: {e}"))?;
         let plain = |h: &Headline| (h.text.clone(), h.note.clone(), h.level, h.open, h.marked);
@@ -5495,12 +5693,6 @@ mod tests {
         ("trail-type-home-end", &["changed"]),
         ("trail-type-leave-and-back", &["changed"]),
         ("tab-at-end", &["changed"]),
-        // c-q l with nothing to take back:
-        ("undo-nothing", &["changed"]),
-        ("undo-after-save", &["changed"]),
-        // and the same in a note:
-        ("note-undo-nothing", &["changed"]),
-        ("note-undo-after-close", &["changed"]),
         // Block Mark Start that marks what is marked already, a transfer that
         // leaves the block where it is, and a copy that finds nothing to copy,
         // the marked headlines being hidden:
@@ -5639,6 +5831,200 @@ mod tests {
         }
     }
 
+    /// The headlines as a test reads them: a dot for each level, the text, `+`
+    /// on a closed one, and the note in brackets with `/` between its lines.
+    fn shape(ed: &Editor) -> Vec<String> {
+        let line = |h: &Headline| {
+            let text = String::from_utf8_lossy(&h.text);
+            let closed = if h.open { "" } else { "+" };
+            let note = h.note.as_ref().map_or(String::new(), |note| {
+                format!("[{}]", String::from_utf8_lossy(note).replace("\r\n", "/"))
+            });
+            format!("{}{text}{closed}{note}", ".".repeat(h.level))
+        };
+        ed.headlines().iter().map(line).collect()
+    }
+
+    /// otled's own undo in the outline: `a-bksp` takes back each change to the
+    /// headlines, the latest first, and `as-bksp` puts them back. SKPlus has
+    /// neither; its *Delete Undo Headline* (`c-q l`) is not in otled.
+    #[test]
+    fn every_change_to_the_outline_is_taken_back() {
+        let mut ed = Editor::new();
+        assert_eq!(
+            keys(&mut ed, "a-bksp as-bksp"),
+            [Outcome::NothingToUndo, Outcome::NothingToRedo]
+        );
+        assert!(matches!(
+            keys(&mut ed, "c-q l")[..],
+            [Outcome::Prefix, Outcome::Unknown(_)]
+        ));
+
+        // Characters typed one after another are one change, and a key between
+        // two of them parts them. The cursor goes where it was before.
+        keys(&mut ed, "text:one left text:X");
+        assert_eq!(shape(&ed), ["onXe"]);
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!((shape(&ed), ed.cursor_col()), (vec!["one".to_string()], 5));
+        keys(&mut ed, "a-bksp");
+        assert_eq!((shape(&ed), ed.cursor_col()), (vec![String::new()], 3));
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::NothingToUndo]);
+        // Put back, the cursor goes where it was after the change.
+        assert_eq!(
+            keys(&mut ed, "as-bksp as-bksp"),
+            [Outcome::Done, Outcome::Done]
+        );
+        assert_eq!((shape(&ed), ed.cursor_col()), (vec!["onXe".to_string()], 6));
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+
+        // A new headline, one a level down, and what was typed in each.
+        keys(&mut ed, "end enter text:two a-enter text:three");
+        assert_eq!(shape(&ed), ["onXe", "two", ".three"]);
+        keys(&mut ed, "a-bksp a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur),
+            (vec!["onXe".into(), "two".to_string()], 1)
+        );
+        keys(&mut ed, "a-bksp a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur, ed.cursor_col()),
+            (vec!["onXe".to_string()], 0, 7)
+        );
+        keys(&mut ed, "as-bksp as-bksp as-bksp as-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two", ".three"]);
+
+        // A closed headline that was deleted with what is under it comes back
+        // closed, with the cursor on it.
+        keys(&mut ed, "up kp- c-y y");
+        assert_eq!(shape(&ed), ["onXe", ""]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur),
+            (vec!["onXe".into(), "two+".into(), ".three".to_string()], 1)
+        );
+        // Opening, closing and marking headlines are no changes: nothing of
+        // them is taken back, and what was taken back can still be put back.
+        keys(&mut ed, "kp+ f7 f8 kp-");
+        keys(&mut ed, "as-bksp");
+        assert_eq!(shape(&ed), ["onXe", ""]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two+", ".three"]);
+
+        // A headline moved, and one a level down with what is under it.
+        keys(&mut ed, "c-pgup c-down");
+        assert_eq!(shape(&ed), ["two+", ".three", "onXe"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur),
+            (vec!["onXe".into(), "two+".into(), ".three".to_string()], 0)
+        );
+        keys(&mut ed, "down tab");
+        assert_eq!(shape(&ed), ["onXe", ".two+", "..three"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two+", ".three"]);
+
+        // For the outline, all that a visit to a note's window changed is one
+        // change. In the window the note's own undo goes key by key, also in a
+        // note that the outline has put back.
+        keys(&mut ed, "f9 text:note enter text:more esc");
+        assert_eq!(shape(&ed), ["onXe", "two+[note/more]", ".three"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two+", ".three"]);
+        keys(&mut ed, "as-bksp f9 a-bksp esc");
+        assert_eq!(shape(&ed), ["onXe", "two+[note/]", ".three"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two+[note/more]", ".three"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["onXe", "two+", ".three"]);
+
+        // A change in a headline that is hidden by now: what hides it is
+        // opened, and the cursor is on it.
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:top a-enter text:kid left text:! up kp- c-pgup",
+        );
+        assert_eq!(shape(&ed), ["top+", ".ki!d"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur),
+            (vec!["top".into(), ".kid".to_string()], 1)
+        );
+        assert_eq!(sound(&ed), Ok(()));
+
+        // A paste of several lines and the time and date at the outline's end
+        // are each one change.
+        ed.paste("first\nsecond").unwrap();
+        assert_eq!(shape(&ed), ["top", ".kid[first/second]"]);
+        ed.date_at_end("20261205_1146 Sat ");
+        assert_eq!(shape(&ed).len(), 3);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["top", ".kid[first/second]"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["top", ".kid"]);
+        // A new change leaves nothing to put back.
+        keys(&mut ed, "text:?");
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+    }
+
+    /// In a *Search Replace* each Y is a change of its own, and A is one change
+    /// for all the places it replaced, in headlines and in notes.
+    #[test]
+    fn a_search_replace_is_taken_back_answer_by_answer() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:ab enter text:ab_ab a-enter text:cab f9 text:ab esc c-pgup",
+        );
+        assert_eq!(shape(&ed), ["ab", "ab_ab", ".cab[ab]"]);
+        keys(&mut ed, "c-q a text:ab enter text:Z enter y y n");
+        assert_eq!(keys(&mut ed, "a"), [Outcome::Replaced(4)]);
+        // The last place was in a note, whose window is open on it.
+        keys(&mut ed, "esc");
+        assert_eq!(shape(&ed), ["Z", "Z_ab", ".cZ[Z]"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["Z", "Z_ab", ".cab[ab]"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(shape(&ed), ["Z", "ab_ab", ".cab[ab]"]);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(
+            (shape(&ed), ed.cur),
+            (vec!["ab".into(), "ab_ab".into(), ".cab[ab]".to_string()], 0)
+        );
+        keys(&mut ed, "as-bksp as-bksp as-bksp");
+        assert_eq!(shape(&ed), ["Z", "Z_ab", ".cZ[Z]"]);
+        assert_eq!(sound(&ed), Ok(()));
+    }
+
+    /// After `a-bksp` or `as-bksp` the dot for a changed outline is on, unless
+    /// the outline is what was last saved.
+    #[test]
+    fn the_dot_goes_when_the_outline_is_what_was_saved() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:a a-bksp");
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp enter text:b");
+        ed.set_changed(false); // saved
+        keys(&mut ed, "text:c");
+        assert!(ed.changed());
+        keys(&mut ed, "a-bksp");
+        assert!(!ed.changed());
+        keys(&mut ed, "a-bksp");
+        assert!(ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert!(!ed.changed());
+        keys(&mut ed, "as-bksp");
+        assert!(ed.changed());
+        // Saved again, a step back, and another change from there: what was
+        // saved cannot be come back to.
+        ed.set_changed(false);
+        keys(&mut ed, "a-bksp text:d a-bksp");
+        assert!(ed.changed());
+        keys(&mut ed, "as-bksp a-bksp a-bksp a-bksp a-bksp");
+        assert_eq!(shape(&ed), [""]);
+        assert!(ed.changed());
+    }
+
     /// Every recording of SKPlus under testdata/cases, replayed: the same keys must
     /// leave the same file and the same window.
     #[test]
@@ -5652,12 +6038,19 @@ mod tests {
         dirs.sort();
         assert!(!dirs.is_empty());
         let mut failed = Vec::new();
-        let mut typing_mode = Vec::new();
+        let (mut typing_mode, mut skplus_undo) = (Vec::new(), Vec::new());
         for dir in &dirs {
             let name = dir.file_name().unwrap().to_string_lossy().to_string();
             let keys = fs::read_to_string(dir.join("keys.txt")).expect("keys.txt");
-            if switches_typing_mode(&keys) {
-                typing_mode.push(name);
+            // What otled does not have is not replayed.
+            let (mode, undo) = (switches_typing_mode(&keys), presses_skplus_undo(&keys));
+            if mode {
+                typing_mode.push(name.clone());
+            }
+            if undo {
+                skplus_undo.push(name.clone());
+            }
+            if mode || undo {
                 continue;
             }
             let wrong = std::panic::catch_unwind(|| replay(dir))
@@ -5674,10 +6067,14 @@ mod tests {
         }
         for (name, _) in DIFFERENT_ON_PURPOSE {
             assert!(cases.join(name).is_dir(), "{name}: no such case");
-            let replayed = !typing_mode.iter().any(|case| case == name);
-            assert!(replayed, "{name}: not replayed, so nothing differs");
+            let left_out = typing_mode
+                .iter()
+                .chain(&skplus_undo)
+                .any(|case| case == name);
+            assert!(!left_out, "{name}: not replayed, so nothing differs");
         }
         assert_eq!(typing_mode.len(), TYPING_MODE_CASES, "{typing_mode:?}");
+        assert_eq!(skplus_undo.len(), SKPLUS_UNDO_CASES, "{skplus_undo:?}");
         assert!(
             failed.is_empty(),
             "{} of {} cases differ from SKPlus:\n{}",

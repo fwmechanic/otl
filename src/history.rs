@@ -1,0 +1,268 @@
+//! The changes made to a list of lines while otled runs, for an undo that SKPlus
+//! does not have: `a-bksp` takes the latest change back and `as-bksp` puts it
+//! back. The lines are those of a note, or the headlines of an outline. No
+//! command knows of it: whoever owns the lines says what they were before a
+//! key and what they are after it, and the stretch that differs is kept.
+
+/// A line that a history keeps: a line of a note, or a headline.
+pub(crate) trait Kept: Clone + PartialEq {
+    /// Whether this is the line that a change left in its place. A headline
+    /// is, whatever is open or marked by now.
+    fn is(&self, left: &Self) -> bool {
+        self == left
+    }
+}
+
+impl Kept for Vec<u8> {}
+
+/// One change: the lines it found, the lines it left in their place, and the
+/// cursor's place before and after (a line and a column).
+#[derive(Debug, Clone)]
+struct Change<T> {
+    /// The first line that changed.
+    at: usize,
+    before: Vec<T>,
+    after: Vec<T>,
+    from: (usize, usize),
+    to: (usize, usize),
+}
+
+/// What taking a change back, or putting it back, did to the lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Put {
+    /// The first line that gave way.
+    pub at: usize,
+    /// How many lines gave way, and how many came in their place.
+    pub gone: usize,
+    pub came: usize,
+    /// Where the cursor goes.
+    pub cursor: (usize, usize),
+}
+
+/// The changes made to one list of lines, the latest last, and those taken back
+/// since the latest: what `a-bksp` takes back and `as-bksp` puts back.
+#[derive(Debug, Clone)]
+pub(crate) struct History<T> {
+    done: Vec<Change<T>>,
+    undone: Vec<Change<T>>,
+    /// Set while one typed character follows another, to how many changes there
+    /// were when the first was typed: all of them make one change, the one
+    /// after those.
+    typing: Option<usize>,
+    /// What `typing` was before the key that is being taken.
+    was_typing: Option<usize>,
+}
+
+impl<T> Default for History<T> {
+    fn default() -> History<T> {
+        History {
+            done: Vec::new(),
+            undone: Vec::new(),
+            typing: None,
+            was_typing: None,
+        }
+    }
+}
+
+/// Two notes, or two headlines, are the same whatever changes led to them.
+impl<T> PartialEq for History<T> {
+    fn eq(&self, _: &History<T>) -> bool {
+        true
+    }
+}
+
+impl<T: Kept> History<T> {
+    /// A key is taken, or a paste: it ends the typing that was going on, unless
+    /// it types a character itself (`typed`).
+    pub(crate) fn key(&mut self) {
+        self.was_typing = self.typing.take();
+    }
+
+    /// The key types a character: with those typed right before it, it makes
+    /// one change.
+    pub(crate) fn typed(&mut self) {
+        self.typing = self.was_typing.take().or(Some(self.done.len()));
+    }
+
+    /// A change is made: `old` were the lines and `from` the cursor's place
+    /// before it, `new` and `to` after. It joins the typing that is going on, if
+    /// any, and nothing is left to put back.
+    pub(crate) fn record(
+        &mut self,
+        mut old: Vec<T>,
+        mut from: (usize, usize),
+        new: &[T],
+        to: (usize, usize),
+    ) {
+        if self.typing.is_some_and(|start| self.done.len() > start) {
+            // Back to the lines as they were before the first typed character.
+            let typed = self.done.pop().expect("there is a change");
+            old.splice(typed.at..typed.at + typed.after.len(), typed.before);
+            from = typed.from;
+        }
+        let at = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let same_end = old[at..]
+            .iter()
+            .rev()
+            .zip(new[at..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        old.truncate(old.len() - same_end);
+        self.done.push(Change {
+            at,
+            before: old.split_off(at),
+            after: new[at..new.len() - same_end].to_vec(),
+            from,
+            to,
+        });
+        self.undone.clear();
+    }
+
+    /// How many changes are made and not taken back.
+    pub(crate) fn count(&self) -> usize {
+        self.done.len()
+    }
+
+    /// Whether a change is taken back that can be put back.
+    #[cfg(test)]
+    pub(crate) fn has_undone(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
+    /// Take back the latest change: the lines it left give way to those it
+    /// found. `None` if there is no change to take back.
+    pub(crate) fn take_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
+        let change = self.done.pop()?;
+        let put = put(lines, change.at, &change.after, &change.before, change.from);
+        match put {
+            Some(_) => self.undone.push(change),
+            None => *self = History::default(),
+        }
+        put
+    }
+
+    /// Make again the change that was taken back last. `None` if there is none.
+    pub(crate) fn put_back(&mut self, lines: &mut Vec<T>) -> Option<Put> {
+        let change = self.undone.pop()?;
+        let put = put(lines, change.at, &change.before, &change.after, change.to);
+        match put {
+            Some(_) => self.done.push(change),
+            None => *self = History::default(),
+        }
+        put
+    }
+
+    /// The changes are these lines': the latest left the lines that are there,
+    /// and so did taking back the one that can be put back.
+    #[cfg(test)]
+    pub(crate) fn fits(&self, lines: &[T]) -> bool {
+        let has = |at: usize, left: &[T]| are_there(lines, at, left);
+        let (done, undone) = (self.done.last(), self.undone.last());
+        done.is_none_or(|c| has(c.at, &c.after)) && undone.is_none_or(|c| has(c.at, &c.before))
+    }
+}
+
+/// Whether the lines from line `at` on are those that a change left.
+fn are_there<T: Kept>(lines: &[T], at: usize, left: &[T]) -> bool {
+    lines
+        .get(at..at + left.len())
+        .is_some_and(|now| now.iter().zip(left).all(|(now, left)| now.is(left)))
+}
+
+/// The lines `there` from line `at` on give way to the lines `back`. If the
+/// lines there are others, these are not the lines the changes were made to,
+/// and nothing happens: the changes are then all forgotten.
+fn put<T: Kept>(
+    lines: &mut Vec<T>,
+    at: usize,
+    there: &[T],
+    back: &[T],
+    cursor: (usize, usize),
+) -> Option<Put> {
+    if !are_there(lines, at, there) {
+        return None;
+    }
+    lines.splice(at..at + there.len(), back.iter().cloned());
+    Some(Put {
+        at,
+        gone: there.len(),
+        came: back.len(),
+        cursor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<Vec<u8>> {
+        text.split(' ')
+            .map(|line| line.as_bytes().to_vec())
+            .collect()
+    }
+
+    /// A change keeps the stretch that differs and no more, and comes back and
+    /// goes again with the cursor's place.
+    #[test]
+    fn a_change_is_taken_back_and_put_back() {
+        let mut history = History::default();
+        let mut now = lines("a b c d");
+        let was = now.clone();
+        now.splice(1..3, lines("x y z"));
+        history.record(was.clone(), (1, 0), &now, (3, 1));
+        assert_eq!(history.count(), 1);
+        assert!(history.fits(&now));
+
+        let put = history.take_back(&mut now).expect("a change to take back");
+        assert_eq!((put.at, put.gone, put.came, put.cursor), (1, 3, 2, (1, 0)));
+        assert_eq!(now, was);
+        assert!(history.has_undone() && history.count() == 0);
+        assert_eq!(history.take_back(&mut now), None);
+
+        let put = history.put_back(&mut now).expect("a change to put back");
+        assert_eq!((put.at, put.gone, put.came, put.cursor), (1, 2, 3, (3, 1)));
+        assert_eq!(now, lines("a x y z d"));
+        assert_eq!(history.put_back(&mut now), None);
+    }
+
+    /// Characters typed one after another are one change; another key between
+    /// them makes two.
+    #[test]
+    fn typing_is_one_change() {
+        let mut history = History::default();
+        let mut now = lines("a b");
+        for (typed, key_between) in [("ax b", false), ("axy b", false), ("axyz b", true)] {
+            if key_between {
+                history.key();
+            }
+            history.key();
+            history.typed();
+            let was = std::mem::replace(&mut now, lines(typed));
+            history.record(was, (0, typed.len() - 3), &now, (0, typed.len() - 2));
+        }
+        assert_eq!(history.count(), 2);
+        let put = history.take_back(&mut now).unwrap();
+        assert_eq!((now.clone(), put.cursor), (lines("axy b"), (0, 3)));
+        let put = history.take_back(&mut now).unwrap();
+        assert_eq!((now.clone(), put.cursor), (lines("a b"), (0, 1)));
+    }
+
+    /// A new change leaves nothing to put back, and lines that are not those a
+    /// change left are not touched: the changes are forgotten.
+    #[test]
+    fn what_cannot_be_put_back() {
+        let mut history = History::default();
+        let mut now = lines("a b");
+        history.record(lines("a"), (0, 0), &now, (1, 0));
+        history.take_back(&mut now).unwrap();
+        let was = std::mem::replace(&mut now, lines("a c"));
+        history.record(was, (0, 0), &now, (1, 0));
+        assert!(!history.has_undone());
+
+        let mut other = lines("a d");
+        assert!(!history.fits(&other));
+        assert_eq!(history.take_back(&mut other), None);
+        assert_eq!(other, lines("a d"));
+        assert_eq!(history.count(), 0);
+    }
+}

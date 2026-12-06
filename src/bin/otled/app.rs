@@ -1721,16 +1721,13 @@ mod tests {
             "  c-t            Delete Word                         Clipboard",
             "  c-q y          Delete Rest of Headline               c-c            Copy headline to the clipboard",
             "  c-y            Delete Headline                       c-v            Paste from the clipboard",
-            "  c-q l          Delete Undo Headline",
-            "                                                     File",
+            "",
+            "Undo                                                 File",
         ]);
-        assert_eq!(
-            rows[38],
-            format!(
-                "{}a-h            Bring back what a save took away",
-                " ".repeat(55)
-            )
-        );
+        assert_eq!(rows[37..39], [
+            "  a-bksp         Undo last change to the outline       F2, c-k d      Save Outline to File",
+            "  as-bksp        Redo it                               a-h            Bring back what a save took away",
+        ]);
         assert_eq!(
             rows[41],
             "                                                       F1             This list of keys"
@@ -3258,15 +3255,20 @@ mod tests {
         assert_eq!(app.ed.to_otl(), before);
     }
 
-    /// A note's undo says when it has nothing to take back or to put back, and
-    /// nothing when it did its work.
+    /// The undo says when it has nothing to take back or to put back, and
+    /// nothing when it did its work: the outline's, and a note's.
     #[test]
-    fn a_note_s_undo_says_when_it_has_nothing() {
+    fn an_undo_says_when_it_has_nothing() {
         let (mut app, _scratch) = app("note-undo");
-        // In the outline the key is no command.
         keys(&mut app, "a-bksp");
-        assert_eq!(app.message, "a-bksp is not a command in this version");
-        assert!(app.refused);
+        assert_eq!(app.message, "No change to take back");
+        assert!(app.refused && !app.ed.changed());
+        keys(&mut app, "as-bksp");
+        assert_eq!(app.message, "Nothing to put back");
+        assert!(app.refused && !app.ed.changed());
+        // SKPlus's own key for it is no command.
+        keys(&mut app, "c-q l");
+        assert_eq!(app.message, "l is not a command in this version");
         keys(&mut app, "f9 a-bksp");
         assert_eq!(app.message, "No change to take back");
         assert!(app.refused && !app.ed.changed());
@@ -3280,6 +3282,16 @@ mod tests {
         keys(&mut app, "as-bksp");
         assert_eq!(app.message, "Nothing to put back");
         assert!(app.refused);
+        // In the outline again, the visit to the note is one change. With it
+        // taken back the outline is what the file holds: no dot.
+        keys(&mut app, "esc a-bksp");
+        assert_eq!(app.message, "");
+        assert_eq!(app.ed.current().unwrap().note, None);
+        assert!(!app.ed.changed());
+        assert!(!draw(&mut app, 40, 6).rows[0].contains(CHANGED));
+        keys(&mut app, "as-bksp");
+        assert_eq!(app.ed.current().unwrap().note.as_deref(), Some(&b"xy"[..]));
+        assert!(draw(&mut app, 40, 6).rows[0].contains(CHANGED));
     }
 
     #[test]
@@ -3364,7 +3376,7 @@ mod tests {
         // end of the text, an undo with nothing to take back.
         let (mut clean, scratch) = app("esc-clean");
         let before = fs::metadata(&scratch.path).unwrap().modified().unwrap();
-        keys(&mut clean, "c-kp- down end del c-q l esc");
+        keys(&mut clean, "c-kp- down end del a-bksp esc");
         assert!(clean.leaving);
         assert_eq!(
             fs::metadata(&scratch.path).unwrap().modified().unwrap(),

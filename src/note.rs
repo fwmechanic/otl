@@ -6,6 +6,7 @@
 //! of the real program (the `note-` cases under `testdata/cases/`, described in
 //! `about_skplus/outliner_behavior.md`); the outline's tests replay them.
 
+use crate::history::History;
 use crate::key::{Base, Key, KeyGroup};
 use crate::outline::{cp437_byte, screen_char};
 use crate::url::{self, Url};
@@ -121,7 +122,6 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Undo",
         commands: &[
-            ("c-q l", "Delete Undo Line"),
             ("a-bksp", "Undo last change to the note"),
             ("as-bksp", "Redo it"),
         ],
@@ -176,76 +176,6 @@ enum Command {
     DeleteWord,
     DeleteLine,
     DeleteRest,
-    RestoreLine,
-}
-
-/// One change to a note, for otled's own undo: the lines it found, the lines it
-/// left in their place, and the cursor's line and column before and after.
-#[derive(Debug, Clone)]
-struct Change {
-    /// The first line that changed.
-    at: usize,
-    before: Vec<Vec<u8>>,
-    after: Vec<Vec<u8>>,
-    from: (usize, usize),
-    to: (usize, usize),
-}
-
-/// The changes made to one note while otled runs, the latest last, and those
-/// taken back since the latest: what `a-bksp` takes back and `as-bksp` puts
-/// back. SKPlus has neither. A note's headline keeps them while the note's
-/// window is closed.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct History {
-    done: Vec<Change>,
-    undone: Vec<Change>,
-    /// Set while one typed character follows another, to how many changes there
-    /// were when the first was typed: all of them make one change, the one
-    /// after those.
-    typing: Option<usize>,
-}
-
-/// Two notes, or two headlines, are the same whatever changes led to them.
-impl PartialEq for History {
-    fn eq(&self, _: &History) -> bool {
-        true
-    }
-}
-
-impl History {
-    /// A change is made: `old` were the lines and `from` the cursor's place
-    /// before it, `new` and `to` after. It joins the typing that is going on, if
-    /// any, and nothing is left to put back.
-    fn record(
-        &mut self,
-        mut old: Vec<Vec<u8>>,
-        mut from: (usize, usize),
-        new: &[Vec<u8>],
-        to: (usize, usize),
-    ) {
-        if self.typing.is_some_and(|start| self.done.len() > start) {
-            // Back to the lines as they were before the first typed character.
-            let typed = self.done.pop().expect("there is a change");
-            old.splice(typed.at..typed.at + typed.after.len(), typed.before);
-            from = typed.from;
-        }
-        let at = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        let same_end = old[at..]
-            .iter()
-            .rev()
-            .zip(new[at..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        old.truncate(old.len() - same_end);
-        self.done.push(Change {
-            at,
-            before: old.split_off(at),
-            after: new[at..new.len() - same_end].to_vec(),
-            from,
-            to,
-        });
-        self.undone.clear();
-    }
 }
 
 /// The text of one note, cut into its lines, with the cursor and the window on it.
@@ -274,11 +204,9 @@ pub struct Note {
     changed: bool,
     /// The text changed by the last key.
     edited: bool,
-    /// The cursor's line as it was when the cursor came to it: what *Delete Undo
-    /// Line* (`c-q l`) puts back. See `key` for the keys after which the line as
-    /// it is then takes its place.
-    kept: Vec<u8>,
-    history: History,
+    /// The changes made to the note, for `a-bksp` and `as-bksp`. The note's
+    /// headline keeps them while the window is closed.
+    history: History<Vec<u8>>,
 }
 
 impl Note {
@@ -290,7 +218,6 @@ impl Note {
             .map(<[u8]>::to_vec)
             .collect();
         let mut note = Note {
-            kept: lines[0].clone(),
             history: History::default(),
             lines,
             row: 0,
@@ -316,11 +243,10 @@ impl Note {
     /// The cursor goes to a place that a search found, and the window follows.
     pub(crate) fn go_to(&mut self, row: usize, col: usize) {
         self.edited = false;
-        self.history.typing = None;
+        self.history.key();
         self.row = row.min(self.lines.len() - 1);
         self.col = col.min(MAX_LINE_CHARS);
         self.follow();
-        self.keep_line();
     }
 
     /// *Search Replace* in a note: `with` takes the place of the `len`
@@ -329,7 +255,7 @@ impl Note {
     /// than it can be, nothing is replaced. The note's undo takes it back.
     pub(crate) fn replace(&mut self, row: usize, col: usize, len: usize, with: &[u8]) -> Step {
         self.edited = false;
-        self.history.typing = None;
+        self.history.key();
         if self
             .lines
             .get(row)
@@ -362,12 +288,12 @@ impl Note {
 
     /// The changes made to the note so far, for its headline to keep while the
     /// window is closed, and the same given back when it opens again.
-    pub(crate) fn take_history(&mut self) -> History {
-        self.history.typing = None;
+    pub(crate) fn take_history(&mut self) -> History<Vec<u8>> {
+        self.history.key();
         std::mem::take(&mut self.history)
     }
 
-    pub(crate) fn set_history(&mut self, history: History) {
+    pub(crate) fn set_history(&mut self, history: History<Vec<u8>>) {
         self.history = history;
     }
 
@@ -375,10 +301,7 @@ impl Note {
     /// and so did taking back the one that can be put back.
     #[cfg(test)]
     pub(crate) fn history_fits(&self) -> bool {
-        let has =
-            |at: usize, lines: &[Vec<u8>]| self.lines.get(at..at + lines.len()) == Some(lines);
-        let (done, undone) = (self.history.done.last(), self.history.undone.last());
-        done.is_none_or(|c| has(c.at, &c.after)) && undone.is_none_or(|c| has(c.at, &c.before))
+        self.history.fits(&self.lines)
     }
 
     fn size(&self) -> usize {
@@ -477,7 +400,7 @@ impl Note {
         use Command::*;
         self.edited = false;
         // Any key but a typed character ends a stretch of typing.
-        let typing = self.history.typing.take();
+        self.history.key();
         let none = !key.ctrl && !key.alt && !key.shift;
         let ctrl = key.ctrl && !key.alt && !key.shift;
         let alt = !key.ctrl && key.alt && !key.shift;
@@ -498,7 +421,6 @@ impl Note {
                     (Base::Char('q'), 'x') => WindowEnd,
                     (Base::Char('q'), 'p') => Previous,
                     (Base::Char('q'), 'y') => DeleteRest,
-                    (Base::Char('q'), 'l') => RestoreLine,
                     (Base::Char('q'), 't') => return Step::Date,
                     (Base::Char('q'), 'f') => return Step::Find,
                     (Base::Char('q'), 'a') => return Step::Replace,
@@ -554,7 +476,8 @@ impl Note {
                 // SKPlus's Notepad has a search of its own; here the outline's
                 // goes through the notes.
                 Base::Char('l') if ctrl => return Step::Again,
-                // Nor these two: its undo is *Delete Undo Line* alone.
+                // Nor these two. Its *Delete Undo Line* (`c-q l`), which puts
+                // the cursor's line back, is not here: this undo does more.
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),
                 Base::Char('k' | 'q') if ctrl => return Step::Prefix,
@@ -565,7 +488,7 @@ impl Note {
                     let Some(byte) = cp437_byte(c) else {
                         return Step::NoSuchChar(c);
                     };
-                    self.history.typing = typing.or(Some(self.history.done.len()));
+                    self.history.typed();
                     return self.change(|note| note.put(byte));
                 }
                 _ => return Step::Unknown(key),
@@ -581,47 +504,17 @@ impl Note {
             (None, Base::Char(c)) => (ctrl || alt) && !matches!(c, 'i' | 'm'),
             _ => false,
         };
-        let top = self.top;
-        let step = self.change(|note| {
+        self.change(|note| {
             if by_letter && command != Previous {
                 note.previous = (note.row, note.col);
             }
-            // `tab` looks at the line above, and the cursor's line is as it is
-            // for good before that: only the spaces `tab` puts in can be taken
-            // back.
-            if command == Tab && note.row > 0 {
-                note.keep_line();
-            }
             note.run(command)
-        });
-        // What *Delete Undo Line* puts back is the cursor's line as it was when
-        // the cursor came to it (`change` sees to that). These commands make the
-        // line as it is the one to put back even when the cursor stays on it:
-        // going a page, to the note's start or end, to the window's end and to
-        // the previous position, and deleting the line, which only empties the
-        // note's last one; the two that scroll when the window did move.
-        let moved = match command {
-            PageUp | PageDown | Start | End | WindowEnd | Previous | DeleteLine => true,
-            ScrollUp | ScrollDown => self.top != top,
-            _ => false,
-        };
-        if moved {
-            self.keep_line();
-        }
-        step
-    }
-
-    /// From here on *Delete Undo Line* puts back the cursor's line as it is now.
-    fn keep_line(&mut self) {
-        self.kept.clone_from(&self.lines[self.row]);
+        })
     }
 
     /// Do what a key says. If the text comes out other than it was, the note has
     /// changed; if a line or the note comes out longer than it can be, the key
     /// is refused and nothing has happened.
-    ///
-    /// A key that took the cursor to another line, or changed more than the
-    /// cursor's line, leaves nothing for *Delete Undo Line* to put back.
     fn change(&mut self, change: impl FnOnce(&mut Note)) -> Step {
         // The copy to go back to has no need of the changes made so far.
         let history = std::mem::take(&mut self.history);
@@ -651,13 +544,6 @@ impl Note {
         // The cursor's farthest place, also behind a longer line from a file.
         self.col = self.col.min(MAX_LINE_CHARS);
         self.follow();
-        let line_alone = self.row == before.row
-            && self.lines.len() == before.lines.len()
-            && (self.lines.iter().zip(&before.lines).enumerate())
-                .all(|(row, (now, was))| row == self.row || now == was);
-        if !line_alone {
-            self.keep_line();
-        }
         let beyond = before.size() <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES;
         if changed {
             let (from, to) = ((before.row, before.col), (self.row, self.col));
@@ -672,61 +558,32 @@ impl Note {
     /// `a-bksp`: take back the latest change to the note. The cursor goes where
     /// it was before that change.
     fn undo(&mut self) -> Step {
-        let Some(change) = self.history.done.pop() else {
-            return Step::NothingToUndo;
-        };
         let size = self.size();
-        if !self.put_back(change.at, &change.after, &change.before, change.from) {
-            return Step::NothingToUndo;
+        match self.history.take_back(&mut self.lines) {
+            Some(put) => self.after_put_back(put.cursor, size),
+            None => Step::NothingToUndo,
         }
-        self.history.undone.push(change);
-        self.after_put_back(size)
     }
 
     /// `as-bksp`: make again the change that `a-bksp` took back last. The cursor
     /// goes where it was after that change.
     fn redo(&mut self) -> Step {
-        let Some(change) = self.history.undone.pop() else {
-            return Step::NothingToRedo;
-        };
         let size = self.size();
-        if !self.put_back(change.at, &change.before, &change.after, change.to) {
-            return Step::NothingToRedo;
+        match self.history.put_back(&mut self.lines) {
+            Some(put) => self.after_put_back(put.cursor, size),
+            None => Step::NothingToRedo,
         }
-        self.history.done.push(change);
-        self.after_put_back(size)
     }
 
-    /// The lines `there` from line `at` on give way to the lines `back`, and the
-    /// cursor goes to `cursor`. If the note does not have those lines there, it
-    /// is not the note the changes were made to: they are all forgotten, and
-    /// nothing happens.
-    fn put_back(
-        &mut self,
-        at: usize,
-        there: &[Vec<u8>],
-        back: &[Vec<u8>],
-        cursor: (usize, usize),
-    ) -> bool {
-        let end = at + there.len();
-        if self.lines.get(at..end) != Some(there) {
-            self.history = History::default();
-            return false;
-        }
-        self.lines.splice(at..end, back.iter().cloned());
+    /// The note is as it was before a change, or after it again, and the
+    /// cursor goes to `cursor`: that is a change of the text like any other,
+    /// and `size` was the note's size before it. A previous position stays
+    /// within the note.
+    fn after_put_back(&mut self, cursor: (usize, usize), size: usize) -> Step {
         (self.row, self.col) = cursor;
-        true
-    }
-
-    /// The note is as it was before a change, or after it again: that is a
-    /// change of the text like any other, and `size` was the note's size before
-    /// it. *Delete Undo Line* has nothing to put back then, and a previous
-    /// position stays within the note.
-    fn after_put_back(&mut self, size: usize) -> Step {
         self.changed = true;
         self.edited = true;
         self.previous.0 = self.previous.0.min(self.lines.len() - 1);
-        self.keep_line();
         self.follow();
         if size <= SKPLUS_NOTE_BYTES && self.size() > SKPLUS_NOTE_BYTES {
             return Step::BeyondSkplus;
@@ -808,10 +665,8 @@ impl Note {
                 if self.col < len {
                     self.delete_from(self.col, len);
                 }
-            }
-            // The line is again as it was when the cursor came to it. The
-            // cursor keeps its column.
-            Command::RestoreLine => self.lines[self.row].clone_from(&self.kept),
+            } // The line is again as it was when the cursor came to it. The
+              // cursor keeps its column.
         }
     }
 
@@ -918,8 +773,6 @@ impl Note {
         self.col += 1;
         if self.col > MARGIN && self.lines[self.row].len() > MARGIN {
             self.wrap();
-            // Wrapped or not, *Delete Undo Line* takes back nothing typed so far.
-            self.keep_line();
         }
     }
 
@@ -1014,7 +867,7 @@ impl Note {
     /// note comes out longer than it can be, nothing is pasted.
     pub(crate) fn paste(&mut self, pasted: &[Vec<u8>]) -> Step {
         self.edited = false;
-        self.history.typing = None;
+        self.history.key();
         self.change(|note| note.put_lines(pasted))
     }
 
@@ -1821,16 +1674,6 @@ mod tests {
         keys(&mut n, "a-bksp");
         assert_eq!(n.lines(), [vec![b'w'; 60]]);
         assert_eq!(n.line_and_col(), (1, 62));
-
-        // What *Delete Undo Line* put back is a change like any other, and after
-        // `a-bksp` it has nothing to put back.
-        let mut n = note(b"one\r\ntwo");
-        keys(&mut n, "text:ab c-q l");
-        assert_eq!(text(&n), "one\r\ntwo");
-        keys(&mut n, "a-bksp");
-        assert_eq!(text(&n), "abone\r\ntwo");
-        keys(&mut n, "c-q l");
-        assert_eq!(text(&n), "abone\r\ntwo");
 
         // A note that was emptied comes back, and its changes can be handed on.
         let mut n = note(b"one");

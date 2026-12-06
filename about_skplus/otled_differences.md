@@ -20,8 +20,8 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `c-k q` | leave without saving; asks "Abandon changes? (Y/N)" if the outline changed |
 | `a-u` | open a URL in the note of the cursor's headline, or in the open note, in the desktop's browser |
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
-| `a-bksp` | in a note: take back the latest change to the note |
-| `as-bksp` | in a note: put back the change that `a-bksp` took back last |
+| `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
+| `as-bksp` | put back the change that `a-bksp` took back last |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -37,6 +37,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-v` | *Options Insert Mode*, as `ins` | paste what the host's clipboard holds |
 | `a-c` | nothing | *Go to Next Screen*, as SKPlus's `c-c` |
 | `ins` | *Options Insert Mode* | nothing: otled has no overwrite mode ("A headline's text") |
+| `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
 | `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
 
@@ -182,9 +183,6 @@ counts these as changes too, though they change nothing:
   (`col-past-end-delete-before`);
 - a space or `c-i` at the end, which is not kept (`trail-type`,
   `trail-type-home-end`, `trail-type-leave-and-back`, `tab-at-end`);
-- `c-q l` with nothing to take back, in a headline and in a note
-  (`undo-nothing`, `undo-after-save`, `note-undo-nothing`,
-  `note-undo-after-close`);
 - *Block Mark Start* or *Block Mark End* that marks what is marked already
   (`block-start-after-save`);
 - *Block Transfer* that leaves the block where it is
@@ -202,6 +200,48 @@ counts these as changes too, though they change nothing:
   `bksp` at the note's start and beyond the end of a line
   (`note-bksp-note-start`, `note-bksp-past-end`), and `del` at the note's end
   (`note-del-note-end`).
+
+## Taking changes back
+
+SKPlus has *Delete Undo Headline* (`c-q l`): it puts back the text of the
+cursor's headline as it was, once, until the cursor leaves the headline or
+another command is given. It does not bring back a deleted headline, part
+two that were joined, or take back a new headline, a promote, a move, a
+paste or a replacement. In a note its *Delete Undo Line* does the same for
+the cursor's line. otled has neither. It has an undo of its own, for every
+change:
+
+- In the outline `a-bksp` takes back the latest change to the outline, and
+  pressed again the one before it, back to the outline as otled read it.
+  `as-bksp` puts back what was taken back, until the outline is changed in
+  another way.
+- One change is what one key did to the headlines: to their texts, their
+  notes and their levels, to which there are and in what order. So a
+  headline deleted with all under it is one change, and so are a join, a
+  new headline, a promote or demote, a move, a block command, a paste, the
+  time and date, and a headline brought back with `a-h`. Characters typed
+  one after another in a headline are one change. In a *Search Replace*
+  each Y is one change, and A is one change for all the places it replaced.
+- Opening and closing headlines, marking a block and moving the cursor are
+  no changes: nothing of them is taken back by itself. The headlines that a
+  change comes back to are as they were then, open or closed, marked or
+  not.
+- The cursor goes where it was before the change, or after it. If that
+  headline is hidden by now, what hides it is opened.
+- A note's window has the note's own undo on the same two keys ("Notes"),
+  key by key. For the outline, all that one visit to a note's window
+  changed is one change. A headline that comes back has its note with the
+  note's own changes.
+- A save ends nothing: after it `a-bksp` still goes back. After `a-bksp` or
+  `as-bksp` the dot for a changed outline is on, unless the outline is then
+  what was last saved, or what was read if there was no save.
+- The changes are kept while otled runs, and no longer. Across runs the
+  kept versions are the way back ("What the saves took away").
+- The 91 recordings whose keys press `c-q l` (`undo-headline`,
+  `undo-after-delete-word-twice`, `note-undo-typed`, `replace-undo` and the
+  others) stay as the record of what SKPlus's undo does, and are not
+  replayed. Six of them switch the typing mode too: with the 33 of "A
+  headline's text", 118 of the 1,209 recordings are not replayed.
 
 ## Moving
 
@@ -261,20 +301,19 @@ counts these as changes too, though they change nothing:
   inserted". In otled such a line can lose text but not gain any.
 - A character that a line or the note has no room for is refused, and the
   status line says why.
-- A note has an undo of otled's own beside *Delete Undo Line* (`c-q l`),
-  which is all that SKPlus's Notepad has and which takes back neither a
-  deleted line, nor two lines joined, nor a paste. `a-bksp` takes back the
-  latest change to the note, and pressed again the one before it, back to
-  the first change made since otled started; `as-bksp` puts back what was
-  taken back, until the note is changed in another way. One change is what
-  one key did, a paste, or the characters typed one after another with no
-  other key between them. The cursor goes where it was before the change,
-  or after it. Each note keeps its changes while otled runs, also while its
-  window is closed, so a paste made from the outline is taken back with
-  `f9` and `a-bksp`; they go with the note when its headline is joined to
-  another. What `c-q l` put back is a change like any other, and after
-  `a-bksp` or `as-bksp` it has nothing to put back. A headline has no such
-  undo: there `c-q l` is all, as in SKPlus.
+- A note has an undo of otled's own in place of *Delete Undo Line*
+  (`c-q l`), which is all that SKPlus's Notepad has and which takes back
+  neither a deleted line, nor two lines joined, nor a paste. In a note's
+  window `a-bksp` takes back the latest change to the note, and pressed
+  again the one before it, back to the first change made since otled
+  started; `as-bksp` puts back what was taken back, until the note is
+  changed in another way. One change is what one key did, a paste, or the
+  characters typed one after another with no other key between them. The
+  cursor goes where it was before the change, or after it. Each note keeps
+  its changes while otled runs, also while its window is closed, so a paste
+  made from the outline is taken back with `f9` and `a-bksp`; they go with
+  the note when its headline is joined to another. The outline has the
+  same two keys for its own changes ("Taking changes back").
 
 ## Searching
 
@@ -627,7 +666,6 @@ Looks like a mistake:
   headline (`search-previous-find`, `search-previous`,
   `search-previous-again-not-found`). After a *Search Replace* the previous
   position is as it was (`replace-global-previous`).
-- *Delete Undo Headline* does not take a replacement back (`replace-undo`).
 - *Block Mark Line* does not count as a change of the outline: no dot comes
   on, and `esc` leaves without saving the marks it set. *Block Mark Start* and
   *End* do count (`block-line`, `block-line-after-start-saved`).
@@ -682,11 +720,6 @@ Looks like a mistake:
 - `c-q p` to a headline one row below the window leaves the cursor on the
   window's last row, which it otherwise keeps off, and `down` then keeps it
   there (`previous-window-one-below`, `previous-window-one-below-down`).
-- `left`, `right`, `home`, `end` and `del` leave a headline's changes open
-  to `c-q l`; the letter keys that do the same things (`c-s`, SKPlus's `c-d`,
-  which is `a-d` here, `c-q s`, `c-q d`, `c-g`) make them final
-  (`undo-after-moving-in-line`, `undo-after-wordstar-left`,
-  `undo-after-delete-char`, `undo-after-wordstar-delete`).
 - After "Cannot promote here" and the like, the next key only takes the
   message away, whatever key it is (`box-then-key`, `box-then-type`). In
   SKPlus the message is in a box over the outline; in otled it is on the
@@ -719,16 +752,6 @@ Not what one expects:
   under it. An open headline with headlines under it cannot be promoted at
   all, a closed one can; demoted, an open one leaves them beside it
   (`promote-kids`, `promote-closed`, `demote-kids`).
-- In a note, `c-q l` takes back nothing that was typed before some keys
-  that leave the cursor on its line: `pgup`, `pgdn`, `c-pgup` and `c-pgdn`,
-  `c-q x`, `c-q p`, `c-y` on the last line, `c-w` and `c-z` when the window
-  moved, `tab` below the first line, and a character typed beyond the margin
-  (`note-undo-after-page-up`, `note-undo-after-note-start`,
-  `note-undo-after-window-end`, `note-undo-after-previous`,
-  `note-undo-last-line-deleted`, `note-undo-after-scroll`,
-  `note-undo-after-tab`, `note-undo-beyond-margin`). The Ctrl keys that move
-  inside the line leave everything open there, though in a headline they
-  make changes final (`note-undo-after-words`, `note-undo-after-line-ends`).
 - `f2` does nothing while a note is open: there is no saving from inside a
   note. otled says that the key is not a command there.
 - In a note, typing before the margin never wraps the line, however long it

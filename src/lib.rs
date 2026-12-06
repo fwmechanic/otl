@@ -2,6 +2,7 @@
 
 pub mod compare;
 pub mod format;
+mod history;
 pub mod key;
 pub mod lost;
 pub mod note;
