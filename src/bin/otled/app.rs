@@ -267,9 +267,6 @@ const PALE_STRENGTH: f32 = 0.5;
 
 /// The color of the dot for a changed outline.
 const AMBER: Rgb = (0xe0, 0xa0, 0x30);
-/// How far the ground around that dot is from the terminal's background toward
-/// amber.
-const CHANGED_STRENGTH: f32 = 0.3;
 /// How far the dot is from amber toward the terminal's text color, on a light
 /// background.
 const CHANGED_DARKER: f32 = 0.4;
@@ -304,9 +301,8 @@ struct Look {
     mark: Style,
     /// A mark on the bar or on the block's band keeps its color.
     mark_on_band: bool,
-    /// The dot for a changed outline, with the cell on either side of it: an
-    /// amber dot on a soft amber ground. A terminal that has not told its
-    /// colors gets the dot in its yellow, and no ground.
+    /// The dot for a changed outline: amber, on the terminal's background. A
+    /// terminal that has not told its colors gets the dot in its yellow.
     changed: Style,
     /// What otled says when it has not done what a key asked.
     refusal: Style,
@@ -371,8 +367,7 @@ impl Look {
                         true => CHANGED_DARKER,
                         false => 0.0,
                     };
-                    let ground = between(background, AMBER, CHANGED_STRENGTH);
-                    Style::new().fg(between(AMBER, text, darker)).bg(ground)
+                    Style::new().fg(between(AMBER, text, darker))
                 }
                 None => Style::new().fg(Color::Yellow),
             },
@@ -1365,13 +1360,7 @@ impl App {
             if i > 0 {
                 put(&mut line, "═", look.rule);
             }
-            // The dot has its ground on the cell before it and the one after
-            // it too: a dot alone is easily overlooked.
-            let around = match part {
-                Part::State => look.changed,
-                _ => plain,
-            };
-            put(&mut line, " ", around);
+            put(&mut line, " ", plain);
             // The first character of a note's headline is a mark.
             let first = text.chars().next().map_or(0, char::len_utf8);
             let (mark, rest) = match part {
@@ -1390,7 +1379,7 @@ impl App {
                     put(&mut line, &text[first..], rest);
                 }
             }
-            put(&mut line, " ", around);
+            put(&mut line, " ", plain);
         }
         // The cursor: a space behind a question, right behind a text.
         let question_end = asks.then_some(line.len() - usize::from(typed));
@@ -1578,11 +1567,9 @@ mod tests {
             [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
         );
         // Block Mark Hide/Display takes the band away, and brings it back.
-        // (The other background is the changed dot's, on the status line.)
         keys(&mut app, "c-k h");
         let (buffer, _) = cells(&mut app, 40, 9);
-        let ground = between(DARK.background, AMBER, CHANGED_STRENGTH);
-        let banded = |cell: &Cell| cell.bg != Color::Reset && cell.bg != ground;
+        let banded = |cell: &Cell| cell.bg != Color::Reset;
         assert_eq!(where_cells(&buffer, banded), cols(2, 1));
         keys(&mut app, "c-k h down down");
 
@@ -1620,28 +1607,22 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             cols(3, 5, 2)
         );
-        // The dot is amber on a soft amber ground, the terminal's background
-        // taken some of the way to amber, with a cell of that ground on
-        // either side.
+        // The dot is amber, and nothing else is. It has no ground: the one
+        // ground on the screen is the bar's, on the row below.
         let amber = Color::Rgb(AMBER.0, AMBER.1, AMBER.2);
-        let ground = between(DARK.background, AMBER, CHANGED_STRENGTH);
-        assert_eq!(ground, Color::Rgb(67, 48, 14));
-        let chip = |cell: &Cell| (cell.fg, cell.bg) == (amber, ground);
-        assert_eq!(where_cells(&buffer, chip), cols(9, 12, 0));
-        // The one other ground on the screen is the bar's, on the row below.
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == amber),
+            cols(10, 11, 0)
+        );
         let grounds = where_cells(&buffer, |cell| cell.bg != Color::Reset);
-        let on_status_line: Vec<_> = grounds.into_iter().filter(|at| at.1 == 0).collect();
-        assert_eq!(on_status_line, cols(9, 12, 0));
-        // On a light background the dot is darker, to show on its ground.
+        assert!(grounds.iter().all(|at| at.1 == 1));
+        // On a light background the dot is darker, to show there.
         app.look = Look::new(Some(LIGHT));
         let (light, _) = cells(&mut app, 64, 6);
+        let dot = &light[(10, 0)];
         assert_eq!(
-            light[(10, 0)].fg,
-            between(AMBER, LIGHT.text, CHANGED_DARKER)
-        );
-        assert_eq!(
-            light[(10, 0)].bg,
-            between(LIGHT.background, AMBER, CHANGED_STRENGTH)
+            (dot.fg, dot.bg),
+            (between(AMBER, LIGHT.text, CHANGED_DARKER), Color::Reset)
         );
         app.look = Look::new(Some(DARK));
         assert_eq!(
@@ -1671,7 +1652,7 @@ mod tests {
         let (buffer, _) = cells(&mut app, 64, 6);
         assert!(draw(&mut app, 64, 6).rows[0].starts_with("═ T.OTL ═ Saved ═"));
         assert!(where_cells(&buffer, |cell| cell.fg == Color::Red).is_empty());
-        assert!(where_cells(&buffer, |cell| cell.bg == ground).is_empty());
+        assert!(where_cells(&buffer, |cell| cell.fg == amber).is_empty());
         keys(&mut app, "x c-k q");
         let (buffer, _) = cells(&mut app, 64, 6);
         assert!(draw(&mut app, 64, 6).rows[0].contains("Abandon changes? (Y/N)"));

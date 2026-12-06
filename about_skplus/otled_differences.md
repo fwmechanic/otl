@@ -509,10 +509,9 @@ is an ordinary note.
   with SKPlus's.
 - A file in the user's home folder is named as a shell names it:
   `~/SKPLUS/OUTLINE.OTL`, not `/home/NAME/SKPLUS/OUTLINE.OTL`.
-- The dot for a changed outline is a large one (`●`), amber on a soft amber
-  ground, with a cell of that ground on either side, so that it is seen
-  without being loud: a save is owed. SKPlus's is a small dot (`•`) on its
-  frame's bottom line.
+- The dot for a changed outline is a large one (`●`) and amber, so that it
+  is seen without being loud: a save is owed. SKPlus's is a small dot (`•`)
+  on its frame's bottom line.
 - While a list is in the outline's place (the keys of `f1`, the Search
   Options, the URLs of `a-u`, what the saves took away), the status line
   holds only the dot and what the list is, with its keys: the file's name
@@ -543,7 +542,7 @@ is an ordinary note.
   | a headline of the marked block | a paler band, taken 12% of the way, from the column before its text to the window's edge, as the bar |
   | the bar on a headline of the marked block | a stronger band, taken 34% of the way |
   | the marks `≡` and `►` | cyan |
-  | the dot for a changed outline | amber (`#e0a030`), on a ground that is the terminal's background taken 30% of the way to amber, with the cell before it and the one after it; on a light background the dot is darker |
+  | the dot for a changed outline | amber (`#e0a030`), on the terminal's background; on a light background the dot is darker |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
   | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |
 
@@ -552,7 +551,7 @@ is an ordinary note.
   colors when it starts. A terminal that does not tell them gets the bar in
   reverse video, with a note's mark on it uncolored, the marked block in
   reverse video with the dim attribute, the rules with the dim attribute,
-  and the dot in its yellow (its color 3) with no ground.
+  and the dot in its yellow (its color 3).
 - SKPlus draws a headline of the marked block gray over the whole row, and
   the cursor's headline with its bar whether it is in the block or not. In
   otled the cursor's headline shows which it is.
