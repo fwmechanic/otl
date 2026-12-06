@@ -59,6 +59,10 @@ pub(crate) enum Step {
     Paste,
     /// `a-u`: open a URL of the note.
     Url,
+    /// `a-left` and `a-right`: back to where `a-u` left for a WikiWord's
+    /// headline, and forward again. The outline's.
+    Back,
+    Forward,
     /// `c-d` or `c-q t`: type the time and date at the cursor.
     Date,
     /// `c-q f`, `c-q a` and `c-l`: the outline's *Search Find*, *Search
@@ -143,6 +147,8 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-c", "Copy note to the clipboard"),
             ("c-v", "Paste from the clipboard"),
             ("a-u", "Open a URL, or follow a WikiWord"),
+            ("a-left", "Go back to where a-u came from"),
+            ("a-right", "Go forward again"),
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
             ("F1", "This list of keys"),
@@ -500,6 +506,8 @@ impl Note {
                 Base::Char('c') if ctrl => return Step::Copy,
                 Base::Char('v') if ctrl => return Step::Paste,
                 Base::Char('u') if alt => return Step::Url,
+                Base::Left if alt => return Step::Back,
+                Base::Right if alt => return Step::Forward,
                 // SKPlus's Notepad has a search of its own; here the outline's
                 // goes through the notes.
                 Base::Char('l') if ctrl => return Step::Again,

@@ -348,10 +348,14 @@ pub enum Outcome {
     /// back: in the outline, and in a note.
     NothingToUndo,
     NothingToRedo,
-    /// `a-right` on a headline that has all of the outline under it already,
-    /// and `a-left` with no headline hoisted.
+    /// `a-]` on a headline that has all of the outline under it already,
+    /// and `a-[` with no headline hoisted.
     NothingToHoist,
     NotHoisted,
+    /// `a-left` with no place to go back to, and `a-right` with none to go
+    /// forward to.
+    NoPlaceBack,
+    NoPlaceAhead,
     /// A character was typed and the headline has no room for it.
     Full,
     /// A key in a note would have made a line longer than a line can be, or the
@@ -434,8 +438,8 @@ pub const KEYS: &[KeyGroup] = &[
     KeyGroup {
         title: "Hoist",
         commands: &[
-            ("a-right", "Hoist Headline: work in it alone"),
-            ("a-left", "Leave the hoist"),
+            ("a-]", "Hoist Headline: work in it alone"),
+            ("a-[", "Leave the hoist"),
         ],
     },
     KeyGroup {
@@ -458,6 +462,8 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-q w", "Go to Previous Attached Note"),
             ("c-q z", "Go to Next Attached Note"),
             ("a-u", "Follow a WikiWord, or open a URL"),
+            ("a-left", "Go back to where a-u came from"),
+            ("a-right", "Go forward again"),
         ],
     },
     KeyGroup {
@@ -530,6 +536,88 @@ pub struct Row {
     /// The columns of the WikiWords in the text that some headline begins
     /// with: links to that headline (`crate::wiki`).
     pub links: Vec<Range<usize>>,
+}
+
+/// Where the cursor was when it left for a WikiWord's headline, or when it
+/// went back from one: a place for `a-left` or `a-right` to go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stop {
+    /// The headline, by its place in the whole outline.
+    head: usize,
+    /// The cursor's place in the headline's text.
+    pos: usize,
+    /// The line and column of the note's cursor, if the note's window was
+    /// open.
+    note: Option<(usize, usize)>,
+    /// The headlines that were hoisted, the outermost first, by their places
+    /// in the whole outline.
+    hoisted: Vec<usize>,
+}
+
+/// The places to go back to and those to go forward to again, the nearest
+/// last in each.
+#[derive(Debug, Clone, Default)]
+struct Jumps {
+    back: Vec<Stop>,
+    ahead: Vec<Stop>,
+}
+
+/// How many places to go back to are kept: the oldest gives way.
+const MAX_STOPS: usize = 100;
+
+impl Jumps {
+    /// The cursor left a place for a WikiWord's headline: that is where
+    /// `a-left` goes back to first, and nothing is ahead any more.
+    fn left(&mut self, from: Option<Stop>) {
+        self.back.extend(from);
+        if self.back.len() > MAX_STOPS {
+            self.back.remove(0);
+        }
+        self.ahead.clear();
+    }
+
+    /// The outline changed from `was` to `now`: each place stays with its
+    /// headline. One whose headline is gone is no place any more.
+    fn follow(&mut self, was: &[Headline], now: &[Headline]) {
+        if self.back.is_empty() && self.ahead.is_empty() {
+            return;
+        }
+        // The stretch that differs, as the undo keeps it.
+        let most = was.len().min(now.len());
+        let start = (0..most).find(|&i| !was[i].is(&now[i])).unwrap_or(most);
+        let same_from_end = |i: &usize| !was[was.len() - 1 - i].is(&now[now.len() - 1 - i]);
+        let tail = (0..most - start)
+            .find(same_from_end)
+            .unwrap_or(most - start);
+        let (gone, came) = (was.len() - start - tail, now.len() - start - tail);
+        let moved = |i: usize| -> Option<usize> {
+            if i < start {
+                return Some(i);
+            }
+            if i >= start + gone {
+                return Some(i - gone + came);
+            }
+            // In the stretch: the headline with the same text, the nearest if
+            // there are several (it moved, or its level changed); or the one
+            // at the same place, if as many came as went (its text changed).
+            let alike = (start..start + came).filter(|&j| now[j].text == was[i].text);
+            let nearest = alike.min_by_key(|&j| j.abs_diff(i));
+            nearest.or((gone == came).then_some(i))
+        };
+        for stops in [&mut self.back, &mut self.ahead] {
+            stops.retain_mut(|stop| {
+                let Some(head) = moved(stop.head) else {
+                    return false;
+                };
+                stop.head = head;
+                // A hoisted headline that is gone takes the hoists inside it
+                // along.
+                let hoisted = stop.hoisted.iter().map_while(|&h| moved(h));
+                stop.hoisted = hoisted.collect();
+                true
+            });
+        }
+    }
 }
 
 /// The WikiWord at the cursor, for `a-u`, and the headlines that begin with
@@ -671,11 +759,15 @@ pub struct Editor {
     /// (`keep`).
     kept: Vec<Headline>,
     kept_cursor: (usize, usize),
-    /// What is out of sight while a headline is hoisted (`a-right`), for
+    /// What is out of sight while a headline is hoisted (`a-]`), for
     /// each hoist that was entered, the outermost first. `lines` then has
     /// the hoisted headline and those under it alone, so that every command
     /// takes them for the whole outline. SKPlus has no hoist.
     hoists: Vec<Outside>,
+    /// The places that `a-u` left for a WikiWord's headline, which
+    /// `a-left` goes back to, and those that `a-left` left in turn, which
+    /// `a-right` goes forward to: as a browser keeps its pages.
+    jumps: Jumps,
     /// How many changes were made when the outline was read or last saved:
     /// with that many made it is what the file holds. `None` once it cannot
     /// come to that again.
@@ -772,6 +864,7 @@ impl Editor {
             kept: lines.clone(),
             kept_cursor: (0, 0),
             hoists: Vec::new(),
+            jumps: Jumps::default(),
             saved: Some(0),
             lines,
             cur: 0,
@@ -1582,6 +1675,7 @@ impl Editor {
                 self.saved = None;
             }
             let was = std::mem::replace(&mut self.kept, now);
+            self.jumps.follow(&was, &self.kept);
             self.history
                 .record(was, self.kept_cursor, &self.kept, cursor);
         } else if *now != *self.kept {
@@ -1682,9 +1776,11 @@ impl Editor {
         if busy || at >= self.everywhere().count() {
             return false;
         }
+        let from = self.here();
         self.leave_for(|ed, before| (before..before + ed.lines.len()).contains(&at));
         self.jump_to(at - self.outside().0);
         self.keep_last_column_clear();
+        self.jumps.left(from);
         true
     }
 
@@ -1705,7 +1801,9 @@ impl Editor {
             Err(NotPasted::NoSuchChar(c)) => return Outcome::NoSuchChar(c),
             Err(_) => return Outcome::Done,
         };
+        let from = self.here();
         self.leave_for(|ed, _| ed.hoists.is_empty());
+        self.jumps.left(from);
         let mut new = Headline::empty(0, self.lines.last().is_some_and(|h| h.no_indent));
         let behind = text.len().min(MAX_TEXT_CHARS);
         new.text = text;
@@ -1732,6 +1830,100 @@ impl Editor {
         self.previous = (!self.lines.is_empty()).then_some(self.cur);
     }
 
+    /// Where the cursor is, as a place to come back to.
+    fn here(&self) -> Option<Stop> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let mut before = 0;
+        let hoisted = self.hoists.iter().map(|out| {
+            before += out.above.len();
+            before
+        });
+        let hoisted: Vec<usize> = hoisted.collect();
+        let note = self.note.as_ref().map(Note::line_and_col);
+        Some(Stop {
+            head: self.cur + before,
+            pos: self.pos(),
+            note: note.map(|(line, col)| (line - 1, col - 1)),
+            hoisted,
+        })
+    }
+
+    /// `a-left`: back to where the latest `a-u` left for a WikiWord's
+    /// headline, and with each press a place farther back. The cursor is where
+    /// it was: in the headline's text, or in the note's window, which opens
+    /// again, and in the hoist that the way out had left.
+    fn go_back(&mut self) -> Outcome {
+        self.travel(true)
+    }
+
+    /// `a-right`: forward again, to where `a-left` came from.
+    fn go_forward(&mut self) -> Outcome {
+        self.travel(false)
+    }
+
+    fn travel(&mut self, back: bool) -> Outcome {
+        let here = self.here();
+        let (from, to) = match back {
+            true => (&mut self.jumps.back, &mut self.jumps.ahead),
+            false => (&mut self.jumps.ahead, &mut self.jumps.back),
+        };
+        let Some(stop) = from.pop() else {
+            return match back {
+                true => Outcome::NoPlaceBack,
+                false => Outcome::NoPlaceAhead,
+            };
+        };
+        to.extend(here);
+        self.arrive(&stop);
+        Outcome::Done
+    }
+
+    /// The cursor goes to a place it left. The headline it comes from is the
+    /// previous position.
+    fn arrive(&mut self, stop: &Stop) {
+        self.close_note();
+        self.search.resume = None;
+        self.prefix = None;
+        self.previous = (!self.lines.is_empty()).then_some(self.cur);
+        while !self.hoists.is_empty() {
+            self.leave();
+        }
+        if stop.head >= self.lines.len() {
+            return;
+        }
+        // The hoists of then, as far as they still stand around the place.
+        for &hoisted in &stop.hoisted {
+            let before = self.outside().0;
+            let start = hoisted
+                .checked_sub(before)
+                .filter(|&at| at < self.lines.len());
+            let (Some(start), Some(head)) = (start, stop.head.checked_sub(before)) else {
+                break;
+            };
+            let end = self.subtree_end(start);
+            if !(start..end).contains(&head) {
+                break;
+            }
+            // A headline that has all of the outline under it is no hoist.
+            if start > 0 || end < self.lines.len() {
+                self.enter(start, end - start);
+                self.top = 0;
+            }
+        }
+        let head = stop.head - self.outside().0;
+        self.jump_to(head);
+        self.set_pos(stop.pos.min(self.text().len()));
+        self.keep_last_column_clear();
+        if let Some((line, col)) = stop.note {
+            self.open_note();
+            if let Some(note) = &mut self.note {
+                note.go_to(line, col);
+            }
+        }
+    }
+
     // ---- hoisting ----
 
     /// How many headlines are out of sight before those the commands have,
@@ -1743,8 +1935,8 @@ impl Editor {
         (before, deeper)
     }
 
-    /// `a-right`: hoist the cursor's headline. It and those under it are the
-    /// whole outline until `a-left`: the headline is on the top level, at the
+    /// `a-]`: hoist the cursor's headline. It and those under it are the
+    /// whole outline until `a-[`: the headline is on the top level, at the
     /// window's top, and nothing else shows. Every command works on these
     /// alone, a search too. What is made beside the hoisted headline shows
     /// with it, and is beside it afterwards. A headline can be hoisted inside
@@ -1763,7 +1955,7 @@ impl Editor {
         Outcome::Done
     }
 
-    /// `a-left`: leave the hoist. The outline is whole again, or is the
+    /// `a-[`: leave the hoist. The outline is whole again, or is the
     /// headline that was hoisted before this one, with the cursor on the
     /// headline it is on and the window where it is.
     fn unhoist(&mut self) -> Outcome {
@@ -1959,6 +2151,7 @@ impl Editor {
             self.keep_last_row_clear();
             self.keep_last_column_clear();
         }
+        self.jumps.follow(&self.kept, &self.lines);
         self.kept.clone_from(&self.lines);
         self.kept_cursor = (self.cur, self.col);
         Outcome::Done
@@ -2075,8 +2268,11 @@ impl Editor {
             Base::Backspace if alt => return self.undo(),
             Base::Backspace if alt_shift => return self.redo(),
             // Nor a hoist.
-            Base::Right if alt => return self.hoist(),
-            Base::Left if alt => return self.unhoist(),
+            Base::Char(']') if alt => return self.hoist(),
+            Base::Char('[') if alt => return self.unhoist(),
+            // Nor a way back from a WikiWord's headline, and forward again.
+            Base::Left if alt => return self.go_back(),
+            Base::Right if alt => return self.go_forward(),
             // Any other character goes into the headline.
             Base::Char(c) | Base::Keypad(c) if none => return self.type_char(c),
             _ => return Outcome::Unknown(key),
@@ -2913,6 +3109,8 @@ impl Editor {
             Step::Copy => Outcome::Copy,
             Step::Paste => Outcome::Paste,
             Step::Url => Outcome::Url,
+            Step::Back => self.go_back(),
+            Step::Forward => self.go_forward(),
             Step::Date => Outcome::Date,
             // The outline's search, from the note's cursor on.
             Step::Find => {
@@ -5548,19 +5746,22 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 82] = [
-            "a-right", "a-right", "a-left", "c-q", "f", "o", "c-l", "c-l", "c-u", "?", "1", "9",
-            "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp",
-            "as-bksp", "up", "down", "left", "right", "home", "end", "pgup", "pgdn", "c-pgup",
-            "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab",
-            "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f",
-            "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*",
-            "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t",
-            "u",
+        const KEYS: [&str; 84] = [
+            "a-left", "a-right", "a-]", "a-]", "a-[", "c-q", "f", "o", "c-l", "c-l", "c-u", "?",
+            "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k", "a-bksp",
+            "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup", "pgdn",
+            "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right",
+            "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a",
+            "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space", "x", "esc", "f9", "f9",
+            "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d",
+            "t", "u",
         ];
         let mut seed: u32 = 1988;
         // How often a key found a headline hoisted, and an undo left a hoist.
         let (mut hoisted, mut left_hoist) = (0, 0);
+        // And how often the cursor went back or forward to a place, into a
+        // note's window and into a hoist among them.
+        let (mut went, mut to_note, mut to_hoist) = (0, 0, 0);
         for round in 0..300 {
             let mut ed = editor(["deeper-at-end", "enter-noted", "enter-no-indent"][round % 3]);
             if round % 2 == 1 {
@@ -5578,12 +5779,18 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let key = KEYS[(seed >> 16) as usize % KEYS.len()];
                 typed.push(key);
+                let places = (ed.jumps.back.len(), ed.jumps.ahead.len());
                 // The time and date are the program's to give.
                 match ed.key(Key::parse(key).unwrap()) {
                     Outcome::Date => ed.date("20261205_1146 Sat "),
                     Outcome::DateAtEnd => ed.date_at_end("20261205_1146 Sat "),
                     outcome => outcome,
                 };
+                if key.starts_with("a-") && places != (ed.jumps.back.len(), ed.jumps.ahead.len()) {
+                    went += 1;
+                    to_note += usize::from(ed.note.is_some());
+                    to_hoist += usize::from(!ed.hoists.is_empty());
+                }
                 // Now and then a paste: of one line, of several, of what no file holds.
                 if (seed >> 10) % 23 == 0 {
                     const PASTES: [&str; 5] = [
@@ -5653,8 +5860,12 @@ mod tests {
             }
             assert!(same(&ed.headlines(), &left), "not as it was left: {typed}");
         }
-        // The hoist had its share of all this.
+        // The hoist had its share of all this, and so had the ways back.
         assert!(hoisted > 5000 && left_hoist > 20, "{hoisted} {left_hoist}");
+        assert!(
+            went > 200 && to_note > 5 && to_hoist > 5,
+            "{went} {to_note} {to_hoist}"
+        );
     }
 
     fn sound(ed: &Editor) -> Result<(), String> {
@@ -5675,6 +5886,19 @@ mod tests {
                 "a text too long",
             )?;
         }
+        // A place to go back or forward to is on a headline, and so is each
+        // headline that was hoisted there.
+        for stop in ed.jumps.back.iter().chain(&ed.jumps.ahead) {
+            let on = |&i: &usize| i < whole.len();
+            check(
+                on(&stop.head) && stop.hoisted.iter().all(on),
+                "a place to go back to is on no headline",
+            )?;
+        }
+        check(
+            ed.jumps.back.len() <= MAX_STOPS,
+            "more places to go back to than are kept",
+        )?;
         let lines = &ed.lines;
         let shows = |i: usize| {
             let mut up = ed.parent(i);
@@ -6384,7 +6608,7 @@ mod tests {
         );
         keys(&mut ed, "a-enter text:now enter c-left c-left text:End");
         assert_eq!(shape(&ed), ["OTL", "Work", ".read OTL", "..now", "End"]);
-        keys(&mut ed, "up up a-right end");
+        keys(&mut ed, "up up a-] end");
         assert_eq!(in_sight(&ed), ["read OTL", ".now"]);
         assert_eq!(ed.window()[0].links, [8..11]);
         let found = ed.wiki_at_cursor().expect("the cursor is behind OTL");
@@ -6398,7 +6622,7 @@ mod tests {
             (ed.cur, ed.previous, ed.hoisted().is_none()),
             (0, Some(3), true)
         );
-        keys(&mut ed, "down down a-right");
+        keys(&mut ed, "down down a-]");
         ed.make_headline("XY");
         assert_eq!(
             shape(&ed),
@@ -6408,18 +6632,144 @@ mod tests {
         sound(&ed).unwrap();
     }
 
-    /// `a-right` hoists the cursor's headline: it and those under it are all
-    /// that the commands have, on the top level, until `a-left`. The file is
+    /// `a-left` goes back to where `a-u` left for a WikiWord's headline, and
+    /// `a-right` forward again, as a browser does with its pages. SKPlus has
+    /// its previous position only.
+    #[test]
+    fn a_left_goes_back_to_where_a_u_came_from() {
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:OTL space text:format enter");
+        keys(
+            &mut ed,
+            "text:see space text:OTL space text:and space text:PDF enter",
+        );
+        keys(&mut ed, "text:OTL space text:tools");
+        assert_eq!(
+            keys(&mut ed, "a-left a-right"),
+            [Outcome::NoPlaceBack, Outcome::NoPlaceAhead]
+        );
+        // From inside a word to its headline, and back: the cursor is where
+        // it was. Forward again, and nothing is ahead of that.
+        keys(&mut ed, "up home right right right right right");
+        assert!(ed.go_to_headline(0));
+        assert_eq!((ed.cur, ed.pos()), (0, 0));
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        assert_eq!((ed.cur, ed.pos(), ed.previous), (1, 5, Some(0)));
+        assert_eq!(
+            keys(&mut ed, "a-right a-right"),
+            [Outcome::Done, Outcome::NoPlaceAhead]
+        );
+        assert_eq!((ed.cur, ed.pos()), (0, 0));
+        // A way of two steps is gone back step by step, and forward.
+        keys(&mut ed, "right");
+        assert!(ed.go_to_headline(2));
+        keys(&mut ed, "a-left");
+        assert_eq!((ed.cur, ed.pos()), (0, 1));
+        keys(&mut ed, "a-left");
+        assert_eq!((ed.cur, ed.pos()), (1, 5));
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::NoPlaceBack]);
+        keys(&mut ed, "a-right a-right");
+        assert_eq!(ed.cur, 2);
+        // A new way from a place gone back to drops what was ahead.
+        keys(&mut ed, "a-left a-left");
+        assert!(ed.go_to_headline(2));
+        assert_eq!(keys(&mut ed, "a-right"), [Outcome::NoPlaceAhead]);
+        keys(&mut ed, "a-left");
+        assert_eq!((ed.cur, ed.pos()), (1, 5));
+        // None of this is a change to the outline.
+        let changes = ed.history.count();
+
+        // A place stays with its headline when the outline changes: a
+        // headline made above it, and its own text changed.
+        assert!(ed.go_to_headline(0));
+        keys(&mut ed, "end enter text:new");
+        assert_eq!(
+            shape(&ed),
+            ["OTL format", "new", "see OTL and PDF", "OTL tools"]
+        );
+        keys(&mut ed, "down home text:X c-pgup");
+        assert_eq!(shape(&ed)[2], "Xsee OTL and PDF");
+        keys(&mut ed, "a-left");
+        assert_eq!((ed.cur, ed.pos()), (2, 5));
+        assert!(ed.history.count() > changes);
+        // One whose headline is deleted is no place any more.
+        assert!(ed.go_to_headline(0));
+        keys(&mut ed, "down down c-y");
+        assert_eq!(shape(&ed), ["OTL format", "new", "OTL tools"]);
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::NoPlaceBack]);
+
+        // From a note's window: it opens again, with its cursor where it
+        // was. And `a-right` in a note's window closes it for the way.
+        keys(
+            &mut ed,
+            "c-pgdn f9 text:ask space text:OTL space text:now left left left left",
+        );
+        assert!(ed.go_to_headline(0));
+        assert!(ed.note().is_none());
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        let note = ed.note().expect("the note's window is open again");
+        assert_eq!((ed.cur, note.line_and_col()), (2, (1, 8)));
+        assert_eq!(keys(&mut ed, "a-right"), [Outcome::Done]);
+        assert!(ed.note().is_none());
+        assert_eq!(ed.cur, 0);
+        assert_eq!(ed.headlines()[2].note.as_deref(), Some(&b"ask OTL now"[..]));
+        sound(&ed).unwrap();
+    }
+
+    /// The way back from a WikiWord's headline leads into the hoist that the
+    /// way out had left.
+    #[test]
+    fn a_left_goes_back_into_the_hoist() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:OTL enter text:Work a-enter text:read space text:OTL",
+        );
+        keys(&mut ed, "a-enter text:now enter c-left c-left text:End");
+        assert_eq!(shape(&ed), ["OTL", "Work", ".read OTL", "..now", "End"]);
+        // A hoist inside a hoist, and out of both to the word's headline.
+        keys(&mut ed, "up up up a-] down a-] end");
+        assert_eq!(
+            (in_sight(&ed), ed.hoists.len()),
+            (vec!["read OTL".to_string(), ".now".to_string()], 2)
+        );
+        assert!(ed.go_to_headline(0));
+        assert_eq!((ed.cur, ed.hoists.len()), (0, 0));
+        // Back: both are hoisted again, and the cursor is behind the word.
+        keys(&mut ed, "a-left");
+        assert_eq!(
+            (in_sight(&ed), ed.hoists.len()),
+            (vec!["read OTL".to_string(), ".now".to_string()], 2)
+        );
+        assert_eq!((ed.cur, ed.pos()), (0, 8));
+        sound(&ed).unwrap();
+        // Forward leaves them, and back enters them once more.
+        keys(&mut ed, "a-right");
+        assert_eq!((ed.cur, ed.hoists.len()), (0, 0));
+        keys(&mut ed, "a-left a-[");
+        assert_eq!(in_sight(&ed), ["Work", ".read OTL", "..now"]);
+        // A hoisted headline that is gone by then is no hoist: the place is
+        // gone to in what is left of them.
+        assert!(ed.go_to_headline(0));
+        keys(&mut ed, "down c-y");
+        assert_eq!(shape(&ed), ["OTL", "read OTL", ".now", "End"]);
+        keys(&mut ed, "a-left");
+        assert_eq!((ed.cur, ed.pos(), ed.hoists.len()), (1, 8, 0));
+        sound(&ed).unwrap();
+    }
+
+    /// `a-]` hoists the cursor's headline: it and those under it are all
+    /// that the commands have, on the top level, until `a-[`. The file is
     /// the whole outline all the while. SKPlus has no hoist.
     #[test]
     fn a_hoisted_headline_is_the_outline_for_a_while() {
         let mut ed = to_hoist();
-        assert_eq!(keys(&mut ed, "a-left"), [Outcome::NotHoisted]);
+        assert_eq!(keys(&mut ed, "a-["), [Outcome::NotHoisted]);
         let whole = shape(&ed);
         let changes = ed.history.count();
         ed.set_changed(false);
         keys(&mut ed, "up up up up");
-        assert_eq!(keys(&mut ed, "a-right"), [Outcome::Done]);
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::Done]);
         assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep"]);
         assert_eq!(ed.hoisted().map(|h| &h.text[..]), Some(&b"B"[..]));
         assert_eq!((ed.cur, ed.top), (0, 0));
@@ -6451,18 +6801,18 @@ mod tests {
         // with the cursor on the headline it is on.
         keys(&mut ed, "up up home right");
         let col = ed.cursor_col();
-        assert_eq!(keys(&mut ed, "a-right"), [Outcome::Done]);
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::Done]);
         assert_eq!(in_sight(&ed), ["b2", ".deep!"]);
         // The cursor is at its place in the text, which is a level further left.
         assert_eq!(ed.cursor_col(), col - 2);
-        assert_eq!(keys(&mut ed, "a-right"), [Outcome::NothingToHoist]);
-        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::NothingToHoist]);
+        assert_eq!(keys(&mut ed, "a-["), [Outcome::Done]);
         assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep!", "B2"]);
         assert_eq!((ed.cur, ed.cursor_col()), (2, col));
         keys(&mut ed, "down");
         assert!(ed.hoisted().is_some());
         assert_eq!(
-            keys(&mut ed, "a-left a-left"),
+            keys(&mut ed, "a-[ a-["),
             [Outcome::Done, Outcome::NotHoisted]
         );
         assert_eq!(
@@ -6474,7 +6824,7 @@ mod tests {
 
         // A headline that has all of the outline under it is not hoisted.
         let mut ed = Editor::new();
-        assert_eq!(keys(&mut ed, "a-right"), [Outcome::NothingToHoist]);
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::NothingToHoist]);
     }
 
     /// `a-bksp` takes a change back in the hoist it was made in. A change
@@ -6483,7 +6833,7 @@ mod tests {
     fn a_change_is_taken_back_in_the_hoist_or_leaves_it() {
         let mut ed = to_hoist();
         // A change outside, then two inside the hoist of B.
-        keys(&mut ed, "c-pgup text:X down down down a-right");
+        keys(&mut ed, "c-pgup text:X down down down a-]");
         keys(&mut ed, "down text:Y down c-y");
         assert_eq!(in_sight(&ed), ["B", ".Yb1", ".deep"]);
         assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
@@ -6516,7 +6866,7 @@ mod tests {
         assert_eq!(shape(&ed), ["A", ".a1", "B", ".b2", "..deep", "C"]);
         let lost = taken_away(&old, &ed.headlines(), "then");
         let row = |text: &[u8]| lost.iter().find(|row| row.lines[0].text == text).unwrap();
-        keys(&mut ed, "c-pgup down down a-right");
+        keys(&mut ed, "c-pgup down down a-]");
         assert_eq!(in_sight(&ed), ["B", ".b2", "..deep"]);
 
         assert!(ed.bring_back(row(b"b1")).is_some());

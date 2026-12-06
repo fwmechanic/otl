@@ -880,6 +880,8 @@ impl App {
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
             Outcome::NothingToHoist => self.refuse("Nothing is outside this headline"),
             Outcome::NotHoisted => self.refuse("No headline is hoisted"),
+            Outcome::NoPlaceBack => self.refuse("No place to go back to"),
+            Outcome::NoPlaceAhead => self.refuse("No place to go forward to"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
             Outcome::NoteLineFull => self.refuse(format!(
                 "A line of a note holds {MAX_LINE_CHARS} characters"
@@ -1794,44 +1796,42 @@ mod tests {
             rows[11],
             "  c-q b          Go to Start of Block                Notes"
         );
-        assert_eq!(rows[15..18], [
+        assert_eq!(rows[15..20], [
             "  left, c-s      Go to Previous Character              a-u            Follow a WikiWord, or open a URL",
-            "  right, a-d     Go to Next Character",
-            "  c-a            Go to Previous Word                 Searching",
+            "  right, a-d     Go to Next Character                  a-left         Go back to where a-u came from",
+            "  c-a            Go to Previous Word                   a-right        Go forward again",
+            "  c-f            Go to Next Word",
+            "  home, c-q s    Go to Start of Line                 Searching",
         ]);
         assert_eq!(
-            rows[21..24],
+            rows[22..26],
             [
-                "                                                       c-l            Search Again",
-                "Inserting",
-                "  c-i            Insert Tab                          Block",
+                "Inserting                                              c-q o          Search Options",
+                "  c-i            Insert Tab                            c-l            Search Again",
+                "  c-d, c-q t     Insert Time & Date at Cursor",
+                "  c-q u          Insert Time & Date at End of File   Block",
             ]
         );
-        assert_eq!(rows[24..26], [
-            "  c-d, c-q t     Insert Time & Date at Cursor          c-k l          Block Mark Line",
-            "  c-q u          Insert Time & Date at End of File     F7, c-k b      Block Mark Start",
+        assert_eq!(rows[29..33], [
+            "Deleting                                               c-k h          Block Mark Hide/Display",
+            "  bksp, c-h      Delete Previous Character             c-k c          Block Copy",
+            "  del, c-g       Delete Character                      c-k v          Block Transfer",
+            "  c-t            Delete Word                           c-k y          Block Delete",
         ]);
-        assert_eq!(rows[29..32], [
-            "Deleting                                               c-k v          Block Transfer",
-            "  bksp, c-h      Delete Previous Character             c-k y          Block Delete",
-            "  del, c-g       Delete Character",
+        assert_eq!(rows[33..39], [
+            "  c-q y          Delete Rest of Headline",
+            "  c-y            Delete Headline                     Clipboard",
+            "                                                       c-c            Copy headline to the clipboard",
+            "Undo                                                   c-v            Paste from the clipboard",
+            "  a-bksp         Undo last change to the outline",
+            "  as-bksp        Redo it                             File",
         ]);
-        assert_eq!(rows[32..37], [
-            "  c-t            Delete Word                         Clipboard",
-            "  c-q y          Delete Rest of Headline               c-c            Copy headline to the clipboard",
-            "  c-y            Delete Headline                       c-v            Paste from the clipboard",
-            "",
-            "Undo                                                 File",
-        ]);
-        assert_eq!(rows[37..39], [
-            "  a-bksp         Undo last change to the outline       F2, c-k d      Save Outline to File",
-            "  as-bksp        Redo it                               a-h            Bring back what a save took away",
-        ]);
-        assert_eq!(rows[39..43], [
-            "                                                       esc            Leave, saving a changed outline",
-            "Hoist                                                  c-k q          Leave without saving",
-            "  a-right        Hoist Headline: work in it alone      F1             This list of keys",
-            "  a-left         Leave the hoist",
+        assert_eq!(rows[39..44], [
+            "                                                       F2, c-k d      Save Outline to File",
+            "Hoist                                                  a-h            Bring back what a save took away",
+            "  a-]            Hoist Headline: work in it alone      esc            Leave, saving a changed outline",
+            "  a-[            Leave the hoist                       c-k q          Leave without saving",
+            "                                                       F1             This list of keys",
         ]);
         // Every command is there, under its keys.
         let all = rows.join("\n");
@@ -3425,16 +3425,48 @@ mod tests {
         assert_eq!(opened.borrow().len(), 1);
     }
 
+    /// `a-left` goes back to where `a-u` left for a WikiWord's headline, with
+    /// the cursor where it was, and `a-right` forward again. With no place to
+    /// go to, each says so.
+    #[test]
+    fn a_left_and_a_right_go_back_and_forward() {
+        let (mut app, _scratch) = app("wiki");
+        keys(&mut app, "a-left");
+        assert_eq!(
+            (&app.message[..], app.refused),
+            ("No place to go back to", true)
+        );
+        keys(&mut app, "a-right");
+        assert_eq!(
+            (&app.message[..], app.refused),
+            ("No place to go forward to", true)
+        );
+        keys(&mut app, "O T L space down end space O T L a-u");
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
+        keys(&mut app, "a-left");
+        assert_eq!(app.ed.line_and_level(), Some((2, 2)));
+        assert_eq!(draw(&mut app, 60, 12).cursor, (14, 2));
+        assert!(app.message.is_empty());
+        keys(&mut app, "a-right");
+        assert_eq!(app.ed.line_and_level(), Some((1, 1)));
+        // From a note's window, which opens again on the way back.
+        keys(&mut app, "f9 a s k space O T L a-u");
+        assert!(app.ed.note().is_none());
+        keys(&mut app, "a-left");
+        let note = app.ed.note().expect("the note's window is open again");
+        assert_eq!(note.line_and_col(), (1, 8));
+    }
+
     /// A hoisted headline is all that the window shows, on the top level, and
     /// the status line names it after the file. A save writes the whole
     /// outline all the same.
     #[test]
     fn a_hoist_shows_the_headline_alone_and_names_it() {
         let (mut app, scratch) = app("hoist");
-        keys(&mut app, "a-left");
+        keys(&mut app, "a-[");
         assert_eq!(app.message, "No headline is hoisted");
         assert!(app.refused);
-        keys(&mut app, "down a-right");
+        keys(&mut app, "down a-]");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(rows[0].starts_with("═ T.OTL ═ ▲ B mid ═══"), "{}", rows[0]);
         assert_eq!(
@@ -3442,7 +3474,7 @@ mod tests {
             ["  ▌B mid", "     C deep", "       D deepest", ""]
         );
         // Nothing is outside it now that it could be hoisted out of.
-        keys(&mut app, "a-right");
+        keys(&mut app, "a-]");
         assert_eq!(app.message, "Nothing is outside this headline");
         assert!(app.refused && !app.ed.changed());
         // In a window too narrow for all of the line, the hoisted headline's
@@ -3467,7 +3499,7 @@ mod tests {
         );
 
         // Left, the outline is whole, and the window is where it was.
-        keys(&mut app, "a-left");
+        keys(&mut app, "a-[");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
         assert_eq!(

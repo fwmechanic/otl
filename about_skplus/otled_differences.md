@@ -22,8 +22,10 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
 | `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
 | `as-bksp` | put back the change that `a-bksp` took back last |
-| `a-right` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
-| `a-left` | leave the hoist |
+| `a-]` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
+| `a-[` | leave the hoist |
+| `a-left` | go back to where `a-u` left for a WikiWord's headline ("WikiWords") |
+| `a-right` | go forward again, to where `a-left` came from |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -250,7 +252,7 @@ change:
 SKPlus always has the whole outline in its window. otled can hoist a
 headline, as other outliners do (MORE had the name for it):
 
-- `a-right` hoists the cursor's headline. It stands at the window's top, on
+- `a-]` hoists the cursor's headline. It stands at the window's top, on
   the top level, with all that is under it, and nothing else of the outline
   shows. The status line names it after the file, behind a `▲`, if the
   window has room for both.
@@ -260,11 +262,11 @@ headline, as other outliners do (MORE had the name for it):
   *Search Find* and *Search Replace* look in them alone.
 - A headline that is made beside the hoisted one, on its level, shows with
   it, and is beside it afterwards.
-- `a-left` leaves the hoist: the outline is whole again, with the cursor on
+- `a-[` leaves the hoist: the outline is whole again, with the cursor on
   the headline it is on and the window where it is. A headline can be
-  hoisted inside a hoist, and each `a-left` leaves one.
-- `a-right` on a headline that has everything in sight under it already
-  says "Nothing is outside this headline", and `a-left` with nothing
+  hoisted inside a hoist, and each `a-[` leaves one.
+- `a-]` on a headline that has everything in sight under it already
+  says "Nothing is outside this headline", and `a-[` with nothing
   hoisted "No headline is hoisted".
 - What needs something outside the hoist leaves it: `a-bksp` and `as-bksp`
   when the change they take back or put back is not inside it, and `a-h`
@@ -597,7 +599,7 @@ by looking.
     with it, and it is not the word that the cursor's own headline begins
     with: the cursor goes to that headline, at the start of its text, and
     what hides the headline is opened. A note's window closes for it, and a
-    hoist that the headline is outside of is left. `c-q p` goes back;
+    hoist that the headline is outside of is left. `a-left` goes back;
   - the URLs in the headline's note: opened, or listed if there are several;
   - the WikiWord that the cursor is in, if no headline begins with it: otled
     asks "No headline begins with ... Make one? (Y/N)", and Y makes it at
@@ -609,6 +611,30 @@ by looking.
 - If several headlines begin with the word, they are listed in the
   outline's place, as several URLs are: `up` and `down` choose, `enter` goes
   to the chosen one, `esc` goes back.
+
+- `a-left` goes back to where `a-u` left for a WikiWord's headline, and
+  `a-right` goes forward again, as a browser does with its pages. otled
+  keeps the places that `a-u` left, the latest 100 of them:
+  - a place is the headline, the cursor's place in its text, the note's
+    window with its cursor if that was open, and the hoist, if a headline
+    was hoisted. `a-left` puts all of it back: the note's window opens
+    again, and the hoist that the way out had left is entered again;
+  - each `a-left` goes one place farther back, and each `a-right` one
+    forward again. An `a-u` from a place gone back to drops the places
+    that were ahead;
+  - only `a-u`'s ways to a headline are kept: to a WikiWord's headline, to
+    one chosen from the list, and to one that it made. A search, `c-q p`
+    and the other commands that move the cursor leave no place;
+  - a place stays with its headline when the outline changes around it. A
+    place whose headline is deleted is no place any more, also when the
+    undo brings the headline back; a hoisted headline that is gone is no
+    hoist, and the place is gone to in what is left;
+  - with no place to go to, otled says "No place to go back to" or "No
+    place to go forward to";
+  - both keys work in a note's window too, which closes for the way. The
+    list is not saved with the file.
+  SKPlus's own *Go to Previous Position* (`c-q p`) is as it was: one
+  position, the headline only, which most commands that move set anew.
 
 ## The screen
 
