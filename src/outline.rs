@@ -375,6 +375,15 @@ pub enum Outcome {
     /// and `a-]` with no headline hoisted.
     NothingToHoist,
     NotHoisted,
+    /// `c-k [` while no block shows, and while the block's headlines with
+    /// those under them are all that is in sight.
+    NoBlock,
+    BlockIsAll,
+    /// While the block's headlines are hoisted, a command was taken back: it
+    /// reached from one part into another, or it took a part's first
+    /// headline off the top level.
+    AcrossParts,
+    PartsFirst,
     /// `a-left` with no place to go back to, and `a-right` with none to go
     /// forward to.
     NoPlaceBack,
@@ -468,6 +477,7 @@ pub const KEYS: &[KeyGroup] = &[
         title: "Hoist",
         commands: &[
             ("a-[", "Hoist Headline: work in it alone"),
+            ("c-k [", "Hoist the block's headlines"),
             ("a-]", "Leave the hoist"),
         ],
     },
@@ -586,9 +596,9 @@ struct Stop {
     /// The line and column of the note's cursor, if the note's window was
     /// open.
     note: Option<(usize, usize)>,
-    /// The headlines that were hoisted, the outermost first, by their places
-    /// in the whole outline.
-    hoisted: Vec<usize>,
+    /// The headlines that were hoisted, the outermost hoist first, by their
+    /// places in the whole outline: one for each part of a hoist.
+    hoisted: Vec<Vec<usize>>,
 }
 
 /// The places to go back to and those to go forward to again, the nearest
@@ -647,14 +657,26 @@ impl Jumps {
                     return false;
                 };
                 stop.head = head;
-                // A hoisted headline that is gone takes the hoists inside it
-                // along.
-                let hoisted = stop.hoisted.iter().map_while(|&h| moved(h));
-                stop.hoisted = hoisted.collect();
+                // A hoist whose headlines are all gone takes the hoists
+                // inside it along.
+                let left = |firsts: &Vec<usize>| -> Vec<usize> {
+                    firsts.iter().filter_map(|&h| moved(h)).collect()
+                };
+                let hoisted = stop.hoisted.iter().map(left);
+                stop.hoisted = hoisted.take_while(|firsts| !firsts.is_empty()).collect();
                 true
             });
         }
     }
+}
+
+/// What is hoisted, for the status line: the one headline that `a-[`
+/// hoisted, or how many parts of the block `c-k [` has in sight, counting
+/// those that have a headline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hoisted<'a> {
+    Headline(&'a Headline),
+    Parts(usize),
 }
 
 /// The WikiWord at the cursor, for `a-u`, and the headlines that begin with
@@ -756,22 +778,177 @@ impl Command {
     }
 }
 
-/// The outline around a hoisted headline: the headlines before it, and those
-/// after it and after all that is under or beside it. They are out of the
-/// commands' sight until the hoist is left.
+/// The outline around what is hoisted: the headlines that are out of the
+/// commands' sight until the hoist is left. `a-[` hoists one headline with
+/// those under it, and what waits is what is before them and after them.
+/// `c-k [` hoists the headlines of the marked block, each with those under
+/// it: they are several parts, and what lies between each two waits too.
 #[derive(Debug, Clone)]
 struct Outside {
-    above: Vec<Headline>,
-    below: Vec<Headline>,
-    /// The level of the hoisted headline, which is the top level while it
-    /// is hoisted.
-    level: usize,
-    /// The headline that was on the window's first row when `a-[` hoisted
-    /// this one, counted among those above, which is where the window is
-    /// again when `a-]` leaves the hoist; as many as are above if the
-    /// hoisted headline itself is to be there, which is so for a hoist that
-    /// no `a-[` made.
+    /// The headlines that wait: those before the first part, those between
+    /// each two, and those after the last. One more than there are parts.
+    gaps: Vec<Vec<Headline>>,
+    /// The parts in sight, in the outline's order.
+    parts: Vec<Part>,
+    /// The headline that was on the window's first row when a key made the
+    /// hoist, counted from the first of all that this holds, which is where
+    /// the window is again when `a-]` leaves the hoist; the first part's
+    /// first headline for a hoist that no key made.
     top: usize,
+}
+
+/// One part of what is in sight while headlines are hoisted: a hoisted
+/// headline with those under it, and whatever the commands have made of
+/// them since. It keeps its place in the outline.
+#[derive(Debug, Clone)]
+struct Part {
+    /// How many of the headlines in sight are its own.
+    len: usize,
+    /// How many it had when it was hoisted: the window that `a-]` gives
+    /// back is as much lower as the parts above it have grown.
+    was: usize,
+    /// The level of its first headline in the outline around it. In sight
+    /// that headline is on the top level.
+    level: usize,
+    /// The part that it lies in, of those that were in sight before these:
+    /// a hoist inside a hoist. 0 where nothing was hoisted before.
+    of: usize,
+}
+
+/// A run of the headlines in sight that is to be a part of a hoist: where it
+/// starts and how many it has, and the rest of a `Part`.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: usize,
+    len: usize,
+    was: usize,
+    level: usize,
+    of: usize,
+}
+
+impl Outside {
+    /// Where each part begins among the headlines in sight.
+    fn starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parts.iter().scan(0, |at, part| {
+            let start = *at;
+            *at += part.len;
+            Some(start)
+        })
+    }
+
+    /// The part that has the headline at `i` of those in sight. For a place
+    /// behind them all it is the last part that has any, and the first if
+    /// none has.
+    fn part_at(&self, i: usize) -> usize {
+        let mut parts = self.starts().zip(&self.parts);
+        let has = parts.position(|(start, part)| (start..start + part.len).contains(&i));
+        let last = || self.parts.iter().rposition(|part| part.len > 0);
+        has.or_else(last).unwrap_or(0)
+    }
+
+    /// How many headlines wait before those of the part `k`.
+    fn before(&self, k: usize) -> usize {
+        self.gaps[..=k].iter().map(Vec::len).sum()
+    }
+
+    /// How many of the headlines in sight are before the place `at`, which
+    /// counts from the first of all that this holds.
+    fn seen_before(&self, at: usize) -> usize {
+        let (mut all, mut seen) = (0, 0);
+        for (gap, part) in self.gaps.iter().zip(&self.parts) {
+            all += gap.len();
+            if at <= all {
+                return seen;
+            }
+            if at < all + part.len {
+                return seen + at - all;
+            }
+            all += part.len;
+            seen += part.len;
+        }
+        seen
+    }
+
+    /// Where the headline at `at`, of all that this holds, is among those in
+    /// sight; `None` for one that waits.
+    fn inside(&self, at: usize) -> Option<usize> {
+        let mut all = 0;
+        for (gap, part) in self.gaps.iter().zip(&self.parts) {
+            all += gap.len();
+            if at < all {
+                return None;
+            }
+            if at < all + part.len {
+                return Some(self.seen_before(at));
+            }
+            all += part.len;
+        }
+        None
+    }
+
+    /// The window's first row as it was when the hoist was made: as much
+    /// lower as the parts that were above it have grown since.
+    fn top_now(&self) -> usize {
+        let (mut all, mut top) = (0, self.top);
+        for (gap, part) in self.gaps.iter().zip(&self.parts) {
+            all += gap.len() + part.was;
+            if all <= self.top {
+                top = (top + part.len).saturating_sub(part.was);
+            }
+        }
+        top
+    }
+}
+
+/// The headlines in sight with those that wait around and between them: all
+/// that a hoist holds, in the outline's order. The last part takes whatever
+/// is left, so that no headline can go missing.
+fn put_around<G>(parts: &[Part], gaps: G, seen: Vec<Headline>) -> Vec<Headline>
+where
+    G: IntoIterator<Item = Vec<Headline>>,
+{
+    let mut gaps = gaps.into_iter();
+    let mut lines = gaps.next().unwrap_or_default();
+    let mut seen = seen.into_iter();
+    let last = parts.len().saturating_sub(1);
+    for (k, (part, gap)) in parts.iter().zip(gaps).enumerate() {
+        let own = match k == last {
+            true => usize::MAX,
+            false => part.len,
+        };
+        lines.extend(seen.by_ref().take(own).map(|mut h| {
+            h.level += part.level;
+            h
+        }));
+        lines.extend(gap);
+    }
+    lines
+}
+
+/// Why a command was taken back while several parts are hoisted (`c-k [`):
+/// what it did reached from one part into another, or it took a part's first
+/// headline off the top level, where the outline around the part has no
+/// place for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Across,
+    Top,
+}
+
+/// The headlines in sight before a command, while several parts are hoisted,
+/// and where the cursor and the window were: what tells which part the
+/// command changed, and what is put back if it must not stand.
+struct Before {
+    lines: Vec<Headline>,
+    cur: usize,
+    top: usize,
+    col: usize,
+    left: usize,
+    previous: Option<usize>,
+    after_box: Option<usize>,
+    found: Option<Place>,
+    changed: bool,
+    quiet: bool,
 }
 
 pub struct Editor {
@@ -802,11 +979,16 @@ pub struct Editor {
     /// (`keep`).
     kept: Vec<Headline>,
     kept_cursor: (usize, usize),
-    /// What is out of sight while a headline is hoisted (`a-[`), for
-    /// each hoist that was entered, the outermost first. `lines` then has
-    /// the hoisted headline and those under it alone, so that every command
-    /// takes them for the whole outline. SKPlus has no hoist.
+    /// What is out of sight while headlines are hoisted (`a-[`, `c-k [`),
+    /// for each hoist that was entered, the outermost first. `lines` then
+    /// has the hoisted headlines and those under them alone, so that every
+    /// command takes them for the whole outline. SKPlus has no hoist.
     hoists: Vec<Outside>,
+    /// How often a hoist was entered or left: a command that did either has
+    /// left the parts as long as they are (`follow_parts`).
+    made: usize,
+    /// Why the last command was taken back, if it was (`follow_parts`).
+    refused: Option<Refused>,
     /// The places that `a-u` left for a WikiWord's headline, which
     /// `a-left` goes back to, and those that `a-left` left in turn, which
     /// `a-right` goes forward to: as a browser keeps its pages.
@@ -907,6 +1089,8 @@ impl Editor {
             kept: lines.clone(),
             kept_cursor: (0, 0),
             hoists: Vec::new(),
+            made: 0,
+            refused: None,
             jumps: Jumps::default(),
             saved: Some(0),
             lines,
@@ -943,7 +1127,7 @@ impl Editor {
     /// cursor's headline, the note and sibling bits from what the outline holds.
     pub fn to_otl(&self) -> Vec<u8> {
         // The whole outline, also while a headline is hoisted.
-        otl_of(&self.headlines(), self.cur + self.outside().0)
+        otl_of(&self.headlines(), self.whole(self.cur))
     }
 
     /// Which part of the outline `c-k w` writes to a file of its own: the
@@ -998,25 +1182,28 @@ impl Editor {
         self.prompt = Some(Prompt::Write { what, name });
     }
 
-    /// All of the outline's headlines, also those out of sight while a
-    /// headline is hoisted.
+    /// All of the outline's headlines, also those out of sight while
+    /// headlines are hoisted.
     pub fn headlines(&self) -> Cow<'_, [Headline]> {
         if self.hoists.is_empty() {
             return Cow::Borrowed(&self.lines);
         }
         let mut lines = self.lines.clone();
         for out in self.hoists.iter().rev() {
-            for h in &mut lines {
-                h.level += out.level;
-            }
-            lines = [&out.above[..], &lines[..], &out.below[..]].concat();
+            lines = put_around(&out.parts, out.gaps.iter().cloned(), lines);
         }
         Cow::Owned(lines)
     }
 
-    /// The hoisted headline, while one is: the first of those that show.
-    pub fn hoisted(&self) -> Option<&Headline> {
-        self.lines.first().filter(|_| !self.hoists.is_empty())
+    /// What is hoisted, while something is: the hoisted headline, which is
+    /// the first of those that show, or the parts of the block.
+    pub fn hoisted(&self) -> Option<Hoisted<'_>> {
+        let out = self.hoists.last()?;
+        if out.parts.len() > 1 {
+            let parts = out.parts.iter().filter(|part| part.len > 0).count();
+            return Some(Hoisted::Parts(parts));
+        }
+        self.lines.first().map(Hoisted::Headline)
     }
 
     /// The window's size in rows and columns, at least 3 by 10. A note's window
@@ -1698,7 +1885,14 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
-        self.step(|ed| ed.do_key(key))
+        let done = self.step(|ed| ed.do_key(key));
+        // A command that reached from one hoisted part into another was
+        // taken back.
+        match self.refused.take() {
+            Some(Refused::Across) => Outcome::AcrossParts,
+            Some(Refused::Top) => Outcome::PartsFirst,
+            None => done,
+        }
     }
 
     /// Whatever changes the outline is done through here: a key, a paste, the
@@ -1714,11 +1908,32 @@ impl Editor {
             self.keep();
         }
         self.history.key();
+        self.refused = None;
+        let (made, before) = (self.made, self.before());
         let done = act(self);
+        self.follow_parts(made, before);
         if !(in_note && self.note.is_some()) {
             self.keep();
         }
         done
+    }
+
+    /// What is in sight before a command, if the innermost hoist has several
+    /// parts (`follow_parts`).
+    fn before(&self) -> Option<Before> {
+        let several = self.hoists.last().is_some_and(|out| out.parts.len() > 1);
+        several.then(|| Before {
+            lines: self.lines.clone(),
+            cur: self.cur,
+            top: self.top,
+            col: self.col,
+            left: self.left,
+            previous: self.previous,
+            after_box: self.after_box,
+            found: self.search.found,
+            changed: self.changed,
+            quiet: self.notice.is_none() && self.prompt.is_none(),
+        })
     }
 
     /// If the headlines are not what they were when this last looked, that is
@@ -1730,7 +1945,7 @@ impl Editor {
         // The whole outline, with the cursor's place in it: a change made
         // while a headline is hoisted is a change to the outline like any.
         let now = self.headlines();
-        let cursor = (self.cur + self.outside().0, self.col);
+        let cursor = (self.whole(self.cur), self.col);
         let same = now.len() == self.kept.len()
             && now.iter().zip(&self.kept).all(|(now, was)| now.is(was));
         if !same {
@@ -1773,18 +1988,33 @@ impl Editor {
     // ---- WikiWords ----
 
     /// Every headline of the outline in its order, also those out of sight
-    /// while one is hoisted.
-    fn everywhere(&self) -> impl Iterator<Item = &Headline> {
-        let above = self.hoists.iter().flat_map(|out| &out.above);
-        let below = self.hoists.iter().rev().flat_map(|out| &out.below);
-        above.chain(&self.lines).chain(below)
+    /// while headlines are hoisted. Those in sight have the levels they
+    /// have there.
+    fn everywhere(&self) -> Vec<&Headline> {
+        let mut lines: Vec<&Headline> = self.lines.iter().collect();
+        for out in self.hoists.iter().rev() {
+            let mut seen = lines.into_iter();
+            let mut gaps = out.gaps.iter();
+            let mut all: Vec<&Headline> = gaps.next().into_iter().flatten().collect();
+            let last = out.parts.len().saturating_sub(1);
+            for (k, (part, gap)) in out.parts.iter().zip(gaps).enumerate() {
+                let own = match k == last {
+                    true => usize::MAX,
+                    false => part.len,
+                };
+                all.extend(seen.by_ref().take(own));
+                all.extend(gap);
+            }
+            lines = all;
+        }
+        lines
     }
 
     /// The WikiWords that a headline begins with, anywhere in the outline:
     /// each is a link to that headline wherever else it stands.
     fn names(&self) -> HashSet<&[u8]> {
-        let names = self.everywhere().filter_map(|h| wiki::name(&h.text));
-        names.collect()
+        let everywhere = self.everywhere().into_iter();
+        everywhere.filter_map(|h| wiki::name(&h.text)).collect()
     }
 
     /// The WikiWord that the cursor is in or right behind, in a headline's
@@ -1798,7 +2028,7 @@ impl Editor {
         };
         let shown = |bytes: &[u8]| -> String { bytes.iter().map(|&b| screen_char(b)).collect() };
         let begins = |h: &&Headline| wiki::name(&h.text) == Some(&word[..]);
-        let headlines = self.everywhere().enumerate();
+        let headlines = self.everywhere().into_iter().enumerate();
         let headlines = headlines
             .filter(|(_, h)| begins(h))
             .map(|(i, h)| (i, shown(&h.text)))
@@ -1850,12 +2080,12 @@ impl Editor {
 
     fn do_go_to_headline(&mut self, at: usize) -> bool {
         let busy = self.notice.is_some() || self.prompt.is_some();
-        if busy || at >= self.everywhere().count() {
+        if busy || at >= self.everywhere().len() {
             return false;
         }
         let from = self.here();
-        self.leave_for(|ed, before| (before..before + ed.lines.len()).contains(&at));
-        self.jump_to(at - self.outside().0);
+        self.leave_for(|ed| ed.in_view(at).is_some());
+        self.jump_to(self.in_view(at).unwrap_or(0));
         self.keep_last_column_clear();
         self.jumps.left(from);
         true
@@ -1879,7 +2109,7 @@ impl Editor {
             Err(_) => return Outcome::Done,
         };
         let from = self.here();
-        self.leave_for(|ed, _| ed.hoists.is_empty());
+        self.leave_for(|ed| ed.hoists.is_empty());
         self.jumps.left(from);
         let mut new = Headline::empty(0, self.lines.last().is_some_and(|h| h.no_indent));
         let behind = text.len().min(MAX_TEXT_CHARS);
@@ -1894,14 +2124,13 @@ impl Editor {
     }
 
     /// The cursor is to go elsewhere: a note's window closes, the hoists are
-    /// left until `there` says the place is among the headlines in sight
-    /// (it is told how many are before them), and the cursor's headline is
-    /// the previous position.
-    fn leave_for(&mut self, there: impl Fn(&Editor, usize) -> bool) {
+    /// left until `there` says the place is among the headlines in sight,
+    /// and the cursor's headline is the previous position.
+    fn leave_for(&mut self, there: impl Fn(&Editor) -> bool) {
         self.close_note();
         self.search.resume = None;
         self.prefix = None;
-        while !self.hoists.is_empty() && !there(self, self.outside().0) {
+        while !self.hoists.is_empty() && !there(self) {
             self.leave();
         }
         self.previous = (!self.lines.is_empty()).then_some(self.cur);
@@ -1912,15 +2141,18 @@ impl Editor {
         if self.lines.is_empty() {
             return None;
         }
-        let mut before = 0;
-        let hoisted = self.hoists.iter().map(|out| {
-            before += out.above.len();
-            before
-        });
-        let hoisted: Vec<usize> = hoisted.collect();
+        // Each hoist's parts that have a headline, by their first.
+        let firsts = |(depth, out): (usize, &Outside)| -> Vec<usize> {
+            let parts = out.starts().zip(&out.parts).enumerate();
+            let firsts = parts
+                .filter(|(_, (_, part))| part.len > 0)
+                .map(|(k, (start, _))| self.place(depth, k, start));
+            firsts.collect()
+        };
+        let hoisted: Vec<Vec<usize>> = self.hoists.iter().enumerate().map(firsts).collect();
         let note = self.note.as_ref().map(Note::line_and_col);
         Some(Stop {
-            head: self.cur + before,
+            head: self.whole(self.cur),
             pos: self.pos(),
             note: note.map(|(line, col)| (line - 1, col - 1)),
             hoisted,
@@ -1970,26 +2202,40 @@ impl Editor {
         if stop.head >= self.lines.len() {
             return;
         }
+        // What hides the place is opened, in the whole outline: a hoist
+        // around it is of headlines that show.
+        let mut up = self.parent(stop.head);
+        while let Some(p) = up {
+            self.lines[p].open = true;
+            up = self.parent(p);
+        }
         // The hoists of then, as far as they still stand around the place.
-        for &hoisted in &stop.hoisted {
-            let before = self.outside().0;
-            let start = hoisted
-                .checked_sub(before)
-                .filter(|&at| at < self.lines.len());
-            let (Some(start), Some(head)) = (start, stop.head.checked_sub(before)) else {
+        for firsts in &stop.hoisted {
+            let Some(head) = self.in_view(stop.head) else {
                 break;
             };
-            let end = self.subtree_end(start);
-            if !(start..end).contains(&head) {
+            let showing = self.showing();
+            let mut spans: Vec<Span> = Vec::new();
+            for start in firsts.iter().filter_map(|&first| self.in_view(first)) {
+                // One that is under the one before it now is a part of that,
+                // and one that is hidden now is no part.
+                if showing[start] && spans.last().is_none_or(|s| s.start + s.len <= start) {
+                    spans.push(self.span(start, self.subtree_end(start) - start));
+                }
+            }
+            if !spans
+                .iter()
+                .any(|s| (s.start..s.start + s.len).contains(&head))
+            {
                 break;
             }
-            // A headline that has all of the outline under it is no hoist.
-            if start > 0 || end < self.lines.len() {
-                self.enter(start, end - start);
+            // Headlines that are all of the outline are no hoist.
+            if spans.iter().map(|s| s.len).sum::<usize>() < self.lines.len() {
+                self.enter(&spans);
                 self.top = 0;
             }
         }
-        let head = stop.head - self.outside().0;
+        let head = self.in_view(stop.head).unwrap_or(0);
         self.jump_to(head);
         self.set_pos(stop.pos.min(self.text().len()));
         self.keep_last_column_clear();
@@ -2003,13 +2249,48 @@ impl Editor {
 
     // ---- hoisting ----
 
-    /// How many headlines are out of sight before those the commands have,
-    /// and how many levels deeper these are than they say, while a headline is
-    /// hoisted. Nothing of either otherwise.
-    fn outside(&self) -> (usize, usize) {
-        let before = self.hoists.iter().map(|out| out.above.len()).sum();
-        let deeper = self.hoists.iter().map(|out| out.level).sum();
-        (before, deeper)
+    /// Where a place among the headlines that the hoist `depth` has in sight
+    /// is in the whole outline: `at` counts from the first of them, and is
+    /// in their part `k` or at its edge.
+    fn place(&self, depth: usize, mut k: usize, mut at: usize) -> usize {
+        for out in self.hoists[..=depth].iter().rev() {
+            at += out.before(k);
+            k = out.parts[k].of;
+        }
+        at
+    }
+
+    /// The place in the whole outline of the headline at `i` of those in
+    /// sight.
+    fn whole(&self, i: usize) -> usize {
+        match self.hoists.last() {
+            Some(out) => self.place(self.hoists.len() - 1, out.part_at(i), i),
+            None => i,
+        }
+    }
+
+    /// Where a headline of the whole outline is among those in sight, if it
+    /// is one of them.
+    fn in_view(&self, at: usize) -> Option<usize> {
+        self.hoists.iter().try_fold(at, |at, out| out.inside(at))
+    }
+
+    /// How many of the headlines in sight are before a place in the whole
+    /// outline.
+    fn view_place(&self, at: usize) -> usize {
+        self.hoists.iter().fold(at, |at, out| out.seen_before(at))
+    }
+
+    /// The `len` headlines in sight from `start` on, which is at least one,
+    /// as a part to hoist.
+    fn span(&self, start: usize, len: usize) -> Span {
+        Span {
+            start,
+            len,
+            was: len,
+            level: self.lines[start].level,
+            of: self.hoists.last().map_or(0, |out| out.part_at(start)),
+        }
     }
 
     /// `a-[`: hoist the cursor's headline. It and those under it are the
@@ -2028,7 +2309,7 @@ impl Editor {
             return Outcome::NothingToHoist;
         }
         let top = self.top;
-        self.enter(self.cur, end - self.cur);
+        self.enter(&[self.span(self.cur, end - self.cur)]);
         self.top = 0;
         if let Some(out) = self.hoists.last_mut() {
             out.top = top;
@@ -2036,48 +2317,111 @@ impl Editor {
         Outcome::Done
     }
 
-    /// `a-]`: leave the hoist. The outline is whole again, or is the
-    /// headline that was hoisted before this one, with the cursor on the
-    /// headline it is on. The window is where it was when the headline was
-    /// hoisted, so that hoisting and leaving moves nothing; if the cursor
-    /// would not show there, the window moves as little as it takes.
+    /// `c-k [`: hoist the marked block. Each of its headlines that is under
+    /// no other one of it is in sight with all that is under it, marked or
+    /// not, on the top level, and nothing else shows: the parts of this
+    /// hoist, one after the other as the outline has them. They are the
+    /// outline's own headlines, so what is changed here is changed there.
+    ///
+    /// Inside one part every command works as it does anywhere, and what it
+    /// makes is at that part's place in the outline afterwards. A command
+    /// that would reach from one part into another, or take a part's first
+    /// headline off the top level, is taken back (`follow_parts`), since the
+    /// outline has no one place for what it made. `a-]` leaves, and `a-[`
+    /// hoists one headline further. SKPlus has no such command.
+    fn hoist_block(&mut self) -> Outcome {
+        let mut spans = Vec::new();
+        let mut at = (self.block_shown && !self.lines.is_empty()).then_some(0);
+        while let Some(i) = at {
+            at = self.next_showing(i);
+            if self.lines[i].marked {
+                // What follows a headline and all under it shows too.
+                let end = self.subtree_end(i);
+                spans.push(self.span(i, end - i));
+                at = (end < self.lines.len()).then_some(end);
+            }
+        }
+        if spans.is_empty() {
+            return Outcome::NoBlock;
+        }
+        if spans.iter().map(|s| s.len).sum::<usize>() == self.lines.len() {
+            return Outcome::BlockIsAll;
+        }
+        let top = self.top;
+        self.enter(&spans);
+        self.top = 0;
+        self.keep_last_row_clear();
+        if let Some(out) = self.hoists.last_mut() {
+            out.top = top;
+        }
+        Outcome::Done
+    }
+
+    /// `a-]`: leave the hoist. The outline is whole again, or is what was
+    /// hoisted before this, with the cursor on the headline it is on. The
+    /// window is where it was when the hoist was made, so that hoisting and
+    /// leaving moves nothing; if the cursor would not show there, the window
+    /// moves as little as it takes.
     fn unhoist(&mut self) -> Outcome {
-        let Some(top) = self.hoists.last().map(|out| out.top) else {
+        let Some(top) = self.hoists.last().map(Outside::top_now) else {
             return Outcome::NotHoisted;
         };
         self.leave();
         if !self.lines.is_empty() {
-            // Nothing above the hoisted headline has changed since, so the
-            // headline is there, and shows.
+            // Nothing that waited has changed, so the headline is there; the
+            // window starts on one that shows.
             let showing = self.showing();
-            let top = top.min(self.cur);
+            let top = top.min(self.cur).min(self.lines.len() - 1);
             self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
         }
         self.keep_last_row_clear();
         Outcome::Done
     }
 
-    /// The `len` headlines from `start` on are all that the commands have from
-    /// now on, the first of them on the top level; the others wait outside.
-    /// The cursor, the window and the places that are remembered stay on
-    /// their headlines, as far as these are among them.
-    fn enter(&mut self, start: usize, len: usize) {
-        let in_text = self.col - self.text_col(self.cur);
-        let below = self.lines.split_off(start + len);
-        let mut lines = self.lines.split_off(start);
-        let above = std::mem::take(&mut self.lines);
-        let level = lines[0].level;
-        for h in &mut lines {
-            h.level -= level;
+    /// The headlines of `spans`, which are in the outline's order and apart,
+    /// are all that the commands have from now on, the first of each on the
+    /// top level; the others wait outside. The cursor, the window and the
+    /// places that are remembered stay on their headlines, as far as these
+    /// are among them.
+    fn enter(&mut self, spans: &[Span]) {
+        let in_text = match self.lines.is_empty() {
+            true => 0,
+            false => self.col - self.text_col(self.cur),
+        };
+        let mut all = std::mem::take(&mut self.lines).into_iter();
+        let mut gaps = Vec::with_capacity(spans.len() + 1);
+        let mut parts = Vec::with_capacity(spans.len());
+        let mut at = 0;
+        for span in spans {
+            gaps.push(all.by_ref().take(span.start - at).collect::<Vec<_>>());
+            let own = all.by_ref().take(span.len).map(|mut h| {
+                debug_assert!(h.level >= span.level);
+                h.level = h.level.saturating_sub(span.level);
+                h
+            });
+            self.lines.extend(own);
+            parts.push(Part {
+                len: span.len,
+                was: span.was,
+                level: span.level,
+                of: span.of,
+            });
+            at = span.start + span.len;
         }
-        self.lines = lines;
-        self.hoists.push(Outside {
-            above,
-            below,
-            level,
-            top: start,
-        });
-        let inside = |i: usize| i.checked_sub(start).filter(|&i| i < len);
+        gaps.push(all.collect());
+        let top = spans.first().map_or(0, |span| span.start);
+        self.hoists.push(Outside { gaps, parts, top });
+        self.made += 1;
+        let inside = |i: usize| -> Option<usize> {
+            let mut seen = 0;
+            for span in spans {
+                if (span.start..span.start + span.len).contains(&i) {
+                    return Some(seen + i - span.start);
+                }
+                seen += span.len;
+            }
+            None
+        };
         self.cur = inside(self.cur).unwrap_or(0);
         self.top = inside(self.top).unwrap_or(0);
         self.previous = self.previous.and_then(inside);
@@ -2086,64 +2430,189 @@ impl Editor {
             let head = inside(found.head)?;
             Some(Place { head, ..found })
         });
+        if self.lines.is_empty() {
+            self.col = 0;
+            return;
+        }
         self.col = self.text_col(self.cur) + in_text;
         self.keep_last_column_clear();
     }
 
     /// The headlines that waited outside the innermost hoist are back around
-    /// those the commands had.
+    /// those the commands had, and between them.
     fn leave(&mut self) {
         let Some(out) = self.hoists.pop() else {
             return;
         };
+        self.made += 1;
         let in_text = match self.lines.is_empty() {
             true => 0,
             false => self.col - self.text_col(self.cur),
         };
-        let before = out.above.len();
-        let mut lines = out.above;
-        lines.extend(self.lines.drain(..).map(|mut h| {
-            h.level += out.level;
-            h
-        }));
-        lines.extend(out.below);
-        self.lines = lines;
-        self.cur += before;
-        self.top += before;
-        self.previous = self.previous.map(|i| i + before);
-        self.after_box = self.after_box.map(|i| i + before);
+        let at = |i: usize| i + out.before(out.part_at(i));
+        self.cur = at(self.cur);
+        self.top = at(self.top);
+        self.previous = self.previous.map(at);
+        self.after_box = self.after_box.map(at);
         if let Some(found) = self.search.found.as_mut() {
-            found.head += before;
+            found.head = at(found.head);
         }
+        let Outside { gaps, parts, .. } = out;
+        self.lines = put_around(&parts, gaps, std::mem::take(&mut self.lines));
         self.col = self.text_col(self.cur) + in_text;
         self.keep_last_column_clear();
+    }
+
+    /// A command is done: the parts of the hoists are as long as it left
+    /// them. `before` is what was in sight before it, if the innermost hoist
+    /// has several parts: then what the command changed has to be in one of
+    /// them, and that part's first headline on the top level still. If not,
+    /// the command is taken back, and `key` says why (`Refused`).
+    ///
+    /// The headlines that changed are told by comparing, as the undo tells
+    /// them. Where a headline is like its neighbor that can be read in more
+    /// than one way: it is read as near the cursor as it can be, since that
+    /// is where a command works. Headlines that came with nothing going, at
+    /// the edge of two parts, are the part's that the cursor was in; those
+    /// that came behind all that is in sight are the last part's.
+    fn follow_parts(&mut self, made: usize, before: Option<Before>) {
+        if made != self.made {
+            // The command left a hoist or made one: the parts are as long
+            // as they were found.
+            return;
+        }
+        let Some(out) = self.hoists.last() else {
+            return;
+        };
+        let had: usize = out.parts.iter().map(|part| part.len).sum();
+        let (mut k, by) = match before {
+            None => (0, self.lines.len() as isize - had as isize),
+            Some(before) => match self.part_changed(out, &before) {
+                Ok(Some(changed)) => changed,
+                Ok(None) => return,
+                Err(why) => {
+                    self.refused = Some(why);
+                    self.put_back(before);
+                    return;
+                }
+            },
+        };
+        if by == 0 {
+            return;
+        }
+        // The part, and each part that it lies in.
+        for out in self.hoists.iter_mut().rev() {
+            let part = &mut out.parts[k];
+            part.len = part.len.saturating_add_signed(by);
+            k = part.of;
+        }
+    }
+
+    /// Which part of the innermost hoist a command changed, and by how many
+    /// headlines it is longer now; `None` if no headline changed.
+    fn part_changed(
+        &self,
+        out: &Outside,
+        before: &Before,
+    ) -> Result<Option<(usize, isize)>, Refused> {
+        let (was, now) = (&before.lines, &self.lines);
+        let mut first = was.iter().zip(now).take_while(|(a, b)| a.is(b)).count();
+        let same_end = was[first..]
+            .iter()
+            .rev()
+            .zip(now[first..].iter().rev())
+            .take_while(|(a, b)| a.is(b))
+            .count();
+        let (mut gone, mut came) = (was.len() - same_end, now.len() - same_end);
+        if first == gone && first == came {
+            return Ok(None);
+        }
+        // As near the cursor as it can be read.
+        while first > before.cur && was[gone - 1].is(&now[came - 1]) {
+            (first, gone, came) = (first - 1, gone - 1, came - 1);
+        }
+        let parts = out.starts().zip(&out.parts);
+        let parts: Vec<(usize, usize)> = parts
+            .map(|(start, part)| (start, start + part.len))
+            .collect();
+        let part = if first < gone {
+            parts
+                .iter()
+                .position(|&(start, end)| start <= first && gone <= end)
+        } else if was.is_empty() {
+            Some(0)
+        } else {
+            let cursor = out.part_at(before.cur);
+            let (start, end) = parts[cursor];
+            let has_any = |&(start, end): &(usize, usize)| start < end;
+            match start <= first && first <= end {
+                true => Some(cursor),
+                // Behind all that is in sight, or before it: the last
+                // part's that has a headline, or the first's.
+                false if first == was.len() => parts.iter().rposition(has_any),
+                false if first == 0 => parts.iter().position(has_any),
+                false => parts
+                    .iter()
+                    .position(|&(start, end)| start < first && first < end),
+            }
+        };
+        let Some(k) = part else {
+            return Err(Refused::Across);
+        };
+        let (start, end) = parts[k];
+        let left = end + came - gone;
+        if left > start && now[start].level != 0 {
+            return Err(Refused::Top);
+        }
+        Ok(Some((k, came as isize - gone as isize)))
+    }
+
+    /// A command that must not stand is taken back: the headlines in sight,
+    /// the cursor and the window are what they were before it.
+    fn put_back(&mut self, before: Before) {
+        self.lines = before.lines;
+        self.cur = before.cur;
+        self.top = before.top;
+        self.col = before.col;
+        self.left = before.left;
+        self.previous = before.previous;
+        self.after_box = before.after_box;
+        self.search.found = before.found;
+        self.changed = before.changed;
+        if before.quiet {
+            self.notice = None;
+            self.prompt = None;
+        }
     }
 
     /// What needs the whole outline is done with it: taking a change back,
     /// putting one back, bringing back a headline that a save took away. The
     /// hoists are left for it, and entered again as far as it left them
-    /// standing: each whose headlines hold all that changed and the cursor,
-    /// and are still one headline with what is under or beside it. So a
-    /// change inside the hoist is taken back inside it, and one outside it
-    /// shows in the outline it was made in.
+    /// standing: each that has a part whose headlines hold all that changed,
+    /// and the cursor in one of its parts, each part still a headline with
+    /// what is under or beside it. So a change inside the hoist is taken back
+    /// inside it, and one outside it shows in the outline it was made in.
     ///
-    /// Headlines that came right after the hoist's last, with nothing going,
-    /// are inside it if they are under the hoisted headline. On its level
-    /// they are beside it: inside only with `beside`, which is for a change
-    /// put back, since a headline can be made there while hoisted.
+    /// Headlines that came right after a part's last, with nothing going,
+    /// are in the part if they are under its first headline. On its level
+    /// they are beside it: in the part only with `beside`, which is for a
+    /// change put back, since a headline can be made there while hoisted.
+    /// In a hoist of several parts, headlines that came where a part was
+    /// that has none left are that part's, and with `beside` those that came
+    /// right before a part's first, on its level.
     fn on_whole<T>(&mut self, beside: bool, act: impl FnOnce(&mut Editor) -> T) -> T {
         if self.hoists.is_empty() {
             return act(self);
         }
-        // Where each hoist's headlines are in the whole outline.
-        let around = |out: &Outside| out.above.len() + out.below.len();
-        let all = self.lines.len() + self.hoists.iter().map(around).sum::<usize>();
-        let (mut start, mut end) = (0, all);
+        // Where each hoist's parts are in the whole outline.
         let mut hoists = Vec::new();
-        for out in &self.hoists {
-            start += out.above.len();
-            end -= out.below.len();
-            hoists.push((start, end, out.top));
+        for (depth, out) in self.hoists.iter().enumerate() {
+            let parts = out.starts().zip(&out.parts).enumerate();
+            let parts = parts.map(|(k, (start, part))| {
+                let start = self.place(depth, k, start);
+                (start, start + part.len, part.clone())
+            });
+            hoists.push((parts.collect::<Vec<_>>(), out.top));
         }
         while !self.hoists.is_empty() {
             self.leave();
@@ -2162,38 +2631,99 @@ impl Editor {
             .count();
         let (gone, came) = (was.len() - same_end, now.len() - same_end);
         let nothing = first == gone && first == came;
-        let mut before = 0;
-        for (start, end, top) in hoists {
-            let lines = &self.lines;
-            let from = start - before;
-            let under = || {
-                let came = &lines[first - before..came - before];
-                came.iter().all(|h| h.level > lines[from].level)
+        // The whole outline is `self.lines` until the first hoist is entered
+        // again; the cursor's place in it then.
+        let whole = self.lines.clone();
+        let cursor = self.cur;
+        let level = |i: usize| whole[i].level;
+        for (parts, top) in hoists {
+            let (several, count) = (parts.len() > 1, parts.len());
+            // Each part's headlines now, and whether one of the parts holds
+            // what changed.
+            let mut held = nothing;
+            let mut spans = Vec::with_capacity(count);
+            for (start, end, part) in parts {
+                // The part with what came in it, and the part behind what
+                // came and went.
+                let grown = || (start, end + came - gone);
+                let after = || (start + came - gone, end + came - gone);
+                let now = if nothing {
+                    Some((start, end))
+                } else if first < gone {
+                    // Headlines went, or changed.
+                    if gone <= start {
+                        Some(after())
+                    } else if end <= first {
+                        Some((start, end))
+                    } else if start <= first && gone <= end {
+                        held = true;
+                        Some(grown())
+                    } else {
+                        None
+                    }
+                } else if first < start || first == start && held {
+                    // Headlines came, and none went: before this part.
+                    Some(after())
+                } else if first > end {
+                    Some((start, end))
+                } else if start < first && first < end {
+                    held = true;
+                    Some(grown())
+                } else if start < first {
+                    // Right after the part's last.
+                    let under = whole[first..came].iter().all(|h| h.level > level(start));
+                    held = beside || under;
+                    Some(if held { grown() } else { (start, end) })
+                } else if several && (start == end || beside && level(first) == level(came)) {
+                    // Where a part was that has no headline left, or right
+                    // before a part's first, as its new first.
+                    held = true;
+                    Some(grown())
+                } else {
+                    None
+                };
+                let Some((start, end)) = now else {
+                    break;
+                };
+                spans.push((start, end, part));
+            }
+            // Each part is still a headline with what is under or beside it.
+            let stands = |&(start, end, _): &(usize, usize, Part)| {
+                start == end && several
+                    || start < end
+                        && end <= whole.len()
+                        && whole[start..end].iter().all(|h| h.level >= level(start))
+                        && whole.get(end).is_none_or(|h| h.level <= level(start))
             };
-            let inside = match first < gone {
-                _ if nothing => true,
-                true => start <= first && gone <= end,
-                false => start < first && (first < end || first == end && (beside || under())),
-            };
-            if !inside {
+            let has_cursor =
+                |&(start, end, _): &(usize, usize, Part)| (start..end).contains(&cursor);
+            let all = spans.len() == count && spans.iter().all(stands);
+            if !held || !all || !spans.iter().any(has_cursor) {
                 break;
             }
-            let to = end + came - gone - before;
-            let stands = from < to
-                && to <= lines.len()
-                && lines[from..to].iter().all(|h| h.level >= lines[from].level)
-                && lines.get(to).is_none_or(|h| h.level <= lines[from].level)
-                && (from..to).contains(&self.cur);
-            if !stands {
-                break;
-            }
-            self.enter(from, to - from);
-            // Nothing before the hoist has changed, so the window that
-            // `a-]` is to give back is the one it was.
+            let spans: Vec<Span> = spans
+                .into_iter()
+                .map(|(start, end, part)| {
+                    let at = self.view_place(start);
+                    Span {
+                        start: at,
+                        len: end - start,
+                        was: part.was,
+                        // A part without a headline keeps the level it had.
+                        level: match start < end {
+                            true => self.lines.get(at).map_or(part.level, |h| h.level),
+                            false => part.level,
+                        },
+                        of: part.of,
+                    }
+                })
+                .collect();
+            self.enter(&spans);
+            // Nothing that waits has changed, so the window that `a-]` is
+            // to give back is the one it was.
             if let Some(out) = self.hoists.last_mut() {
                 out.top = top;
             }
-            before = start;
         }
         if !self.hoists.is_empty() {
             // The window starts on a headline that shows, and has the cursor.
@@ -2390,6 +2920,7 @@ impl Editor {
             (Base::Char('k'), 'q') => return Outcome::Abandon,
             // SKPlus's writes the block to a text file.
             (Base::Char('k'), 'w') => return self.write_asks(),
+            (Base::Char('k'), '[') => return self.hoist_block(),
             (Base::Char('q'), 'r') => Command::StartOfFile,
             (Base::Char('q'), 'c') => Command::EndOfFile,
             (Base::Char('q'), 'e') => Command::StartOfWindow,
@@ -5921,19 +6452,22 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 84] = [
-            "a-left", "a-right", "a-[", "a-[", "a-]", "c-q", "f", "o", "c-l", "c-l", "c-u", "?",
-            "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k", "a-bksp",
-            "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup", "pgdn",
-            "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left", "c-right",
-            "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a",
-            "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space", "x", "esc", "f9", "f9",
-            "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d",
-            "t", "u",
+        const KEYS: [&str; 87] = [
+            "a-left", "a-right", "a-[", "a-[", "a-]", "[", "[", "l", "c-q", "f", "o", "c-l", "c-l",
+            "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k",
+            "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup",
+            "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left",
+            "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l",
+            "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space", "x", "esc", "f9",
+            "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p",
+            "c-d", "t", "u",
         ];
         let mut seed: u32 = 1988;
         // How often a key found a headline hoisted, and an undo left a hoist.
         let (mut hoisted, mut left_hoist) = (0, 0);
+        // How often a key found several parts hoisted, how often one hoist was
+        // inside another then, and how often a command was taken back.
+        let (mut parted, mut nested, mut refused) = (0, 0, 0);
         // And how often the cursor went back or forward to a place, into a
         // note's window and into a hoist among them.
         let (mut went, mut to_note, mut to_hoist) = (0, 0, 0);
@@ -5956,11 +6490,18 @@ mod tests {
                 typed.push(key);
                 let places = (ed.jumps.back.len(), ed.jumps.ahead.len());
                 // The time and date are the program's to give.
-                match ed.key(Key::parse(key).unwrap()) {
+                let several = |out: &Outside| out.parts.len() > 1;
+                if ed.hoists.iter().any(several) {
+                    parted += 1;
+                    nested += usize::from(ed.hoists.len() > 1);
+                }
+                let outcome = match ed.key(Key::parse(key).unwrap()) {
                     Outcome::Date => ed.date("20261205_1146 Sat "),
                     Outcome::DateAtEnd => ed.date_at_end("20261205_1146 Sat "),
                     outcome => outcome,
                 };
+                let taken_back = [Outcome::AcrossParts, Outcome::PartsFirst].contains(&outcome);
+                refused += usize::from(taken_back);
                 if key.starts_with("a-") && places != (ed.jumps.back.len(), ed.jumps.ahead.len()) {
                     went += 1;
                     to_note += usize::from(ed.note.is_some());
@@ -5997,6 +6538,18 @@ mod tests {
                     match seed >> 20 & 3 {
                         0 => drop(ed.make_headline("XY")),
                         _ => drop(ed.go_to_headline((seed >> 5) as usize % all)),
+                    }
+                }
+                // And the block hoisted: two headlines marked, each with
+                // those under it, some way apart.
+                if (seed >> 11) % 41 == 0 {
+                    let apart = ["down"; 3];
+                    let apart = &apart[..1 + (seed >> 18) as usize % 3];
+                    let marks = ["c-k", "l"];
+                    let hoist = ["c-k", "["];
+                    for key in marks.iter().chain(apart).chain(&marks).chain(&hoist) {
+                        typed.push(key);
+                        ed.key(Key::parse(key).unwrap());
                     }
                 }
                 if let Err(what) = sound(&ed) {
@@ -6038,6 +6591,10 @@ mod tests {
         // The hoist had its share of all this, and so had the ways back.
         assert!(hoisted > 5000 && left_hoist > 20, "{hoisted} {left_hoist}");
         assert!(
+            parted > 1000 && nested > 100 && refused > 20,
+            "{parted} {nested} {refused}"
+        );
+        assert!(
             went > 200 && to_note > 5 && to_hoist > 5,
             "{went} {to_note} {to_hoist}"
         );
@@ -6061,12 +6618,44 @@ mod tests {
                 "a text too long",
             )?;
         }
+        // Each hoist's parts are as long as what they hold, the outermost
+        // hoist's last: its own headlines for the innermost, and for each
+        // other one all that the hoist inside it holds. Of several parts each
+        // has its first headline on the top level.
+        let mut held = ed.lines.clone();
+        let mut inside: Option<&Outside> = None;
+        for out in ed.hoists.iter().rev() {
+            check(out.gaps.len() == out.parts.len() + 1, "a hoist's gaps")?;
+            let own: usize = out.parts.iter().map(|part| part.len).sum();
+            check(
+                own == held.len(),
+                "a hoist's parts are not as long as what they hold",
+            )?;
+            if out.parts.len() > 1 {
+                let first_on_top =
+                    |(start, part): (usize, &Part)| part.len == 0 || held[start].level == 0;
+                check(
+                    out.starts().zip(&out.parts).all(first_on_top),
+                    "a part's first headline is not on the top level",
+                )?;
+            }
+            if let Some(inside) = inside {
+                let known = inside.parts.iter().all(|part| part.of < out.parts.len());
+                check(known, "a part lies in no part")?;
+            }
+            held = put_around(&out.parts, out.gaps.iter().cloned(), held);
+            inside = Some(out);
+        }
+        check(
+            held.len() == whole.len(),
+            "the hoists do not hold the outline",
+        )?;
         // A place to go back or forward to is on a headline, and so is each
         // headline that was hoisted there.
         for stop in ed.jumps.back.iter().chain(&ed.jumps.ahead) {
             let on = |&i: &usize| i < whole.len();
             check(
-                on(&stop.head) && stop.hoisted.iter().all(on),
+                on(&stop.head) && stop.hoisted.iter().flatten().all(on),
                 "a place to go back to is on no headline",
             )?;
         }
@@ -6354,7 +6943,7 @@ mod tests {
             }
         }
         let seconds: Vec<String> = ('a'..='z')
-            .chain("0123456789-=".chars())
+            .chain("0123456789-=[]".chars())
             .map(String::from)
             .collect();
         let size = |ed: &Editor| -> usize {
@@ -6752,6 +7341,282 @@ mod tests {
         sound(&ed).unwrap();
     }
 
+    /// The same outline with `a1` marked and `b2` with `deep` under it, and
+    /// the block hoisted: two parts, with the cursor on `b2`.
+    fn parts_hoisted() -> Editor {
+        let mut ed = to_hoist();
+        keys(&mut ed, "up up up up up up c-k l down down down down c-k l");
+        assert_eq!(keys(&mut ed, "c-k ["), [Outcome::Prefix, Outcome::Done]);
+        assert_eq!(
+            (in_sight(&ed), ed.cur),
+            (vec!["a1".to_string(), "b2".into(), ".deep".into()], 1)
+        );
+        ed
+    }
+
+    /// `c-k [` hoists the marked block, which SKPlus does not have: each of
+    /// its headlines that is under no other one of it is in sight with all
+    /// that is under it, on the top level, and nothing else. The outline is
+    /// what it was, and so is the file. `a-]` leaves. The cursor stays on its
+    /// headline, or goes to the first in sight if that one is in no part.
+    #[test]
+    fn c_k_bracket_hoists_the_block() {
+        // Not without a block, and not one that is all there is.
+        let mut ed = to_hoist();
+        assert_eq!(keys(&mut ed, "c-k ["), [Outcome::Prefix, Outcome::NoBlock]);
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:A enter text:B c-k l up c-k l");
+        assert_eq!(
+            keys(&mut ed, "c-k ["),
+            [Outcome::Prefix, Outcome::BlockIsAll]
+        );
+        assert!(ed.hoists.is_empty());
+
+        let whole = shape(&to_hoist());
+        let mut ed = parts_hoisted();
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(shape(&ed), whole);
+        // The file has the whole outline, and the cursor's headline.
+        let file = Editor::from_otl(&ed.to_otl()).unwrap();
+        assert_eq!((shape(&file), file.previous), (whole.clone(), Some(5)));
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::Done]);
+        assert_eq!((in_sight(&ed), ed.cur, ed.hoists.len()), (whole, 5, 0));
+
+        // What is under a marked headline is in sight with it, marked or
+        // not: `f7` and `f8` on B mark B alone. One headline is a hoist as
+        // `a-[` makes it.
+        let mut ed = to_hoist();
+        keys(&mut ed, "up up up up f7 f8 c-k [");
+        assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep"]);
+        assert!(matches!(ed.hoisted(), Some(Hoisted::Headline(h)) if h.text == b"B"));
+
+        // The cursor's headline is in no part: C, the outline's last.
+        let mut ed = to_hoist();
+        keys(&mut ed, "up up up up up up c-k l down down down down c-k l");
+        keys(&mut ed, "down down c-k [");
+        assert_eq!((in_sight(&ed)[0].as_str(), ed.cur), ("a1", 0));
+        // A search looks in the parts alone: "C" is in none of them.
+        assert_eq!(
+            keys(&mut ed, "c-q f text:b enter").last(),
+            Some(&Outcome::Done)
+        );
+        assert_eq!(ed.cur, 1);
+        keys(&mut ed, "c-q f text:C enter");
+        assert_eq!(ed.cur, 1);
+        assert_eq!(ed.notice, Some(Notice::Cannot("Search string not found")));
+
+        // The window is where it was when `a-]` leaves.
+        let mut ed = to_hoist();
+        ed.set_size(4, 40);
+        keys(&mut ed, "up up up up up up c-k l down down down down c-k l");
+        let window = (ed.top, ed.cur);
+        keys(&mut ed, "c-k [");
+        assert_eq!((ed.top, ed.cur), (0, 1));
+        keys(&mut ed, "a-]");
+        assert_eq!((ed.top, ed.cur), window);
+    }
+
+    /// What is changed in a hoisted part is changed in the outline, at that
+    /// part's place: a text, a headline made, deleted, promoted or moved.
+    #[test]
+    fn a_change_in_a_part_is_the_outline_s() {
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "end text:X");
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".a2", "B", ".b1", ".b2X", "..deep", "C"]
+        );
+
+        // A headline made behind a part's last is that part's.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "up end enter text:n");
+        assert_eq!(in_sight(&ed), ["a1", "n", "b2", ".deep"]);
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".n", ".a2", "B", ".b1", ".b2", "..deep", "C"]
+        );
+        // And one made before a part's first, from that part, is its first.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "home enter text:n");
+        assert_eq!(in_sight(&ed), ["a1", "", "nb2", ".deep"]);
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".a2", "B", ".b1", ".", ".nb2", "..deep", "C"]
+        );
+
+        // A part's first headline deleted: what was under it is the part.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "c-y");
+        assert_eq!(in_sight(&ed), ["a1", "deep"]);
+        assert_eq!(shape(&ed), ["A", ".a1", ".a2", "B", ".b1", ".deep", "C"]);
+        // A part's only headline deleted: the part has none. Taken back, the
+        // headline is that part's again, and put back it is gone again.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "up c-y");
+        assert_eq!(in_sight(&ed), ["b2", ".deep"]);
+        assert_eq!(shape(&ed), ["A", ".a2", "B", ".b1", ".b2", "..deep", "C"]);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(1)));
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep"]);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::Done]);
+        assert_eq!(
+            (in_sight(&ed), ed.hoists.len()),
+            (vec!["b2".to_string(), ".deep".into()], 1)
+        );
+
+        // Promoted, a headline is beside its part's first, and moves above it.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "down c-left");
+        assert_eq!(in_sight(&ed), ["a1", "b2", "deep"]);
+        keys(&mut ed, "c-up");
+        assert_eq!(in_sight(&ed), ["a1", "deep", "b2"]);
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".a2", "B", ".b1", ".deep", ".b2", "C"]
+        );
+
+        // A block of one part is copied into another: `a1` alone the block,
+        // and copied to after `deep`.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "c-k h up c-k l down down c-k c");
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep", ".a1"]);
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "..a1", "C"]
+        );
+
+        // The time and date at the outline's end are behind the last part,
+        // wherever the cursor is.
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "up");
+        ed.date_at_end("20261207_1200 Mon ");
+        assert_eq!(
+            shape(&ed),
+            [
+                "A",
+                ".a1",
+                ".a2",
+                "B",
+                ".b1",
+                ".b2",
+                "..deep",
+                ".20261207_1200 Mon",
+                "C"
+            ]
+        );
+    }
+
+    /// A command that would reach from one hoisted part into another is taken
+    /// back, and so is one that takes a part's first headline off the top
+    /// level: nothing has changed, the cursor is where it was, and the undo
+    /// has nothing of it.
+    #[test]
+    fn what_would_cross_from_part_to_part_is_taken_back() {
+        let whole = shape(&to_hoist());
+        for (moves, command, why) in [
+            // `b2` with what is under it above `a1`, and `a1` below them.
+            ("", "c-up", Outcome::AcrossParts),
+            ("up", "c-down", Outcome::AcrossParts),
+            // `b2` under `a1`.
+            ("", "c-right", Outcome::PartsFirst),
+            // `b2` joined to `a1`, from either of the two.
+            ("home", "bksp", Outcome::AcrossParts),
+            ("up end", "c-t", Outcome::AcrossParts),
+            // `a1` alone the block, and transferred to after `deep`.
+            ("c-k h up c-k l down down", "c-k v", Outcome::AcrossParts),
+            // The block deleted: all the parts at once.
+            ("", "c-k y", Outcome::AcrossParts),
+        ] {
+            let mut ed = parts_hoisted();
+            keys(&mut ed, moves);
+            let changes = ed.history.count();
+            let before = (in_sight(&ed), ed.cur, ed.col, ed.top, ed.changed);
+            assert_eq!(keys(&mut ed, command).last(), Some(&why), "{command}");
+            let after = (in_sight(&ed), ed.cur, ed.col, ed.top, ed.changed);
+            assert_eq!(after, before, "{command}");
+            assert_eq!(shape(&ed), whole, "{command}");
+            assert_eq!(ed.history.count(), changes, "{command}");
+        }
+        // A headline that was promoted beside its part's first goes above
+        // it, and no further.
+        let mut ed = parts_hoisted();
+        assert_eq!(
+            keys(&mut ed, "down c-left c-up c-up"),
+            [
+                Outcome::Done,
+                Outcome::Done,
+                Outcome::Done,
+                Outcome::AcrossParts
+            ]
+        );
+        assert_eq!(in_sight(&ed), ["a1", "deep", "b2"]);
+    }
+
+    /// Two headlines alike, one at the end of a part and one at the start of
+    /// the next: the one the cursor is on is the one that goes.
+    #[test]
+    fn of_two_headlines_alike_the_cursor_s_goes() {
+        let alike = || {
+            let mut ed = Editor::new();
+            keys(&mut ed, "text:P a-enter text:x enter c-left text:Q");
+            keys(&mut ed, "a-enter text:x enter c-left text:R");
+            assert_eq!(shape(&ed), ["P", ".x", "Q", ".x", "R"]);
+            keys(&mut ed, "c-k l up c-k l up up c-k l c-k [");
+            assert_eq!(
+                (in_sight(&ed), ed.cur),
+                (vec!["x".to_string(), "x".into(), "R".into()], 0)
+            );
+            ed
+        };
+        let mut ed = alike();
+        keys(&mut ed, "c-y");
+        assert_eq!(shape(&ed), ["P", "Q", ".x", "R"]);
+        let mut ed = alike();
+        keys(&mut ed, "down c-y");
+        assert_eq!(shape(&ed), ["P", ".x", "Q", "R"]);
+    }
+
+    /// A headline of a part is hoisted further by `a-[`, and what is made
+    /// there is in its part when `a-]` leaves. A change from before the block
+    /// was hoisted is taken back in the whole outline. A WikiWord's way to a
+    /// headline outside the parts leaves them, and `a-left` comes back into
+    /// them.
+    #[test]
+    fn a_hoist_in_a_part_and_the_ways_out_of_the_parts() {
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "down a-[ end enter text:n");
+        assert_eq!(
+            (in_sight(&ed), ed.hoists.len()),
+            (vec!["deep".to_string(), "n".into()], 2)
+        );
+        keys(&mut ed, "a-]");
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep", ".n"]);
+        assert_eq!(
+            shape(&ed),
+            ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "..n", "C"]
+        );
+        keys(&mut ed, "a-]");
+        assert_eq!((ed.hoists.len(), ed.cur), (0, 7));
+
+        // `a2`, which is in no part, was changed before.
+        let mut ed = to_hoist();
+        keys(&mut ed, "up up up up up end text:Z up c-k l");
+        keys(&mut ed, "down down down down c-k l c-k [");
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep"]);
+        assert_eq!(shape(&ed)[2], ".a2Z");
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!((shape(&ed), ed.hoists.len()), (shape(&to_hoist()), 0));
+
+        let mut ed = parts_hoisted();
+        keys(&mut ed, "down");
+        assert!(ed.go_to_headline(7));
+        assert_eq!((ed.cur, ed.hoists.len()), (7, 0));
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep"]);
+        assert_eq!((ed.cur, ed.hoisted()), (2, Some(Hoisted::Parts(2))));
+    }
+
     /// `c-k w` writes a part of the outline to a file of its own, which
     /// SKPlus does not do (its *Block Write to File* writes a text file): the
     /// key asks for the file's name, and `portion_otl` gives what is to be
@@ -7129,7 +7994,11 @@ mod tests {
         keys(&mut ed, "up up up up");
         assert_eq!(keys(&mut ed, "a-["), [Outcome::Done]);
         assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep"]);
-        assert_eq!(ed.hoisted().map(|h| &h.text[..]), Some(&b"B"[..]));
+        let hoisted = |ed: &Editor| match ed.hoisted() {
+            Some(Hoisted::Headline(h)) => Some(h.text.clone()),
+            _ => None,
+        };
+        assert_eq!(hoisted(&ed), Some(b"B".to_vec()));
         assert_eq!((ed.cur, ed.top), (0, 0));
         // Nothing has changed: the outline is what it was, and so is the file
         // that a save writes, with the cursor's bit on the hoisted headline.
@@ -7281,6 +8150,34 @@ mod tests {
         assert!(ed.bring_back(row(b"b1")).is_some());
         assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep"]);
         assert_eq!((ed.cur, ed.hoisted().is_some()), (1, true));
+        sound(&ed).unwrap();
+
+        assert!(ed.bring_back(row(b"a2")).is_some());
+        assert!(ed.hoisted().is_none());
+        assert_eq!((shape(&ed), ed.cur), (shape(&to_hoist()), 2));
+        sound(&ed).unwrap();
+    }
+
+    /// So it is with a hoisted block: what comes back under a headline of
+    /// one of its parts is in that part, and what comes back beside a part
+    /// leaves the parts.
+    #[test]
+    fn a_headline_is_brought_back_into_a_part_or_outside_the_parts() {
+        use crate::lost::taken_away;
+        let mut ed = to_hoist();
+        let old = ed.headlines().to_vec();
+        // deep goes, and a2.
+        keys(&mut ed, "up c-y c-pgup down down c-y");
+        assert_eq!(shape(&ed), ["A", ".a1", "B", ".b1", ".b2", "C"]);
+        let lost = taken_away(&old, &ed.headlines(), "then");
+        let row = |text: &[u8]| lost.iter().find(|row| row.lines[0].text == text).unwrap();
+        // a1 and b2, each a part.
+        keys(&mut ed, "c-pgup down c-k l down down down c-k l c-k [");
+        assert_eq!(in_sight(&ed), ["a1", "b2"]);
+
+        assert!(ed.bring_back(row(b"deep")).is_some());
+        assert_eq!(in_sight(&ed), ["a1", "b2", ".deep"]);
+        assert_eq!((ed.cur, ed.hoisted()), (2, Some(Hoisted::Parts(2))));
         sound(&ed).unwrap();
 
         assert!(ed.bring_back(row(b"a2")).is_some());

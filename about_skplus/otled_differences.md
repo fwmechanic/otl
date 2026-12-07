@@ -23,6 +23,7 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
 | `as-bksp` | put back the change that `a-bksp` took back last |
 | `a-[` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
+| `c-k [` | hoist the marked block: its headlines, each with those under it, are all that shows ("Hoisting") |
 | `a-]` | leave the hoist |
 | `a-left` | go back to where `a-u` left for a WikiWord's headline ("WikiWords") |
 | `a-right` | go forward again, to where `a-left` came from |
@@ -114,8 +115,9 @@ neither. Its `c-k w` writes an .OTL file.
   headlines that are under no other one of it are the new outline's top
   level.
 - With no block showing, it writes the outline as it is in sight. While a
-  headline is hoisted that is the hoisted headline and those under it;
-  otherwise it is the whole outline, a copy under another name.
+  headline is hoisted that is the hoisted headline and those under it, and
+  while a block is hoisted its parts, one after another; otherwise it is
+  the whole outline, a copy under another name.
 - It asks for the file's name on the status line, and says there which of
   the three it is about to write. `esc`, or `enter` without a name, writes
   nothing.
@@ -319,6 +321,46 @@ are the ones that GrandView 2.0 had for it:
   open or closed, marked or not.
 - Hoisting is no change: the dot does not come on for it, and `a-bksp` has
   nothing to take back of it.
+
+### The hoisted block
+
+`c-k [` hoists the marked block: headlines from anywhere in the outline
+show together, and nothing else. Other outliners gather such headlines
+under one headline, which moves them; here they stay where they are, and
+the window shows the outline's own headlines, not copies.
+
+- Each headline of the block that is under no other one of it is a part:
+  it stands on the top level with all that is under it, marked or not, and
+  the parts follow one another in the outline's order. The cursor stays on
+  its headline if that is in a part, and else goes to the first part. The
+  status line says "the block: 3 parts" behind the `▲`.
+- All of the above holds for it: every command has what is in sight for the
+  whole outline, a search looks there alone, `a-]` leaves and gives the
+  window back, `a-[` hoists a headline of a part further, a save writes the
+  whole outline, and nothing of it is in the file.
+- A change is made in the outline, at the place of the part it is made in:
+  text and notes, and inside one part the structure too (a headline made,
+  cut, joined, deleted, promoted, demoted or moved, a block copied into a
+  part or transferred inside one).
+- A headline that is made behind a part's last, or before its first, from
+  that part, is that part's, and is beside it in the outline. A part whose
+  headlines are all deleted stays an empty place between the others until
+  `a-]`; a change taken back brings its headlines back into it.
+- What would reach from one part into another is taken back at once, and
+  the status line says "That would cross from one part to another": a
+  headline moved up or down past its part's edge, a headline joined to the
+  next part's first or the previous part's last, a block transferred from
+  one part into another, a block deleted that is in several parts. So is what would take a part's first headline off the top
+  level (demoting it under the part before): "A part's first headline
+  stays on the top level". The outline, the cursor and the dot are as they
+  were, and there is nothing for `a-bksp` to take back.
+- `c-k [` with no block showing says "No block shows", and with a block
+  that is all there is in sight "Nothing is outside the block". A block of
+  one headline is hoisted as `a-[` hoists that headline.
+- `a-bksp`, `as-bksp` and `a-h` are as in a hoist: what they change inside
+  one part stays in sight, and what they change elsewhere leaves the parts.
+- `a-left` comes back into the parts from a WikiWord's headline outside
+  them, as far as each part's first headline is still there and shows.
 
 ## Moving
 

@@ -7,8 +7,8 @@ use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
-    cp437_byte, screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Portion, Prompt,
-    MARK_CLOSED, MARK_NOTE,
+    cp437_byte, screen_char, Back, Editor, Headline, Hoisted, NotPasted, Outcome, Pasted, Portion,
+    Prompt, MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
 use otl::url::{self, is_url};
@@ -1132,6 +1132,10 @@ impl App {
             Outcome::NothingToRedo => self.refuse("Nothing to put back"),
             Outcome::NothingToHoist => self.refuse("Nothing is outside this headline"),
             Outcome::NotHoisted => self.refuse("No headline is hoisted"),
+            Outcome::NoBlock => self.refuse("No block shows"),
+            Outcome::BlockIsAll => self.refuse("Nothing is outside the block"),
+            Outcome::AcrossParts => self.refuse("That would cross from one part to another"),
+            Outcome::PartsFirst => self.refuse("A part's first headline stays on the top level"),
             Outcome::NoPlaceBack => self.refuse("No place to go back to"),
             Outcome::NoPlaceAhead => self.refuse("No place to go forward to"),
             Outcome::Full => self.refuse("A headline holds 254 characters"),
@@ -1737,11 +1741,19 @@ impl App {
         let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
         let file = name.iter().rev().take_while(|&&c| c != '/').count();
         // A hoisted headline is named after the file, its start at least, if
-        // the window has room for both.
+        // the window has room for both; the hoisted block by the number of
+        // its parts.
         let hoisted = self.ed.hoisted().filter(|_| headline.is_none() && !listed);
-        let hoisted = hoisted.map(|h| {
-            let text = h.text.iter().map(|&b| screen_char(b)).take(HOIST_CHARS);
-            let shown: String = [MARK_HOIST, ' '].into_iter().chain(text).collect();
+        let hoisted = hoisted.map(|hoisted| {
+            let text: String = match hoisted {
+                Hoisted::Headline(h) => {
+                    let text = h.text.iter().map(|&b| screen_char(b));
+                    text.take(HOIST_CHARS).collect()
+                }
+                Hoisted::Parts(1) => "the block: 1 part".to_string(),
+                Hoisted::Parts(parts) => format!("the block: {parts} parts"),
+            };
+            let shown: String = [MARK_HOIST, ' '].into_iter().chain(text.chars()).collect();
             shown.trim_end().to_string()
         });
         let mut room = room;
@@ -2136,8 +2148,8 @@ mod tests {
             "                                                     File",
             "Hoist                                                  F2, c-k d      Save Outline to File",
             "  a-[            Hoist Headline: work in it alone      a-h            Bring back what a save took away",
-            "  a-]            Leave the hoist                       esc            Leave, saving a changed outline",
-            "                                                       c-k q          Leave without saving",
+            "  c-k [          Hoist the block's headlines           esc            Leave, saving a changed outline",
+            "  a-]            Leave the hoist                       c-k q          Leave without saving",
             "                                                       F1             This list of keys",
         ]);
         // Every command is there, under its keys.
@@ -4144,6 +4156,61 @@ mod tests {
                 "         D deepest"
             ]
         );
+    }
+
+    /// `c-k [` hoists the marked block: its headlines show alone, each with
+    /// those under it, and the status line says how many parts they are. A
+    /// command that would cross from one part to another is refused with its
+    /// reason, and a save writes the whole outline.
+    #[test]
+    fn the_hoisted_block_shows_its_parts_and_counts_them() {
+        let (mut app, scratch) = app("hoist-block");
+        keys(&mut app, "c-k [");
+        assert_eq!(app.message, "No block shows");
+        assert!(app.refused);
+        // "C deep" with what is under it, and the outline's last headline.
+        keys(&mut app, "down down c-k l c-pgdn c-k l c-k [");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[1..5],
+            ["   C deep", "     D deepest", "  ▌F open leaf", ""]
+        );
+        // The last part does not go above the first, nor under it.
+        keys(&mut app, "c-up");
+        assert_eq!(app.message, "That would cross from one part to another");
+        assert!(app.refused);
+        keys(&mut app, "c-right");
+        assert_eq!(
+            app.message,
+            "A part's first headline stays on the top level"
+        );
+        assert!(app.refused);
+        assert_eq!(draw(&mut app, 60, 12).rows[1..5], rows[1..5]);
+
+        // What is typed here is typed in the outline, which a save writes
+        // whole.
+        keys(&mut app, "x f2");
+        let saved = Editor::from_otl(&fs::read(&scratch.path).unwrap()).unwrap();
+        assert_eq!(saved.headlines().len(), 7);
+        assert_eq!(saved.headlines()[6].text, b"F open leafx");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═ Saved ═"),
+            "{}",
+            rows[0]
+        );
+
+        // Left, the outline is whole.
+        keys(&mut app, "a-]");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
+        assert_eq!(rows[1..4], ["   A top", "     B mid", "       C deep"]);
+        assert_eq!(rows[7], "  ▌F open leafx");
     }
 
     #[test]
