@@ -154,6 +154,27 @@ pub fn urls_in_note(note: &[u8]) -> Vec<Url> {
     urls(&lines)
 }
 
+/// The addresses in a text that is yet to go into a note (what `SCHEMES`
+/// start, not the local paths): where each is, from what it starts with to
+/// the next space or the text's end. A character there that the file cannot
+/// hold must not become another one, or the address leads elsewhere.
+pub fn addresses(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match scheme_at(bytes, at) {
+            Some(_) => {
+                let end = word_end(bytes, at);
+                found.push(at..end);
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    found
+}
+
 /// Whether a text is one URL and nothing else: a pasted one, or one that is
 /// to be opened.
 pub fn is_url(text: &str) -> bool {
@@ -296,6 +317,20 @@ mod tests {
         assert_eq!(path("file://server/share/x"), None);
         assert_eq!(path("https://a.example/x"), None);
         assert_eq!(path("file://"), None);
+    }
+
+    /// The addresses of a text to paste: each from its start to the next
+    /// space, whatever characters it has. A local path is none.
+    #[test]
+    fn the_addresses_in_a_text_to_paste() {
+        let text = "see https://ex.org/\u{160}koda\u{2026} and\n(file:///a/5\u{20ac}) /p/\u{20ac} xhttp://no";
+        let found: Vec<&str> = addresses(text).into_iter().map(|at| &text[at]).collect();
+        assert_eq!(
+            found,
+            ["https://ex.org/\u{160}koda\u{2026}", "file:///a/5\u{20ac})"]
+        );
+        assert!(addresses("no address, /a/path only").is_empty());
+        assert_eq!(addresses("HTTP://X"), [0..8]);
     }
 
     #[test]

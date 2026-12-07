@@ -496,11 +496,34 @@ taken the same way, and `c-c` hands the terminal a text for the clipboard.
   its spaces, as typed text is, and a word is never cut: a web address stays
   whole. The lines of a paste are not joined into paragraphs, and each keeps
   the spaces it starts with.
-- A paste is taken whole or not at all. If a character is not in code page
-  437, a word is longer than a line of a note can be, or the note would get
-  too long, nothing is pasted and the status line says why. Characters are
-  taken as typed ones are (see "A headline's text"), and a tab becomes spaces
-  up to the next tab stop, eight columns apart.
+- A paste is taken whole or not at all. If a word is longer than a line of a
+  note can be, or the note would get too long, nothing is pasted and the
+  status line says why. Characters are taken as typed ones are (see "A
+  headline's text"), and a tab becomes spaces up to the next tab stop, eight
+  columns apart.
+- A pasted character that is not in code page 437 goes in in its plain form:
+  `"` for a quote of any other kind, `-` for a dash, `...` for the ellipsis,
+  `EUR` for the euro sign, `s` for `š`; a space without width goes. One that
+  has no plain form becomes `?`. The forms are those of `iconv`, the C
+  library's tool, which otled asks (`iconv -t ASCII//TRANSLIT`), so which
+  characters have one goes by the locale that otled was started in. What
+  code page 437 has is kept as it is (`é`, `°`, `½`, `→`). Without `iconv` a
+  paste with such a character is not taken, and the status line names the
+  character. A typed character is not made plain: it is refused, as before.
+- otled has a few plain forms itself, where `iconv` has none or another:
+  `"` for the low quote `„` (`iconv`: `,,`) and for the mark of inches `″`,
+  `'` for `‚` and for the mark of feet `′`, nothing for the soft hyphen
+  (`iconv`: `-`) and for the marks that join letters or part them, and a
+  space for the space that does not break, which code page 437 has (its
+  255) and a paste kept until now.
+- The status line says how many characters of a paste were made plain and
+  how many became `?`. It says nothing of a quote, a dash, a space or an
+  ellipsis that became the plain one, nor of a character without width that
+  went.
+- In a web address or a `file://` address a pasted character that is not in
+  code page 437 is written as the address itself has it (`%C5%A0` for `Š`),
+  since with another character in its place the address would lead
+  elsewhere. A local path has no such form, and is made plain as any text.
 - While a question is open, or the list of keys or of URLs is up, a paste
   does nothing, and `c-v` does not read the clipboard.
 - For `c-v` otled reads the clipboard itself, with the desktop's tool for

@@ -7,7 +7,8 @@ use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
-    screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Prompt, MARK_CLOSED, MARK_NOTE,
+    cp437_byte, screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Prompt,
+    MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
 use otl::url::{self, is_url};
@@ -18,7 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -200,6 +201,86 @@ fn xdg_open(url: &str) -> io::Result<()> {
 /// What reads the host's clipboard for `c-v`: its text, or why there is none
 /// to paste, for the status line.
 type Clipboard = Box<dyn FnMut() -> Result<String, String>>;
+
+/// What knows the plain forms of characters that an .OTL file cannot hold,
+/// for a paste: for each character asked about its form in plain ASCII, `?`
+/// if it knows none. Nothing at all if it cannot be asked.
+type Plainer = Box<dyn FnMut(&[char]) -> Option<Vec<String>>>;
+
+/// How many characters of a paste were given a plain form that the status
+/// line is to tell of (`made`: not the quotes, dashes and spaces, `QUIET`),
+/// and how many had none and are `?` (`lost`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Plain {
+    made: usize,
+    lost: usize,
+}
+
+/// The plain form that otled itself has for a pasted character, ahead of
+/// `iconv`, which has none for these or another: `,,` for the low quote, `?`
+/// for the marks of feet and inches, `-` for the hyphen that shows only
+/// where a line breaks. And a space that does not break is a space.
+fn own_plain(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\u{201e}' | '\u{2033}' | '\u{2036}' | '\u{275d}' | '\u{275e}' | '\u{301d}'
+        | '\u{301e}' | '\u{301f}' | '\u{2dd}' | '\u{2ba}' | '\u{2ee}' => "\"",
+        '\u{201a}' | '\u{2032}' | '\u{2035}' | '\u{275b}' | '\u{275c}' | '\u{2b9}' | '\u{2bb}' => {
+            "'"
+        }
+        '\u{fe58}' | '\u{2043}' => "-",
+        // The soft hyphen, and the marks that join letters or part them.
+        '\u{ad}' | '\u{200c}' | '\u{200d}' => "",
+        '\u{a0}' | '\u{2007}' => " ",
+        _ => return None,
+    })
+}
+
+/// The plain forms that the status line says nothing of: a quote, a dash, a
+/// space or an ellipsis is what it was, to the reader.
+const QUIET: [&str; 6] = ["\"", "'", "-", " ", "", "..."];
+
+/// How long `iconv` has to answer.
+const PLAIN_WAIT: Duration = Duration::from_secs(2);
+
+/// The plain forms of characters, from `iconv`, the C library's own tool,
+/// which every Linux has. It is asked to write the characters in ASCII as
+/// well as it can (`//TRANSLIT`), one to a line: it answers `"` for each kind
+/// of double quote, `EUR` for the euro sign, nothing for a space without
+/// width, and `?` where it knows no plain form. Which forms it knows goes by
+/// the locale that otled was started in. Nothing if it is not there, gives
+/// no answer in time, or answers with other than one line for each.
+fn iconv_plain(chars: &[char]) -> Option<Vec<String>> {
+    let mut child = Command::new("iconv")
+        .args(["-f", "UTF-8", "-t", "ASCII//TRANSLIT"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let (mut ask, mut out) = (child.stdin.take()?, child.stdout.take()?);
+    let asked: String = chars.iter().flat_map(|&c| [c, '\n']).collect();
+    // Writing ends with the pipe closed, which is what iconv waits for.
+    std::thread::spawn(move || ask.write_all(asked.as_bytes()));
+    let (done, read) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let all = out.read_to_end(&mut text).is_ok();
+        let _ = done.send((all, text));
+    });
+    let answer = read.recv_timeout(PLAIN_WAIT);
+    if answer.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let (true, text) = answer.ok()? else {
+        return None;
+    };
+    let text = String::from_utf8(text).ok()?;
+    let mut forms: Vec<String> = text.split('\n').map(str::to_string).collect();
+    // A line for each, and nothing behind the last line's end.
+    let rest = forms.pop()?;
+    (rest.is_empty() && forms.len() == chars.len()).then_some(forms)
+}
 
 /// The time and date as `c-d` types them: `20261205_1146 Sat `, with a space
 /// behind for what is typed next. That is what k_edit's `dttag` types; SKPlus
@@ -588,6 +669,10 @@ pub struct App {
     home: String,
     /// What reads the host's clipboard: the desktop, through wl-paste.
     clipboard: Clipboard,
+    /// What knows the plain forms of characters: iconv.
+    plainer: Plainer,
+    /// What the latest paste had made plain, for the status line to say.
+    made_plain: Plain,
     /// The clock for the time and date that `c-d` types; the tests set it.
     now: fn() -> SystemTime,
     leaving: bool,
@@ -650,6 +735,12 @@ impl App {
             clipboard: Box::new(wl_paste),
             #[cfg(test)]
             clipboard: Box::new(|| panic!("a test would have read the clipboard")),
+            // Nor does a test run iconv, but for the one that is about it.
+            #[cfg(not(test))]
+            plainer: Box::new(iconv_plain),
+            #[cfg(test)]
+            plainer: Box::new(|_| None),
+            made_plain: Plain::default(),
             now: SystemTime::now,
             leaving: false,
         }
@@ -695,6 +786,9 @@ impl App {
             return;
         }
         self.message.clear();
+        let (text, plain) = self.plain(text);
+        let text = &text[..];
+        self.made_plain = plain;
         let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
         if on_headline && self.ed.prompt().is_none() && is_url(text.trim()) {
             self.pasted_url = Some(text.trim().to_string());
@@ -703,6 +797,68 @@ impl App {
         }
         let pasted = self.ed.paste(text);
         self.say_pasted(pasted, None);
+    }
+
+    /// A text to paste, with each character that an .OTL file cannot hold in
+    /// its plain form: `"` for a quote of another kind, `EUR` for the euro
+    /// sign, and `?` for one that has no plain form. otled has a few forms
+    /// itself (`own_plain`) and `plainer` knows the others; a character it
+    /// gives no usable form for stays, and the paste is refused for it as
+    /// before. In a web or file address such a character is written as the
+    /// address itself would have it, `%C5%A0` for `Š`, since another
+    /// character there would be another address. SKPlus has no paste at all.
+    fn plain(&mut self, text: &str) -> (String, Plain) {
+        // A tab and the ends of lines are the editor's to deal with.
+        let odd = |c: char| {
+            !matches!(c, '\t' | '\r' | '\n') && (own_plain(c).is_some() || cp437_byte(c).is_none())
+        };
+        let addresses = url::addresses(text);
+        let in_address = |at: usize| addresses.iter().any(|address| address.contains(&at));
+        let mut chars: Vec<char> = text
+            .char_indices()
+            .filter(|&(at, c)| odd(c) && own_plain(c).is_none() && !in_address(at))
+            .map(|(_, c)| c)
+            .collect();
+        chars.sort_unstable();
+        chars.dedup();
+        let forms = match chars.is_empty() {
+            true => Vec::new(),
+            false => (self.plainer)(&chars)
+                .filter(|forms| forms.len() == chars.len())
+                .unwrap_or_default(),
+        };
+        let (mut out, mut plain) = (String::with_capacity(text.len()), Plain::default());
+        for (at, c) in text.char_indices() {
+            if !odd(c) {
+                out.push(c);
+                continue;
+            }
+            if in_address(at) {
+                let mut bytes = [0; 4];
+                for b in c.encode_utf8(&mut bytes).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+                plain.made += 1;
+                continue;
+            }
+            let asked = || {
+                let form = chars.binary_search(&c).ok().and_then(|at| forms.get(at));
+                form.map(|form| &form[..])
+                    .filter(|form| form.chars().all(|c| cp437_byte(c).is_some()))
+            };
+            match own_plain(c).or_else(asked) {
+                Some(form) => {
+                    out.push_str(form);
+                    match form {
+                        "?" => plain.lost += 1,
+                        form if QUIET.contains(&form) => {}
+                        _ => plain.made += 1,
+                    }
+                }
+                None => out.push(c),
+            }
+        }
+        (out, plain)
     }
 
     /// What the status line asks while `asking` is open.
@@ -732,9 +888,34 @@ impl App {
         }
     }
 
-    /// What became of a paste, on the status line. `url`: it was a URL sent to
-    /// the note, and what such a one is called.
+    /// What became of a paste, on the status line, and how many of its
+    /// characters were made plain on the way. `url`: it was a URL sent to the
+    /// note, and what such a one is called.
     fn say_pasted(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
+        let plain = std::mem::take(&mut self.made_plain);
+        let went_in = !matches!(pasted, Ok(Pasted::Nothing) | Err(_));
+        self.say_what_became(pasted, url);
+        // And what of it is not as it came.
+        let count = |n: usize| match n {
+            1 => "1 character".to_string(),
+            n => format!("{n} characters"),
+        };
+        let changed = match (plain.made, plain.lost) {
+            _ if !went_in => return,
+            (0, 0) => return,
+            (made, 0) => format!("{} made plain", count(made)),
+            (0, lost) => format!("{} became ?", count(lost)),
+            (made, lost) => format!("{} made plain, {lost} became ?", count(made)),
+        };
+        match self.message.is_empty() {
+            true => self.say(changed),
+            false => self.message = format!("{}; {changed}", self.message),
+        }
+    }
+
+    /// Where a paste went when the outline does not show it, or why nothing
+    /// of it was taken.
+    fn say_what_became(&mut self, pasted: Result<Pasted, NotPasted>, url: Option<&str>) {
         let lines = |n: usize| {
             if n == 1 {
                 "1 line".to_string()
@@ -2334,6 +2515,120 @@ mod tests {
         }
         assert_eq!(app.message, "A line of a note holds 248 characters");
         assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
+    }
+
+    /// A paste has its characters that an .OTL file cannot hold made plain,
+    /// as far as the tool that is asked knows their plain forms, and the
+    /// status line says how many. One without a plain form becomes `?`.
+    /// Without the tool, or without a usable form, the paste is refused for
+    /// the character, as it was before.
+    #[test]
+    fn a_paste_makes_plain_what_the_file_cannot_hold() {
+        let (mut app, _scratch) = app("paste-plain");
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        app.plainer = Box::new(move |chars| {
+            seen.borrow_mut().push(chars.to_vec());
+            let form = |c: &char| match c {
+                '\u{20ac}' => "EUR",
+                '\u{2022}' => "o",
+                '\u{2010}' => "-",
+                '\u{2026}' => "...",
+                '\u{200b}' => "",
+                '\u{2028}' => "\u{1b}",
+                _ => "?",
+            };
+            Some(chars.iter().map(|c| form(c).to_string()).collect())
+        });
+        // The curly quotes and the long dash are the editor's own to make
+        // plain, and what code page 437 has is kept: the tool is asked about
+        // the others, each once.
+        app.paste("\u{201c}x\u{201d} \u{2014} 5\u{20ac} \u{2022} \u{20ac} \u{e9} \u{1f600} ");
+        assert_eq!(*asked.borrow(), [vec!['\u{2022}', '\u{20ac}', '\u{1f600}']]);
+        let text: String = app.ed.headlines()[0]
+            .text
+            .iter()
+            .map(|&b| screen_char(b))
+            .collect();
+        assert_eq!(text, "\"x\" - 5EUR o EUR \u{e9} ? A top");
+        assert_eq!(app.message, "3 characters made plain, 1 became ?");
+        assert!(!app.refused);
+
+        // A quote, a dash, a space or an ellipsis that became the plain one
+        // is not told of, nor a character without width, which goes. The
+        // low quote, the marks of feet and inches, the space that does not
+        // break and the soft hyphen are otled's own to make plain.
+        asked.borrow_mut().clear();
+        app.paste("one \u{201e}two\u{200b}\u{a0}soft\u{ad}hy 5\u{2032} 2\u{2033} \u{2010} \u{2026}\nthree");
+        assert_eq!(app.message, "Pasted 2 lines into the note");
+        assert_eq!(*asked.borrow(), [vec!['\u{200b}', '\u{2010}', '\u{2026}']]);
+        let note = app.ed.headlines()[0].note.clone().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&note),
+            "one \"two softhy 5' 2\" - ...\r\nthree"
+        );
+        // Behind what the paste says of itself.
+        app.paste("a\u{1f600}b\nc");
+        assert_eq!(
+            app.message,
+            "Pasted 2 lines into the note; 1 character became ?"
+        );
+
+        // Nothing to make plain: the tool is not asked, and nothing is said.
+        asked.borrow_mut().clear();
+        app.paste("plain \u{e9}");
+        assert!(asked.borrow().is_empty());
+        assert_eq!(app.message, "");
+
+        // In an address a character is written as the address has it, and
+        // the tool is not asked: any other character would lead elsewhere.
+        app.paste("at https://ex.org/\u{160}koda?q=5\u{20ac} \u{2022}\nmore");
+        assert_eq!(*asked.borrow(), [vec!['\u{2022}']]);
+        assert_eq!(
+            app.message,
+            "Pasted 2 lines into the note; 3 characters made plain"
+        );
+        let note = app.ed.headlines()[0].note.clone().unwrap();
+        assert!(
+            note.ends_with(b"at https://ex.org/%C5%A0koda?q=5%E2%82%AC o\r\nmore"),
+            "{}",
+            String::from_utf8_lossy(&note)
+        );
+
+        // A form that the file cannot hold either is no form: refused, as a
+        // paste is when there is no tool to ask.
+        let before = app.ed.headlines()[0].clone();
+        app.paste("a\u{2028}b");
+        assert_eq!(
+            app.message,
+            "Not pasted: an .OTL file cannot hold the character \u{2028}"
+        );
+        assert!(app.refused);
+        app.plainer = Box::new(|_| None);
+        app.paste("5\u{20ac}");
+        assert_eq!(
+            app.message,
+            "Not pasted: an .OTL file cannot hold the character \u{20ac}"
+        );
+        assert!(app.refused && app.ed.headlines()[0] == before);
+        // An address needs no tool: pasted alone on a headline, it asks where
+        // it is to go, as any address.
+        app.paste("https://ex.org/\u{160}");
+        assert_eq!(app.pasted_url.as_deref(), Some("https://ex.org/%C5%A0"));
+        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+    }
+
+    /// The tool that is asked is `iconv`: here is what it answers for a
+    /// quote, the euro sign and a space without width, and that it says `?`
+    /// for what it has no plain form of. A machine without it has no test.
+    #[test]
+    fn iconv_knows_the_plain_forms() {
+        let asked = ['\u{ff02}', '\u{20ac}', '\u{200b}', '\u{2713}'];
+        let Some(forms) = iconv_plain(&asked) else {
+            return;
+        };
+        assert_eq!(forms, ["\"", "EUR", "", "?"]);
+        assert_eq!(iconv_plain(&[]), Some(vec![]));
     }
 
     /// A paste says what went where when the outline does not show it, and what
