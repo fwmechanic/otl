@@ -1038,7 +1038,7 @@ impl Editor {
     pub fn set_indent(&mut self, indent: usize) {
         self.indent = indent.min(8);
         if !self.lines.is_empty() {
-            self.col = self.col.max(self.text_col(self.cur));
+            self.col = self.col_on(self.cur);
         }
     }
 
@@ -3055,7 +3055,7 @@ impl Editor {
             up = self.parent(p);
         }
         self.cur = to;
-        self.col = self.col.max(self.text_col(to));
+        self.col = self.col_on(to);
         self.window_to_cursor();
     }
 
@@ -3084,7 +3084,7 @@ impl Editor {
         self.previous = self.previous.and_then(|p| to[now(p)]);
         self.changed |= self.lines != before;
         self.cur = to[at].expect("the block is there");
-        self.col = self.col.max(self.text_col(self.cur));
+        self.col = self.col_on(self.cur);
         // The window's first row is the same row of the outline as before.
         self.top = self.forward(0, top_row);
         self.window_to_cursor();
@@ -3123,7 +3123,7 @@ impl Editor {
             Some(first) => to[first..].iter().find_map(|&to| to).unwrap_or(last),
             None => to[self.cur].expect("it shows, so it was not hidden"),
         };
-        self.col = self.col.max(self.text_col(self.cur));
+        self.col = self.col_on(self.cur);
         self.changed = true;
         // The window's first row is the same row of the outline as before.
         self.top = self.forward(0, top_row);
@@ -3228,14 +3228,21 @@ impl Editor {
                 self.prompt = Some(Prompt::Replace { text, with: None });
                 Outcome::Done
             }
-            Step::Again => match self.search.again {
-                Some(true) => self.replace(),
-                Some(false) => {
-                    self.find();
-                    Outcome::Done
-                }
-                None => Outcome::Done,
-            },
+            Step::Again => {
+                let outcome = match self.search.again {
+                    Some(true) => self.replace(),
+                    Some(false) => {
+                        self.find();
+                        Outcome::Done
+                    }
+                    None => Outcome::Done,
+                };
+                // The place can be in a headline's text, anywhere in it: the
+                // window goes sideways to it as after the same key in the
+                // outline.
+                self.keep_last_column_clear();
+                outcome
+            }
             Step::Options => {
                 self.prompt = Some(Prompt::Options { row: 0 });
                 Outcome::Done
@@ -3317,7 +3324,19 @@ impl Editor {
     /// left of the start of the headline's text; it may be right of its end.
     fn go_to(&mut self, i: usize) {
         self.cur = i;
-        self.col = self.col.max(self.text_col(i));
+        self.col = self.col_on(i);
+    }
+
+    /// The cursor's column on headline `i`, kept where it is on the screen as
+    /// far as that headline lets it: not left of the start of its text, and
+    /// not right of its farthest place, the one after the 254th character. So
+    /// from the farthest place of a deeper headline the cursor comes two
+    /// columns left for each level it goes up (`col-farthest-up`,
+    /// `col-farthest-up-type`, `col-farthest-up-left`,
+    /// `col-farthest-up-left-type`).
+    fn col_on(&self, i: usize) -> usize {
+        let start = self.text_col(i);
+        self.col.clamp(start, start + MAX_TEXT_CHARS)
     }
 
     fn previous_headline(&mut self) {
@@ -6475,6 +6494,7 @@ mod tests {
         // SKPlus shows a character it has refused, where the cursor can go no further.
         ("type-limit-append", &["rows"]),
         ("char-right-260-type", &["rows"]),
+        ("col-farthest-up-type", &["rows"]),
         // SKPlus's question takes only Y or N; here esc is a No, as at otled's own.
         (
             "delete-headline-closed-other-key",
@@ -6670,6 +6690,66 @@ mod tests {
             ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "C"]
         );
         ed
+    }
+
+    /// The cursor keeps its column on the screen from headline to headline,
+    /// but is never beyond the farthest place of the one it comes to: from
+    /// the farthest place of a deeper headline it comes left, whatever key
+    /// takes it up (the recordings `col-farthest-up` and those beside it
+    /// have `up`). A character typed there is refused.
+    #[test]
+    fn the_cursor_is_never_beyond_a_headline_s_farthest_place() {
+        for (up, to) in [("up", 1), ("pgup", 0)] {
+            let mut ed = Editor::new();
+            keys(&mut ed, "text:A a-enter text:b a-enter text:c");
+            for _ in 0..300 {
+                keys(&mut ed, "right");
+            }
+            assert_eq!((ed.cur, ed.pos()), (2, MAX_TEXT_CHARS));
+            let was = ed.col;
+            keys(&mut ed, up);
+            assert_eq!((ed.cur, ed.pos()), (to, MAX_TEXT_CHARS), "{up}");
+            assert!(ed.col < was, "{up}");
+            assert_eq!(keys(&mut ed, "text:Z"), [Outcome::Full], "{up}");
+            sound(&ed).unwrap();
+        }
+        // Down again, the cursor is at the same place of the deeper headline:
+        // not left of where it was on the way up.
+        let mut ed = Editor::new();
+        keys(&mut ed, "text:A a-enter text:b");
+        for _ in 0..300 {
+            keys(&mut ed, "right");
+        }
+        keys(&mut ed, "up down");
+        assert_eq!(ed.pos(), MAX_TEXT_CHARS - (ed.text_col(1) - ed.text_col(0)));
+    }
+
+    /// A search that is repeated from inside a note's window (`c-l`) and
+    /// finds its place in a headline's text takes the outline's window
+    /// sideways to it, as the same key does in the outline.
+    #[test]
+    fn a_search_repeated_from_a_note_takes_the_window_sideways() {
+        let mut ed = Editor::new();
+        keys(
+            &mut ed,
+            "text:one space text:two space text:three space text:four",
+        );
+        keys(
+            &mut ed,
+            "space text:five space text:six enter text:zed enter text:zed",
+        );
+        ed.set_size(5, 14);
+        // The first "zed" found, which is what `c-l` then repeats.
+        keys(&mut ed, "c-pgup c-q f text:zed enter");
+        assert_eq!((ed.cur, ed.left), (1, 0));
+        // A note on the long headline, opened from the end of its text,
+        // where the window is far to the right.
+        keys(&mut ed, "up end f9 text:n");
+        assert!(ed.note.is_some() && ed.left > 0, "left {}", ed.left);
+        keys(&mut ed, "c-l");
+        assert!(ed.note.is_none());
+        assert_eq!((ed.cur, ed.pos(), ed.left), (1, 0, 0));
+        sound(&ed).unwrap();
     }
 
     /// `c-k w` writes a part of the outline to a file of its own, which

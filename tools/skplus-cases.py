@@ -586,6 +586,12 @@ RECORDED = {
     # as far right as the cursor goes
     "char-right-300-left-type": ("edit", " ".join(["down"] + ["right"] * 300 + ["left", "text:Z"])),
     "char-right-300": ("edit", " ".join(["down"] + ["right"] * 300)),
+    # From the farthest place of a headline on the second level up to one on the
+    # first, whose farthest place is two columns to the left of it.
+    "col-farthest-up": ("edit", " ".join(["down"] + ["right"] * 300 + ["up"])),
+    "col-farthest-up-type": ("edit", " ".join(["down"] + ["right"] * 300 + ["up", "text:Z"])),
+    "col-farthest-up-left-type": ("edit", " ".join(["down"] + ["right"] * 300 + ["up", "left", "left", "left", "text:Z"])),
+    "col-farthest-up-left": ("edit", " ".join(["down"] + ["right"] * 300 + ["up", "left"])),
     "char-right-260-type": ("edit", " ".join(["down"] + ["right"] * 260 + ["text:Z"])),
     # a headline wider than the window
     "wide-type-at-end": ("long", "down down end text:abc"),

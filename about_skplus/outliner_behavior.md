@@ -63,6 +63,13 @@ previous position".
   `col-end-up-4`, `col-end-up-6`, `col-end-up-6-down-6`, `col-long-to-short`,
   `col-long-to-short-twice`, `col-long-to-short-and-back`,
   `col-long-to-short-down`).
+- It is never right of the headline's farthest place either, the one after
+  the 254th character. From the farthest place of a headline on the second
+  level, `up` to one on the first puts the cursor two columns left, at that
+  headline's farthest place: a character typed there is refused, and after
+  `left` three times it is the headline's 252nd (`col-farthest-up`,
+  `col-farthest-up-type`, `col-farthest-up-left`,
+  `col-farthest-up-left-type`).
 
 ## How the window follows
 
@@ -414,7 +421,8 @@ of sight altogether (`wide-end`, `wide-right-72`).
   the loader's limit from the code).
 - A character refused at the cursor's farthest place is still drawn on the
   screen, though the headline does not have it: the "f" in
-  `type-limit-append`, the "Z" in `char-right-260-type`.
+  `type-limit-append`, the "Z" in `char-right-260-type` and in
+  `col-farthest-up-type`.
 
 ## Taking changes back
 

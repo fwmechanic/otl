@@ -180,7 +180,7 @@ SKPlus has nothing of this. It stands on the versions that the saves keep
   what is saved is what comes back.
 - A character that is refused is not shown. SKPlus draws it at the cursor's
   farthest place although the headline does not have it (`type-limit-append`,
-  `char-right-260-type`).
+  `char-right-260-type`, `col-farthest-up-type`).
 - A refused character is named on the status line, with the reason: the
   headline is full, or the character is not in code page 437, which is all an
   .OTL file can hold. The curly quotes and long dashes that a paste brings are
@@ -280,7 +280,7 @@ change:
   `undo-after-delete-word-twice`, `note-undo-typed`, `replace-undo` and the
   others) stay as the record of what SKPlus's undo does, and are not
   replayed. Six of them switch the typing mode too: with the 33 of "A
-  headline's text", 118 of the 1,209 recordings are not replayed.
+  headline's text", 118 of the 1,213 recordings are not replayed.
 
 ## Hoisting
 
