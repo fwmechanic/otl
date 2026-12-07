@@ -15,6 +15,7 @@ use crate::key::{Base, Key, KeyGroup};
 use crate::lost::Lost;
 use crate::note::{self, Note, Step, MAX_LINE_CHARS, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
 use crate::search;
+use crate::tag::{self, Clock, Filter};
 use crate::url::{self, is_url, urls_in_note};
 use crate::wiki;
 use std::borrow::Cow;
@@ -414,6 +415,13 @@ pub enum Outcome {
     /// `c-k w` on an outline without a headline.
     NothingToWrite,
     /// Not a command of this version.
+    /// `a-f`: the program is to list the filters, and give the one that is
+    /// picked to `Editor::filter`.
+    Filters,
+    /// A filter found no headline, and no view was made.
+    NothingFor(Filter),
+    /// `a-r`, and no filter has run yet.
+    NoFilter,
     Unknown(Key),
 }
 
@@ -535,6 +543,14 @@ pub const KEYS: &[KeyGroup] = &[
         ],
     },
     KeyGroup {
+        title: "Tags",
+        commands: &[
+            ("a-x", "Mark headline done, or not done"),
+            ("a-f", "Filter headlines by their tags"),
+            ("a-r", "Filter again"),
+        ],
+    },
+    KeyGroup {
         title: "File",
         commands: &[
             ("F2, c-k d", "Save Outline to File"),
@@ -583,6 +599,19 @@ pub struct Row {
     /// cursor is in that WikiWord somewhere in a headline's text: this is a
     /// headline that `a-u` would go to.
     pub target: Option<Range<usize>>,
+    /// The columns of the time tags in the text (`crate::tag`), and how each
+    /// is to show. A WikiWord inside a tag (`@BH`) is the tag's, and is in
+    /// neither `links` nor `unmade`.
+    pub tags: Vec<(Range<usize>, tag::Show)>,
+}
+
+/// A word that is being typed behind an `@` in a headline's text: the
+/// headline, and where the word is in its text, the `@` first. It may
+/// become a date when it ends (`Editor::make_date`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypedWord {
+    head: usize,
+    at: Range<usize>,
 }
 
 /// Where the cursor was when it left for a WikiWord's headline, or when it
@@ -599,6 +628,8 @@ struct Stop {
     /// The headlines that were hoisted, the outermost hoist first, by their
     /// places in the whole outline: one for each part of a hoist.
     hoisted: Vec<Vec<usize>>,
+    /// For each of those hoists, the filter whose view it was, if any.
+    filters: Vec<Option<Filter>>,
 }
 
 /// The places to go back to and those to go forward to again, the nearest
@@ -664,6 +695,7 @@ impl Jumps {
                 };
                 let hoisted = stop.hoisted.iter().map(left);
                 stop.hoisted = hoisted.take_while(|firsts| !firsts.is_empty()).collect();
+                stop.filters.truncate(stop.hoisted.len());
                 true
             });
         }
@@ -672,7 +704,8 @@ impl Jumps {
 
 /// What is hoisted, for the status line: the one headline that `a-[`
 /// hoisted, or how many parts of the block `c-k [` has in sight, counting
-/// those that have a headline.
+/// those that have a headline. A filter's view is counted by its parts too,
+/// if it has but one (`Editor::hoisted_by` has the filter).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hoisted<'a> {
     Headline(&'a Headline),
@@ -795,6 +828,10 @@ struct Outside {
     /// the window is again when `a-]` leaves the hoist; the first part's
     /// first headline for a hoist that no key made.
     top: usize,
+    /// The filter that found the parts, if this is a filter's view (`a-f`).
+    /// Its headlines can be such as do not show in the outline around them,
+    /// inside a closed headline.
+    filter: Option<Filter>,
 }
 
 /// One part of what is in sight while headlines are hoisted: a hoisted
@@ -1031,6 +1068,18 @@ pub struct Editor {
     prompt: Option<Prompt>,
     /// A *Search Replace* that asks before it replaces (`Notice::Replace`).
     replacing: Option<Replacing>,
+    /// The time, which the program gives before a key (`set_clock`): what the
+    /// time tags are read against. An editor that was never given one makes
+    /// no typed word a date and marks nothing done.
+    clock: Option<Clock>,
+    /// The word that is being typed behind an `@`, with the cursor right
+    /// behind it.
+    word: Option<TypedWord>,
+    /// A typed word did not become its date, for want of room in the
+    /// headline (`date_unfit`).
+    unfit: bool,
+    /// The filter that ran last, which `a-r` runs again.
+    last_filter: Option<Filter>,
 }
 
 /// SKPlus's window on DOSBox's 80x50 screen: the size the recordings were made at.
@@ -1113,6 +1162,10 @@ impl Editor {
             search: Search::default(),
             prompt: None,
             replacing: None,
+            clock: None,
+            word: None,
+            unfit: false,
+            last_filter: None,
         };
         // SKPlus starts on the first headline, whichever one has the cursor's bit.
         // In an outline without headlines its cursor is in the window's corner.
@@ -1199,11 +1252,43 @@ impl Editor {
     /// the first of those that show, or the parts of the block.
     pub fn hoisted(&self) -> Option<Hoisted<'_>> {
         let out = self.hoists.last()?;
-        if out.parts.len() > 1 {
+        if out.parts.len() > 1 || out.filter.is_some() {
             let parts = out.parts.iter().filter(|part| part.len > 0).count();
             return Some(Hoisted::Parts(parts));
         }
         self.lines.first().map(Hoisted::Headline)
+    }
+
+    /// The filter whose view the innermost hoist is, if it is one.
+    pub fn hoisted_by(&self) -> Option<Filter> {
+        self.hoists.last()?.filter
+    }
+
+    /// The filter that ran last, if any has.
+    pub fn last_filter(&self) -> Option<Filter> {
+        self.last_filter
+    }
+
+    /// The headline that the cursor's part of a hoist is under in the whole
+    /// outline, which the hoist leaves out of sight: for the status line to
+    /// name. None for a part from the outline's top level.
+    pub fn part_under(&self) -> Option<&Headline> {
+        let mut depth = self.hoists.len().checked_sub(1)?;
+        let mut k = self.hoists[depth].part_at(self.cur);
+        loop {
+            let out = &self.hoists[depth];
+            let part = out.parts.get(k)?;
+            if part.level > 0 {
+                // A part is a headline with all that is under it, so what it
+                // is under waits right before it.
+                let above = |h: &&Headline| h.level < part.level;
+                return out.gaps.get(k)?.iter().rev().find(above);
+            }
+            // On the top level of what was in sight then: beside the first
+            // headline of the part that it lies in, of the hoist around.
+            k = part.of;
+            depth = depth.checked_sub(1)?;
+        }
     }
 
     /// The window's size in rows and columns, at least 3 by 10. A note's window
@@ -1232,6 +1317,19 @@ impl Editor {
     /// Whether there is a change that `esc` would save (see the field).
     pub fn changed(&self) -> bool {
         self.changed
+    }
+
+    /// The time by the program's clock. The program gives it before a key, so
+    /// that a word typed behind `@` (`@wed`, `@12/9`, `@tomorrow`) becomes
+    /// the date it stands for on that day, and `a-x` marks done with it.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = Some(clock);
+    }
+
+    /// Whether a typed word did not become its date since this was last
+    /// asked, because the headline has no room for the date.
+    pub fn date_unfit(&mut self) -> bool {
+        std::mem::take(&mut self.unfit)
     }
 
     /// For the program that owns the file: after a save there is no change.
@@ -1856,6 +1954,27 @@ impl Editor {
             .filter(|name| aim == Some(&h.text[name.clone()]))
             .map(|name| in_window(start + name.start)..in_window(start + name.end))
             .filter(|cols| !cols.is_empty());
+        // In a filter's view a tag shows what the filter makes of it now,
+        // and one that it does not ask about shows as any text.
+        let judge = self.judging().zip(self.clock);
+        let mut tags = Vec::new();
+        for tag in tag::tags(&h.text) {
+            let cols = in_window(start + tag.at.start)..in_window(start + tag.at.end);
+            if cols.is_empty() {
+                continue;
+            }
+            // A word inside a tag is the tag's.
+            let apart = |word: &Range<usize>| word.end <= cols.start || cols.end <= word.start;
+            links.retain(apart);
+            unmade.retain(apart);
+            let show = match judge.map(|(filter, clock)| filter.judges(tag.kind, clock)) {
+                None => Some(tag::Show::Known),
+                Some(tag::Verdict::Holds) => Some(tag::Show::Holds),
+                Some(tag::Verdict::Fails) => Some(tag::Show::Fails),
+                Some(tag::Verdict::NotAsked) => None,
+            };
+            tags.extend(show.map(|show| (cols, show)));
+        }
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
                 let from = start + run.at.at;
@@ -1878,6 +1997,7 @@ impl Editor {
             links,
             unmade,
             target,
+            tags,
         }
     }
 
@@ -1885,7 +2005,45 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
+        // A word that is being typed behind an `@` ends with the first key
+        // that does not go on with it, and may then become a date
+        // (`make_date`): after a character that ends it is typed, before any
+        // other key is taken. `bksp` at its end is still at work on it, and
+        // an undo leaves it as it was typed.
+        let typed = self.typed_char(key);
+        let word = self.word.take().filter(|word| self.behind(word));
+        let alone = !key.ctrl && !key.alt && !key.shift;
+        let back = (key.base == Base::Backspace && alone)
+            || (key.base == Base::Char('h') && key.ctrl && !key.alt && !key.shift);
+        let undo = key.base == Base::Backspace && key.alt && !key.ctrl;
+        let (mut on, mut after) = (None, None);
+        match (word, typed) {
+            (Some(word), Some(c)) if tag::goes_on(c) => on = Some(word),
+            (Some(word), Some(c)) if c.is_ascii() && tag::closes(c as u8) => after = Some(word),
+            (Some(word), None) if back => on = Some(word),
+            (Some(word), None) if !undo => self.date_step(word),
+            _ => {}
+        }
         let done = self.step(|ed| ed.do_key(key));
+        if let Some(mut word) = on {
+            // The word goes as far as the cursor, while its `@` is there.
+            let here = self.cur == word.head && self.lines.get(word.head).is_some();
+            if here && self.pos() > word.at.start {
+                word.at.end = self.pos();
+                self.word = Some(word).filter(|word| self.behind(word));
+            }
+        } else if let Some(word) = after {
+            self.date_step(word);
+        } else if typed == Some('@') && done == Outcome::Done && !self.lines.is_empty() {
+            let at = self.pos().saturating_sub(1);
+            let text = self.text();
+            if text.get(at) == Some(&b'@') && (at == 0 || tag::opens(text[at - 1])) {
+                self.word = Some(TypedWord {
+                    head: self.cur,
+                    at: at..at + 1,
+                });
+            }
+        }
         // A command that reached from one hoisted part into another was
         // taken back.
         match self.refused.take() {
@@ -1903,6 +2061,145 @@ impl Editor {
     /// to take back, key by key. For the outline all of that is one change,
     /// made when the window closes or when something else is done.
     fn step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
+        // A word that was being typed has ended, if this is not its own key
+        // (`key` takes it first): a paste, the time and date.
+        if let Some(word) = self.word.take().filter(|word| self.behind(word)) {
+            self.date_step(word);
+        }
+        self.one_step(act)
+    }
+
+    /// The character that a key types into the cursor's headline, if it is
+    /// to type one there now.
+    fn typed_char(&self, key: Key) -> Option<char> {
+        let quiet = self.notice.is_none()
+            && self.prompt.is_none()
+            && self.prefix.is_none()
+            && self.note.is_none();
+        let alone = !key.ctrl && !key.alt && !key.shift;
+        match key.base {
+            Base::Char(c) if quiet && alone => Some(c),
+            Base::Keypad(c) if quiet && alone && !matches!(c, '+' | '-' | '*') => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Whether the cursor is right behind a word that was being typed, in a
+    /// headline's text, and the word is there as it was typed.
+    fn behind(&self, word: &TypedWord) -> bool {
+        let quiet = self.notice.is_none() && self.prompt.is_none() && self.note.is_none();
+        let there = |h: &Headline| {
+            let typed = h.text.get(word.at.clone());
+            typed.is_some_and(|typed| typed.first() == Some(&b'@'))
+        };
+        quiet
+            && self.lines.get(word.head).is_some_and(there)
+            && self.cur == word.head
+            && self.pos() == word.at.end
+    }
+
+    /// A word that was typed behind an `@` has ended: it becomes the date
+    /// that it stands for, `@wed` the dated tag of the next Wednesday, as a
+    /// change of its own for `a-bksp` to take back. The cursor stays behind
+    /// what it was behind. A word that stands for no date stays, and so does
+    /// one in a headline without room for the date (`date_unfit`).
+    fn date_step(&mut self, word: TypedWord) {
+        let Some(date) = self.date_of(&word) else {
+            return;
+        };
+        if self.text().len() - word.at.len() + date.len() > MAX_TEXT_CHARS {
+            self.unfit = true;
+            return;
+        }
+        self.one_step(|ed| {
+            let pos = ed.pos();
+            let (was, is) = (word.at.len(), date.len());
+            let end = word.at.end;
+            ed.change(|text| {
+                text.splice(word.at, date);
+            });
+            if pos >= end {
+                ed.set_pos(pos + is - was);
+            }
+            ed.keep_last_column_clear();
+        });
+    }
+
+    /// The dated tag that a typed word is to become (`tag::typed_day`), if
+    /// it is such a word and whole: in the cursor's headline, with nothing
+    /// behind it that would go on with it.
+    fn date_of(&self, word: &TypedWord) -> Option<Vec<u8>> {
+        let clock = self.clock?;
+        if self.lines.is_empty() || self.note.is_some() || self.cur != word.head {
+            return None;
+        }
+        let text = self.text();
+        let typed = text.get(word.at.start + 1..word.at.end)?;
+        if text
+            .get(word.at.end)
+            .is_some_and(|&next| !tag::closes(next))
+        {
+            return None;
+        }
+        let day = tag::typed_day(typed, clock.today())?;
+        Some(tag::dated(day).into_bytes())
+    }
+
+    /// `a-x`: mark the cursor's headline done, with the tag `@!` and today's
+    /// date at the end of its text (`@!20261209`), or, if it has a done tag,
+    /// take that away. A headline without room for the tag gets none.
+    fn mark_done(&mut self) -> Outcome {
+        let Some(clock) = self.clock else {
+            return Outcome::Done;
+        };
+        if self.lines.is_empty() {
+            return Outcome::Done;
+        }
+        let text = self.text();
+        let is_done = |tag: &tag::Tag| matches!(tag.kind, tag::Kind::Done(_));
+        let done: Vec<Range<usize>> = tag::tags(text)
+            .into_iter()
+            .filter(is_done)
+            .map(|tag| tag.at)
+            .collect();
+        if done.is_empty() {
+            let mut add = tag::done(clock.today()).into_bytes();
+            if !text.is_empty() {
+                add.insert(0, b' ');
+            }
+            if text.len() + add.len() > MAX_TEXT_CHARS {
+                return Outcome::Full;
+            }
+            self.change(|text| text.extend(add));
+        } else {
+            // Each goes with the space before it, or the one behind it at
+            // the text's start.
+            let mut pos = self.pos();
+            for at in done.into_iter().rev() {
+                let text = self.text();
+                let gone = match at.start {
+                    0 if text.get(at.end) == Some(&b' ') => 0..at.end + 1,
+                    0 => at,
+                    start if text[start - 1] == b' ' => start - 1..at.end,
+                    _ => at,
+                };
+                if pos >= gone.end {
+                    pos -= gone.len();
+                } else if pos > gone.start {
+                    pos = gone.start;
+                }
+                self.change(|text| {
+                    text.drain(gone);
+                });
+            }
+            self.set_pos(pos);
+        }
+        self.keep_last_column_clear();
+        Outcome::Done
+    }
+
+    /// One step: what `act` does to the headlines is one change (`step`).
+    fn one_step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
         let in_note = self.note.is_some() && self.notice.is_none() && self.prompt.is_none();
         if !in_note {
             self.keep();
@@ -2156,6 +2453,7 @@ impl Editor {
             pos: self.pos(),
             note: note.map(|(line, col)| (line - 1, col - 1)),
             hoisted,
+            filters: self.hoists.iter().map(|out| out.filter).collect(),
         })
     }
 
@@ -2210,16 +2508,19 @@ impl Editor {
             up = self.parent(p);
         }
         // The hoists of then, as far as they still stand around the place.
-        for firsts in &stop.hoisted {
+        for (n, firsts) in stop.hoisted.iter().enumerate() {
             let Some(head) = self.in_view(stop.head) else {
                 break;
             };
+            let filter = stop.filters.get(n).copied().flatten();
             let showing = self.showing();
             let mut spans: Vec<Span> = Vec::new();
             for start in firsts.iter().filter_map(|&first| self.in_view(first)) {
                 // One that is under the one before it now is a part of that,
-                // and one that is hidden now is no part.
-                if showing[start] && spans.last().is_none_or(|s| s.start + s.len <= start) {
+                // and one that is hidden now is no part, but in a filter's
+                // view, which looks in closed headlines too.
+                let seen = showing[start] || filter.is_some();
+                if seen && spans.last().is_none_or(|s| s.start + s.len <= start) {
                     spans.push(self.span(start, self.subtree_end(start) - start));
                 }
             }
@@ -2229,10 +2530,14 @@ impl Editor {
             {
                 break;
             }
-            // Headlines that are all of the outline are no hoist.
-            if spans.iter().map(|s| s.len).sum::<usize>() < self.lines.len() {
+            // Headlines that are all of the outline are no hoist, but a
+            // filter's view of them is one.
+            if spans.iter().map(|s| s.len).sum::<usize>() < self.lines.len() || filter.is_some() {
                 self.enter(&spans);
                 self.top = 0;
+                if let Some(out) = self.hoists.last_mut() {
+                    out.filter = filter;
+                }
             }
         }
         let head = self.in_view(stop.head).unwrap_or(0);
@@ -2367,7 +2672,18 @@ impl Editor {
             return Outcome::NotHoisted;
         };
         self.leave();
+        self.back_outside(top);
+        Outcome::Done
+    }
+
+    /// A hoist was left: the cursor's headline shows, and the window is
+    /// where it was when the hoist was made, at `top`, as far as the cursor
+    /// shows there. A headline of a filter's view can be one that the
+    /// outline around it hides, inside a closed headline: what hides the
+    /// cursor's is opened.
+    fn back_outside(&mut self, top: usize) {
         if !self.lines.is_empty() {
+            self.show_cursor();
             // Nothing that waited has changed, so the headline is there; the
             // window starts on one that shows.
             let showing = self.showing();
@@ -2375,7 +2691,98 @@ impl Editor {
             self.top = (0..=top).rev().find(|&i| showing[i]).unwrap_or(0);
         }
         self.keep_last_row_clear();
+    }
+
+    /// What hides the cursor's headline is opened.
+    fn show_cursor(&mut self) {
+        let mut up = self.parent(self.cur);
+        while let Some(p) = up {
+            self.lines[p].open = true;
+            up = self.parent(p);
+        }
+    }
+
+    /// Run a filter, as `a-f` asks once one is picked from its list: the
+    /// headlines that it finds are hoisted, each with all that is under it,
+    /// as `c-k [` hoists the marked block's (`hoist_block`), and nothing is
+    /// marked. It looks at every headline in sight, in closed headlines too,
+    /// and a headline that it finds under another that it finds is in that
+    /// one's part. From inside a filter's view the new view takes that one's
+    /// place. If it finds none there is no view (`Outcome::NothingFor`). The
+    /// cursor stays on its headline if that is found, or under one that is;
+    /// else it goes to the first found, and from a view that this replaces to
+    /// the next one found after its place. Not without a clock (`set_clock`).
+    pub fn filter(&mut self, filter: Filter) -> Outcome {
+        self.step(|ed| ed.do_filter(filter))
+    }
+
+    fn do_filter(&mut self, filter: Filter) -> Outcome {
+        let Some(clock) = self.clock else {
+            return Outcome::Done;
+        };
+        if self.notice.is_some() || self.prompt.is_some() || self.note.is_some() {
+            return Outcome::Done;
+        }
+        self.last_filter = Some(filter);
+        self.prefix = None;
+        // The window that `a-]` is to give back: this one, or the one that
+        // the view had kept which this replaces.
+        let replaced = self.hoists.last().filter(|out| out.filter.is_some());
+        let (top, replaces) = match replaced.map(Outside::top_now) {
+            Some(top) => (top, true),
+            None => (self.top, false),
+        };
+        if replaces {
+            self.leave();
+        }
+        let mut spans = Vec::new();
+        let mut at = 0;
+        while at < self.lines.len() {
+            if filter.finds(&self.lines[at].text, clock) {
+                let end = self.subtree_end(at);
+                spans.push(self.span(at, end - at));
+                at = end;
+            } else {
+                at += 1;
+            }
+        }
+        let Some(last) = spans.last() else {
+            if replaces {
+                self.back_outside(top);
+            }
+            return Outcome::NothingFor(filter);
+        };
+        let found = |s: &Span| (s.start..s.start + s.len).contains(&self.cur);
+        if replaces && !spans.iter().any(found) {
+            let next = spans.iter().find(|s| s.start > self.cur).unwrap_or(last);
+            self.cur = next.start;
+            self.col = self.text_col(self.cur);
+        }
+        self.enter(&spans);
+        if let Some(out) = self.hoists.last_mut() {
+            out.top = top;
+            out.filter = Some(filter);
+        }
+        self.show_cursor();
+        self.top = 0;
+        self.keep_last_row_clear();
         Outcome::Done
+    }
+
+    /// `a-r`: the filter again, whose view this is, or else the one that ran
+    /// last. The view has what the filter found when it ran, and what was
+    /// changed since stays in it until this.
+    fn filter_again(&mut self) -> Outcome {
+        match self.hoisted_by().or(self.last_filter) {
+            Some(filter) => self.do_filter(filter),
+            None => Outcome::NoFilter,
+        }
+    }
+
+    /// The filter whose view the headlines in sight are in: the innermost
+    /// hoist that is one. Its verdict is the color of a tag (`Row::tags`).
+    fn judging(&self) -> Option<Filter> {
+        self.hoists.iter().rev().find_map(|out| out.filter)
     }
 
     /// The headlines of `spans`, which are in the outline's order and apart,
@@ -2410,7 +2817,13 @@ impl Editor {
         }
         gaps.push(all.collect());
         let top = spans.first().map_or(0, |span| span.start);
-        self.hoists.push(Outside { gaps, parts, top });
+        let filter = None;
+        self.hoists.push(Outside {
+            gaps,
+            parts,
+            top,
+            filter,
+        });
         self.made += 1;
         let inside = |i: usize| -> Option<usize> {
             let mut seen = 0;
@@ -2612,7 +3025,7 @@ impl Editor {
                 let start = self.place(depth, k, start);
                 (start, start + part.len, part.clone())
             });
-            hoists.push((parts.collect::<Vec<_>>(), out.top));
+            hoists.push((parts.collect::<Vec<_>>(), out.top, out.filter));
         }
         while !self.hoists.is_empty() {
             self.leave();
@@ -2636,7 +3049,7 @@ impl Editor {
         let whole = self.lines.clone();
         let cursor = self.cur;
         let level = |i: usize| whole[i].level;
-        for (parts, top) in hoists {
+        for (parts, top, filter) in hoists {
             let (several, count) = (parts.len() > 1, parts.len());
             // Each part's headlines now, and whether one of the parts holds
             // what changed.
@@ -2723,6 +3136,7 @@ impl Editor {
             // to give back is the one it was.
             if let Some(out) = self.hoists.last_mut() {
                 out.top = top;
+                out.filter = filter;
             }
         }
         if !self.hoists.is_empty() {
@@ -2893,6 +3307,10 @@ impl Editor {
             // Nor an undo of whatever was changed.
             Base::Backspace if alt => return self.undo(),
             Base::Backspace if alt_shift => return self.redo(),
+            // Nor tags that say when a headline matters, or that it is done.
+            Base::Char('x') if alt => return self.mark_done(),
+            Base::Char('f') if alt => return Outcome::Filters,
+            Base::Char('r') if alt => return self.filter_again(),
             // Nor a hoist.
             Base::Char('[') if alt => return self.hoist(),
             Base::Char(']') if alt => return self.unhoist(),
@@ -6452,15 +6870,15 @@ mod tests {
     /// what the headline has.
     #[test]
     fn no_keys_break_the_outline() {
-        const KEYS: [&str; 87] = [
-            "a-left", "a-right", "a-[", "a-[", "a-]", "[", "[", "l", "c-q", "f", "o", "c-l", "c-l",
-            "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8", "c-k", "c-k", "h", "b", "k",
-            "a-bksp", "a-bksp", "as-bksp", "up", "down", "left", "right", "home", "end", "pgup",
-            "pgdn", "c-pgup", "c-pgdn", "enter", "enter", "a-enter", "c-y", "y", "n", "c-left",
-            "c-right", "tab", "s-tab", "c-up", "c-down", "bksp", "bksp", "del", "c-t", "c-q", "l",
-            "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-", "c-i", "a", "space", "x", "esc", "f9",
-            "f9", "kp*", "w", "z", "c-q", "c-home", "c-end", "c-w", "c-z", "c-z", "c-q", "p", "p",
-            "c-d", "t", "u",
+        const KEYS: [&str; 90] = [
+            "a-r", "a-f", "a-x", "a-left", "a-right", "a-[", "a-[", "a-]", "[", "[", "l", "c-q",
+            "f", "o", "c-l", "c-l", "c-u", "?", "1", "9", "c-k", "c-k", "c", "v", "f7", "f8",
+            "c-k", "c-k", "h", "b", "k", "a-bksp", "a-bksp", "as-bksp", "up", "down", "left",
+            "right", "home", "end", "pgup", "pgdn", "c-pgup", "c-pgdn", "enter", "enter",
+            "a-enter", "c-y", "y", "n", "c-left", "c-right", "tab", "s-tab", "c-up", "c-down",
+            "bksp", "bksp", "del", "c-t", "c-q", "l", "c-a", "c-f", "kp+", "kp-", "c-kp+", "c-kp-",
+            "c-i", "a", "space", "x", "esc", "f9", "f9", "kp*", "w", "z", "c-q", "c-home", "c-end",
+            "c-w", "c-z", "c-z", "c-q", "p", "p", "c-d", "t", "u",
         ];
         let mut seed: u32 = 1988;
         // How often a key found a headline hoisted, and an undo left a hoist.
@@ -6471,8 +6889,12 @@ mod tests {
         // And how often the cursor went back or forward to a place, into a
         // note's window and into a hoist among them.
         let (mut went, mut to_note, mut to_hoist) = (0, 0, 0);
+        // And how often a typed word became its date, and a key found a
+        // filter's view in place.
+        let (mut dated, mut filtered) = (0, 0);
         for round in 0..300 {
             let mut ed = editor(["deeper-at-end", "enter-noted", "enter-no-indent"][round % 3]);
+            ed.set_clock(monday_noon());
             if round % 2 == 1 {
                 ed.set_size(5, 14);
             }
@@ -6552,6 +6974,28 @@ mod tests {
                         ed.key(Key::parse(key).unwrap());
                     }
                 }
+                // And a word that becomes a date when the next key ends it,
+                // or a tag that is one as it is typed.
+                if (seed >> 13) % 31 == 0 {
+                    typed.push("(a word)");
+                    const WORDS: [&str; 6] = [
+                        "@wed",
+                        "@12/9",
+                        "@tomorrow",
+                        "@today",
+                        "@nothing",
+                        "@20261201",
+                    ];
+                    let word = (seed >> 19) as usize % WORDS.len();
+                    type_text(&mut ed, WORDS[word]);
+                    dated += usize::from(ed.word.is_some() && word < 4);
+                }
+                // And a filter, as the list of `a-f` runs one.
+                if (seed >> 14) % 19 == 0 {
+                    typed.push("(a filter)");
+                    let _ = ed.filter(Filter::ALL[(seed >> 22) as usize % Filter::ALL.len()]);
+                }
+                filtered += usize::from(ed.judging().is_some());
                 if let Err(what) = sound(&ed) {
                     panic!("{what} after {}", typed.join(" "));
                 }
@@ -6590,6 +7034,7 @@ mod tests {
         }
         // The hoist had its share of all this, and so had the ways back.
         assert!(hoisted > 5000 && left_hoist > 20, "{hoisted} {left_hoist}");
+        assert!(dated > 200 && filtered > 1000, "{dated} {filtered}");
         assert!(
             parted > 1000 && nested > 100 && refused > 20,
             "{parted} {nested} {refused}"
@@ -6794,6 +7239,546 @@ mod tests {
             }
         }
         outcomes
+    }
+
+    /// Noon on Monday, December 7, 2026, on a machine that keeps the world's
+    /// time.
+    fn monday_noon() -> Clock {
+        let monday = tag::Day::new(2026, 12, 7).unwrap();
+        Clock {
+            utc: monday.count() * 86_400 + 12 * 3600,
+            ahead: 0,
+        }
+    }
+
+    /// Type a text, its spaces too.
+    fn type_text(ed: &mut Editor, text: &str) -> Vec<Outcome> {
+        let key = |c| Key::new(Base::Char(c), false, false, false);
+        text.chars().map(|c| ed.key(key(c))).collect()
+    }
+
+    /// A new outline with a clock, and a text typed into its headline.
+    fn typed_on_monday(text: &str) -> Editor {
+        let mut ed = Editor::new();
+        ed.set_clock(monday_noon());
+        type_text(&mut ed, text);
+        ed
+    }
+
+    fn text_of(ed: &Editor, i: usize) -> String {
+        String::from_utf8_lossy(&ed.lines[i].text).into_owned()
+    }
+
+    /// A word typed behind an `@` becomes the date it stands for, which SKPlus
+    /// knows nothing of: at the first key that does not go on with the word.
+    /// The cursor stays behind what it was behind.
+    #[test]
+    fn a_typed_word_becomes_its_date() {
+        // A space ends the word.
+        let mut ed = typed_on_monday("call @wed");
+        assert_eq!(text_of(&ed, 0), "call @wed");
+        type_text(&mut ed, " ");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @20261209", 15));
+        type_text(&mut ed, "at 3");
+        assert_eq!(text_of(&ed, 0), "call @20261209 at 3");
+        assert!(ed.changed && !ed.date_unfit());
+        // So does what ends a sentence or closes a bracket.
+        let ed = typed_on_monday("(@fri) @sat, @Sunday.");
+        assert_eq!(text_of(&ed, 0), "(@20261211) @20261212, @20261213.");
+        // And a key that moves the cursor, or makes a headline.
+        let mut ed = typed_on_monday("@tomorrow");
+        keys(&mut ed, "home");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("@20261208", 0));
+        let mut ed = typed_on_monday("pay the rent @12/9");
+        keys(&mut ed, "enter");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.cur),
+            ("pay the rent @20261209", 1)
+        );
+        let mut ed = typed_on_monday("@1/5/27");
+        keys(&mut ed, "c-k");
+        assert_eq!(text_of(&ed, 0), "@20270105");
+        // In the middle of a text, what is behind the word moves along.
+        let mut ed = typed_on_monday("ab");
+        keys(&mut ed, "left");
+        type_text(&mut ed, " @today ");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("a @20261207 b", 12));
+        // `bksp` at the word's end is still at work on it.
+        let mut ed = typed_on_monday("@wee");
+        keys(&mut ed, "bksp");
+        type_text(&mut ed, "d ");
+        assert_eq!(text_of(&ed, 0), "@20261209");
+        // Until it has taken the `@` too.
+        let mut ed = typed_on_monday("on @we");
+        keys(&mut ed, "bksp bksp bksp");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.word.is_none()), ("on", true));
+        type_text(&mut ed, "wed ");
+        assert_eq!(text_of(&ed, 0), "on wed");
+        // What else comes in ends the word too: a paste, the time and date.
+        let mut ed = typed_on_monday("@wed");
+        ed.paste(" late").unwrap();
+        assert_eq!(text_of(&ed, 0), "@20261209 late");
+        let mut ed = typed_on_monday("@wed");
+        assert_eq!(ed.date("!"), Outcome::Done);
+        assert_eq!(text_of(&ed, 0), "@20261209!");
+        // A save has the date.
+        let mut ed = typed_on_monday("@wed");
+        assert_eq!(keys(&mut ed, "f2"), [Outcome::Save]);
+        assert_eq!(text_of(&ed, 0), "@20261209");
+    }
+
+    /// `a-bksp` takes the date back, and the word then stays as it was typed.
+    #[test]
+    fn a_typed_date_is_taken_back_as_a_change_of_its_own() {
+        let mut ed = typed_on_monday("call @wed ");
+        assert_eq!(text_of(&ed, 0), "call @20261209");
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed", 10));
+        type_text(&mut ed, "now ");
+        assert_eq!(text_of(&ed, 0), "call @wed now");
+        // It can be put back, as any change.
+        let mut ed = typed_on_monday("call @wed ");
+        keys(&mut ed, "a-bksp as-bksp");
+        assert_eq!(text_of(&ed, 0), "call @20261209");
+        // A word that is no date is typed as any text is: one change.
+        let mut ed = typed_on_monday("at @walmart buy milk");
+        assert_eq!(ed.history.count(), 1);
+        keys(&mut ed, "a-bksp");
+        assert_eq!(text_of(&ed, 0), "");
+        // Before the word has ended, the undo takes the typing back, and
+        // makes no date of it.
+        let mut ed = typed_on_monday("@wed");
+        keys(&mut ed, "a-bksp");
+        assert_eq!(text_of(&ed, 0), "");
+        keys(&mut ed, "as-bksp space");
+        assert_eq!(text_of(&ed, 0), "@wed");
+    }
+
+    /// What stays as it is: a word that is no date, one that was not typed,
+    /// one that the cursor left, one inside a word, one in a note, and any
+    /// word in an editor that was given no clock.
+    #[test]
+    fn what_does_not_become_a_date() {
+        for text in [
+            "@walmart ",
+            "@wedx ",
+            "@wed- ",
+            "@wed@ ",
+            "@wed_ ",
+            "joe@wed ",
+            "@ wed ",
+            "@13/1 ",
+            "@yesterday ",
+            "wed 12/9 ",
+        ] {
+            assert_eq!(
+                text_of(&typed_on_monday(text), 0),
+                text.trim_end(),
+                "{text}"
+            );
+        }
+        // The cursor left the word before it was whole.
+        let mut ed = typed_on_monday("@we");
+        keys(&mut ed, "left right");
+        type_text(&mut ed, "d ");
+        assert_eq!(text_of(&ed, 0), "@wed");
+        // A word is not whole with more text right behind it.
+        let mut ed = typed_on_monday("x");
+        keys(&mut ed, "home");
+        type_text(&mut ed, "@wed");
+        keys(&mut ed, "end");
+        assert_eq!(text_of(&ed, 0), "@wedx");
+        // A paste is not typed, and neither is what the file has.
+        let mut ed = typed_on_monday("");
+        ed.paste("@wed and").unwrap();
+        type_text(&mut ed, " ");
+        keys(&mut ed, "home end");
+        assert_eq!(text_of(&ed, 0), "@wed and");
+        // A note's text has no tags.
+        let mut ed = typed_on_monday("");
+        keys(&mut ed, "f9");
+        type_text(&mut ed, "@wed and ");
+        keys(&mut ed, "esc");
+        assert_eq!(ed.lines[0].note.as_deref(), Some(&b"@wed and"[..]));
+        // Without a clock nothing is a date, and `a-x` does nothing.
+        let mut ed = Editor::new();
+        type_text(&mut ed, "@wed ");
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
+        assert_eq!((text_of(&ed, 0).as_str(), ed.history.count()), ("@wed", 1));
+    }
+
+    /// A headline without room for the date keeps the word, and says so once.
+    #[test]
+    fn a_date_that_does_not_fit() {
+        let mut ed = typed_on_monday(&format!("{} @wed", "x".repeat(246)));
+        assert_eq!(ed.lines[0].text.len(), 251);
+        type_text(&mut ed, " ");
+        assert_eq!(ed.lines[0].text.len(), 251);
+        assert!(text_of(&ed, 0).ends_with(" @wed"));
+        assert!(ed.date_unfit() && !ed.date_unfit());
+        // A date that is shorter than its word fits a full headline.
+        let mut ed = typed_on_monday(&format!("{} @12/09/2026", "x".repeat(242)));
+        assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
+        keys(&mut ed, "home");
+        assert!(text_of(&ed, 0).ends_with(" @20261209") && !ed.date_unfit());
+    }
+
+    /// `a-x` marks the cursor's headline done with today's date, and takes
+    /// the mark away from one that has it.
+    #[test]
+    fn a_x_marks_done_and_not_done() {
+        let mut ed = typed_on_monday("call the bank");
+        keys(&mut ed, "home right");
+        ed.set_changed(false);
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.pos()),
+            ("call the bank @!20261207", 1)
+        );
+        assert!(ed.changed);
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call the bank", 1));
+        // It is a change like any.
+        keys(&mut ed, "a-bksp");
+        assert_eq!(text_of(&ed, 0), "call the bank @!20261207");
+        // A headline without text, and one that is full.
+        let mut ed = typed_on_monday("");
+        keys(&mut ed, "a-x");
+        assert_eq!(text_of(&ed, 0), "@!20261207");
+        let mut ed = typed_on_monday(&"x".repeat(244));
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Full]);
+        assert_eq!(ed.lines[0].text.len(), 244);
+        keys(&mut ed, "bksp");
+        assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
+        assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
+        // A mark typed by hand counts, wherever it is, with a date or
+        // without. The cursor stays on its character.
+        let mut ed = typed_on_monday("pay @!20261201 the rent");
+        keys(&mut ed, "a-x");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("pay the rent", 12));
+        let mut ed = typed_on_monday("@! pay the rent @!20261130");
+        keys(&mut ed, "home c-f c-f");
+        assert_eq!(ed.pos(), 7);
+        keys(&mut ed, "a-x");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("pay the rent", 4));
+    }
+
+    /// A row has the columns of its tags, and a word inside a tag is the
+    /// tag's.
+    #[test]
+    fn a_row_has_the_columns_of_its_tags() {
+        let ed = typed_on_monday("see OTL @bh @BH @bhx @20261209");
+        let start = ed.text_col(0);
+        let row = &ed.window()[0];
+        let cols = |from: usize, to: usize| start + from..start + to;
+        let known = |cols| (cols, tag::Show::Known);
+        assert_eq!(
+            row.tags,
+            [known(cols(8, 11)), known(cols(12, 15)), known(cols(21, 30))]
+        );
+        assert_eq!(
+            (&row.links[..], &row.unmade[..]),
+            (&[][..], &[cols(4, 7)][..])
+        );
+        // Only what the window shows of them.
+        let mut ed = typed_on_monday("a tag far to the right, beyond the window's edge @spring");
+        ed.set_size(5, 14);
+        keys(&mut ed, "home");
+        assert_eq!(ed.window()[0].tags, []);
+    }
+
+    /// An outline with tags, on Monday, December 7, 2026, at noon: a dot for
+    /// each level.
+    fn tagged() -> Editor {
+        const LINES: [&str; 11] = [
+            "Bank",
+            ".call back @20261207 @bh",
+            "..ask about the fee",
+            ".send the form @20261209",
+            "House",
+            ".fix the gate @20261130",
+            ".pay the plumber @!20261207",
+            ".order seeds @spring",
+            "Errands @20261207",
+            ".buy milk",
+            ".call the bank @20261215",
+        ];
+        let heads = LINES.iter().map(|line| {
+            let level = line.bytes().take_while(|&b| b == b'.').count();
+            let mut h = Headline::empty(level, false);
+            h.text = line.as_bytes()[level..].to_vec();
+            h
+        });
+        let mut ed = Editor::with(heads.collect());
+        ed.set_clock(monday_noon());
+        ed
+    }
+
+    /// How the tags of the window's rows show, row by row.
+    fn shown_tags(ed: &Editor) -> Vec<Vec<tag::Show>> {
+        let shows = |row: Row| row.tags.into_iter().map(|(_, show)| show).collect();
+        ed.window().into_iter().map(shows).collect()
+    }
+
+    fn under(ed: &Editor) -> Option<String> {
+        ed.part_under().map(text_of_h)
+    }
+
+    fn text_of_h(h: &Headline) -> String {
+        String::from_utf8_lossy(&h.text).into_owned()
+    }
+
+    /// A filter hoists the headlines that it finds, each with all that is
+    /// under it, as `c-k [` hoists the block's: nothing is marked, and the
+    /// outline is what it was.
+    #[test]
+    fn a_filter_s_view_has_the_headlines_that_it_finds() {
+        use tag::Show::{Fails, Holds, Known};
+        let mut ed = tagged();
+        let whole = shape(&ed);
+        // Outside a view a tag shows as one that otled knows.
+        assert_eq!(shown_tags(&ed)[1], [Known, Known]);
+        assert_eq!((ed.hoisted_by(), ed.last_filter()), (None, None));
+
+        assert_eq!(ed.filter(Filter::Today), Outcome::Done);
+        assert_eq!(
+            in_sight(&ed),
+            [
+                "call back @20261207 @bh",
+                ".ask about the fee",
+                "Errands @20261207",
+                ".buy milk",
+                ".call the bank @20261215"
+            ]
+        );
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        let today = Some(Filter::Today);
+        assert_eq!((ed.hoisted_by(), ed.last_filter()), (today, today));
+        assert_eq!((shape(&ed), ed.changed), (whole.clone(), false));
+        assert!(ed.headlines().iter().all(|h| !h.marked) && !ed.block_shown);
+        // The cursor is on the first found, and the status line can say
+        // what that part is under: the other is from the top level.
+        assert_eq!((ed.cur, under(&ed)), (0, Some("Bank".to_string())));
+        keys(&mut ed, "down down");
+        assert_eq!((ed.cur, under(&ed)), (2, None));
+        // In the view a tag shows what the filter makes of it.
+        let shown = [vec![Holds, Holds], vec![], vec![Holds], vec![], vec![Fails]];
+        assert_eq!(shown_tags(&ed), shown);
+        // And that at every key: the next day, without the filter run again.
+        ed.set_clock(Clock {
+            utc: monday_noon().utc + 86_400,
+            ahead: 0,
+        });
+        assert_eq!(shown_tags(&ed)[0], [Fails, Holds]);
+        ed.set_clock(monday_noon());
+        // `a-]` leaves it as it leaves any hoist.
+        assert_eq!(keys(&mut ed, "a-]"), [Outcome::Done]);
+        assert_eq!((ed.hoisted(), ed.cur, shape(&ed)), (None, 8, whole));
+        assert_eq!(ed.last_filter(), today);
+
+        // Each filter finds its own.
+        let mut found = Vec::new();
+        for filter in Filter::ALL {
+            let mut ed = tagged();
+            assert_eq!(ed.filter(filter), Outcome::Done);
+            let top = ed.lines.iter().filter(|h| h.level == 0);
+            found.push(top.map(text_of_h).collect::<Vec<_>>());
+        }
+        let (call, errands) = ("call back @20261207 @bh", "Errands @20261207");
+        assert_eq!(
+            found,
+            [
+                vec![call, errands],
+                vec![call, errands],
+                vec![call, "send the form @20261209", errands],
+                vec!["fix the gate @20261130"],
+                vec!["pay the plumber @!20261207"],
+            ]
+        );
+        // Overdue asks the dates and the done marks, and no other tag.
+        let mut ed = tagged();
+        keys(&mut ed, "down");
+        type_text(&mut ed, "@20261130 ");
+        ed.filter(Filter::Overdue);
+        assert_eq!(text_of(&ed, 0), "@20261130 call back @20261207 @bh");
+        assert_eq!(shown_tags(&ed)[..2], [vec![Holds, Fails], vec![]]);
+        // And Done this week the done marks alone.
+        let mut ed = tagged();
+        keys(&mut ed, "down down down down down down end");
+        type_text(&mut ed, " @20261130 @! @bh");
+        ed.filter(Filter::DoneThisWeek);
+        assert_eq!(shown_tags(&ed), [vec![Holds, Fails]]);
+    }
+
+    /// A filter looks in closed headlines too. A headline that it finds
+    /// there is in sight in its view, and stays hidden in the outline unless
+    /// the cursor is on it when the view is left.
+    #[test]
+    fn a_filter_looks_in_closed_headlines() {
+        let mut ed = tagged();
+        keys(&mut ed, "c-kp-");
+        assert!(!ed.lines[0].open);
+        let whole = shape(&ed);
+        ed.filter(Filter::Today);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!((ed.cur, under(&ed)), (0, Some("Bank".to_string())));
+        assert_eq!(sound(&ed), Ok(()));
+        // Left from the other part, the outline is as it was.
+        keys(&mut ed, "down down a-]");
+        assert_eq!((ed.cur, shape(&ed)), (8, whole));
+        assert_eq!(sound(&ed), Ok(()));
+        // Left from the headline that was hidden, what hid it is open.
+        ed.filter(Filter::Today);
+        keys(&mut ed, "up up a-]");
+        assert_eq!((ed.cur, ed.lines[0].open), (1, true));
+        assert_eq!(sound(&ed), Ok(()));
+        // A headline found under one that is found is in that one's part.
+        let mut ed = tagged();
+        keys(&mut ed, "c-pgdn end");
+        type_text(&mut ed, " @20261207");
+        ed.filter(Filter::Today);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(in_sight(&ed)[4], ".call the bank @20261215 @20261207");
+    }
+
+    /// A filter that finds nothing makes no view. `a-r` runs the view's
+    /// filter again, and the new view takes the old one's place, as any
+    /// filter's does that is run from inside a view.
+    #[test]
+    fn a_filter_again_and_one_that_finds_nothing() {
+        use tag::Show::{Fails, Holds};
+        let mut ed = tagged();
+        assert_eq!(keys(&mut ed, "a-r"), [Outcome::NoFilter]);
+        assert_eq!(keys(&mut ed, "a-f"), [Outcome::Filters]);
+        // On Saturday nothing is for now: business hours are over.
+        ed.set_clock(Clock {
+            utc: monday_noon().utc + 5 * 86_400,
+            ahead: 0,
+        });
+        assert_eq!(ed.filter(Filter::Now), Outcome::NothingFor(Filter::Now));
+        assert_eq!((ed.hoisted(), ed.cur), (None, 0));
+        ed.set_clock(monday_noon());
+
+        // Marked done, a headline stays in the view, its done tag in red,
+        // until the filter runs again.
+        ed.filter(Filter::Today);
+        keys(&mut ed, "a-x");
+        assert_eq!(text_of(&ed, 0), "call back @20261207 @bh @!20261207");
+        assert_eq!(shown_tags(&ed)[0], [Holds, Holds, Fails]);
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(keys(&mut ed, "a-r"), [Outcome::Done]);
+        assert_eq!(
+            in_sight(&ed),
+            ["Errands @20261207", ".buy milk", ".call the bank @20261215"]
+        );
+        // One view took the other's place: one `a-]` leaves.
+        assert_eq!(
+            (ed.hoists.len(), ed.hoisted()),
+            (1, Some(Hoisted::Parts(1)))
+        );
+        assert_eq!(ed.cur, 0);
+        // With the last one done there is nothing for today, and no view:
+        // the cursor is on its headline in the outline.
+        keys(&mut ed, "a-x");
+        assert_eq!(keys(&mut ed, "a-r"), [Outcome::NothingFor(Filter::Today)]);
+        assert_eq!((ed.hoisted(), ed.cur), (None, 8));
+        assert_eq!(sound(&ed), Ok(()));
+        // Outside a view `a-r` runs the filter that ran last.
+        keys(&mut ed, "a-x");
+        assert_eq!(keys(&mut ed, "a-r"), [Outcome::Done]);
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(1)));
+
+        // Another filter from inside the view takes its place too, and the
+        // window that `a-]` gives back is the one from before the first.
+        let mut ed = tagged();
+        ed.set_size(4, 40);
+        keys(&mut ed, "c-pgdn");
+        let top = ed.top;
+        assert!(top > 0);
+        ed.filter(Filter::Today);
+        ed.filter(Filter::Week);
+        assert_eq!((ed.hoists.len(), ed.hoisted_by()), (1, Some(Filter::Week)));
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(3)));
+        // The cursor stayed on its headline, which is in a part of the new
+        // view too.
+        assert_eq!(text_of(&ed, ed.cur), "call the bank @20261215");
+        keys(&mut ed, "a-]");
+        assert_eq!((ed.hoisted(), ed.cur, ed.top), (None, 10, top));
+    }
+
+    /// A filter looks at what is in sight: inside a hoist, at the hoisted
+    /// headlines alone. Its view is a hoist inside that one.
+    #[test]
+    fn a_filter_inside_a_hoist() {
+        let mut ed = tagged();
+        keys(&mut ed, "down down down down a-[");
+        assert!(matches!(ed.hoisted(), Some(Hoisted::Headline(h)) if h.text == b"House"));
+        assert_eq!(ed.filter(Filter::Today), Outcome::NothingFor(Filter::Today));
+        assert_eq!(ed.hoists.len(), 1);
+        assert_eq!(ed.filter(Filter::Overdue), Outcome::Done);
+        assert_eq!(in_sight(&ed), ["fix the gate @20261130"]);
+        assert_eq!(
+            (ed.hoists.len(), ed.hoisted()),
+            (2, Some(Hoisted::Parts(1)))
+        );
+        assert_eq!(under(&ed), Some("House".to_string()));
+        // A headline hoisted inside the view is still in the view: the tags
+        // have the filter's colors, and `a-r` filters what is hoisted.
+        keys(&mut ed, "a-enter");
+        type_text(&mut ed, "buy hinges @20261201");
+        keys(&mut ed, "a-[");
+        assert_eq!((ed.hoists.len(), ed.hoisted_by()), (3, None));
+        assert_eq!(shown_tags(&ed), [vec![tag::Show::Holds]]);
+        assert_eq!(keys(&mut ed, "a-r"), [Outcome::Done]);
+        assert_eq!(
+            (ed.hoists.len(), ed.hoisted_by()),
+            (4, Some(Filter::Overdue))
+        );
+        assert_eq!(sound(&ed), Ok(()));
+        keys(&mut ed, "a-] a-] a-] a-]");
+        assert_eq!(ed.hoisted(), None);
+        assert_eq!(
+            shape(&ed)[5..7],
+            [".fix the gate @20261130", "..buy hinges @20261201"]
+        );
+    }
+
+    /// A filter's view stays a filter's view when a change is taken back in
+    /// it, and when the cursor comes back to a place in it.
+    #[test]
+    fn a_filter_s_view_after_an_undo_and_on_the_way_back() {
+        let mut ed = tagged();
+        ed.filter(Filter::Today);
+        keys(&mut ed, "down end");
+        type_text(&mut ed, " twice");
+        assert_eq!(text_of(&ed, 1), "ask about the fee twice");
+        assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
+        assert_eq!(text_of(&ed, 1), "ask about the fee");
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::Done]);
+        assert_eq!(text_of(&ed, 1), "ask about the fee twice");
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+
+        // To a headline outside the view, and back: both parts are there
+        // again, the one in the closed headline too, which stays closed.
+        let mut ed = tagged();
+        keys(&mut ed, "c-kp-");
+        ed.filter(Filter::Today);
+        keys(&mut ed, "down down");
+        assert_eq!(text_of(&ed, ed.cur), "Errands @20261207");
+        assert!(ed.go_to_headline(4));
+        assert_eq!((ed.hoisted(), ed.cur), (None, 4));
+        assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
+        assert_eq!(ed.hoisted_by(), Some(Filter::Today));
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(text_of(&ed, ed.cur), "Errands @20261207");
+        assert!(!ed.headlines()[0].open);
+        assert_eq!(sound(&ed), Ok(()));
+        // And forward again, out of the view.
+        assert_eq!(keys(&mut ed, "a-right"), [Outcome::Done]);
+        assert_eq!((ed.hoisted(), ed.cur), (None, 4));
     }
 
     /// Where otled departs from SKPlus at the most a headline can hold

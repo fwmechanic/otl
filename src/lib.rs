@@ -8,6 +8,7 @@ pub mod lost;
 pub mod note;
 pub mod outline;
 pub mod search;
+pub mod tag;
 pub mod url;
 pub mod versions;
 pub mod wiki;

@@ -11,6 +11,7 @@ use otl::outline::{
     Prompt, MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
+use otl::tag::{self, Clock, Filter};
 use otl::url::{self, is_url};
 use otl::versions::local;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -80,6 +81,9 @@ const OPTIONS_KEYS: &str = "Search Options: up, down; enter changes, esc goes ba
 const URL_LIST_KEYS: &str = "URLs: up, down; enter opens, c-c copies, esc goes back";
 /// And of the headlines that begin with a WikiWord.
 const HEADLINE_LIST_KEYS: &str = "Headlines: up, down; enter goes there, esc goes back";
+
+/// What the status line says while the list of filters is up.
+const FILTER_KEYS: &str = "Filters: up, down; enter or a letter runs one, esc goes back";
 
 /// What the status line says while the list of what the saves took away is up.
 const LOST_KEYS: &str = "enter brings back, esc goes back";
@@ -467,6 +471,13 @@ struct Look {
     /// WikiWord elsewhere: where `a-u` would go. Reverse video in the
     /// WikiWords' color.
     target: Style,
+    /// A time tag that otled knows (`@bh`, `@20261209`): cyan, as the marks
+    /// are, so that a word that is none (`@bhx`) shows by staying plain.
+    tag: Style,
+    /// In a filter's view, a tag that holds under the filter, and one that
+    /// does not: the terminal's green and its red.
+    holds: Style,
+    fails: Style,
 }
 
 impl Look {
@@ -540,6 +551,9 @@ impl Look {
             wiki: Style::new(),
             unmade: Style::new(),
             target: Style::new(),
+            tag: mark,
+            holds: Style::new().fg(Color::Green),
+            fails: Style::new().fg(Color::Red),
         }
         .with_wiki_color(amber)
     }
@@ -686,6 +700,9 @@ pub struct App {
     /// of, or the headlines that begin with a WikiWord, for it to go to one;
     /// and the one chosen.
     urls: Option<(Vec<Listed>, usize)>,
+    /// The filters, listed in the outline's place for `a-f` to run one of:
+    /// the row that is chosen.
+    filters: Option<usize>,
     /// What the saves took away, listed in the outline's place for `a-h` to
     /// bring one back; and how many rows the list had when it was last drawn.
     lost: Option<LostList>,
@@ -751,6 +768,7 @@ impl App {
             help_pages: 1,
             copied: None,
             urls: None,
+            filters: None,
             lost: None,
             lost_page: 1,
             pasted_url: None,
@@ -826,6 +844,7 @@ impl App {
             self.asking = Some(Asking::UrlIntoNote);
             return;
         }
+        self.ed.set_clock(Clock::of((self.now)()));
         let pasted = self.ed.paste(text);
         self.say_pasted(pasted, None);
     }
@@ -1046,6 +1065,37 @@ impl App {
             }
             return;
         }
+        // While the list of filters is up, the keys choose one and run it:
+        // enter the chosen one, a letter its own.
+        if let Some(chosen) = self.filters {
+            self.message.clear();
+            let letter = |c: char| Filter::ALL.into_iter().find(|f| f.letter() == c);
+            let picked = match key.base {
+                Base::Up => {
+                    self.filters = Some(chosen.saturating_sub(1));
+                    None
+                }
+                Base::Down => {
+                    self.filters = Some((chosen + 1).min(Filter::ALL.len() - 1));
+                    None
+                }
+                Base::Enter => Filter::ALL.get(chosen).copied(),
+                Base::Esc => {
+                    self.filters = None;
+                    None
+                }
+                Base::Char(c) if !key.ctrl && !key.alt => letter(c.to_ascii_lowercase()),
+                _ => None,
+            };
+            if let Some(filter) = picked {
+                self.filters = None;
+                self.ed.set_clock(Clock::of((self.now)()));
+                if let Outcome::NothingFor(filter) = self.ed.filter(filter) {
+                    self.say(filter.nothing());
+                }
+            }
+            return;
+        }
         // While the list of what the saves took away is up, the keys choose a
         // row, look for a text, and bring the chosen row back.
         if self.lost.is_some() {
@@ -1095,7 +1145,9 @@ impl App {
             return;
         }
         self.message.clear();
-        // The time and date come from this program's clock.
+        // The time and date come from this program's clock, and so does the
+        // day that a typed `@wed` stands for.
+        self.ed.set_clock(Clock::of((self.now)()));
         let outcome = match self.ed.key(key) {
             Outcome::Date => self.ed.date(&date_text((self.now)())),
             Outcome::DateAtEnd => self.ed.date_at_end(&date_text((self.now)())),
@@ -1160,7 +1212,19 @@ impl App {
             Outcome::Replaced(places) => self.say(format!("Replaced in {places} places")),
             Outcome::Write(name) => self.write_part(&name),
             Outcome::NothingToWrite => self.refuse("Nothing to write"),
+            // The list starts on the filter that ran last.
+            Outcome::Filters => {
+                let last = self.ed.hoisted_by().or(self.ed.last_filter());
+                let row = last.and_then(|last| Filter::ALL.iter().position(|&f| f == last));
+                self.filters = Some(row.unwrap_or(0));
+            }
+            Outcome::NothingFor(filter) => self.say(filter.nothing()),
+            Outcome::NoFilter => self.refuse("No filter has run yet"),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
+        }
+        // A typed word that was to become a date, and stayed as it is.
+        if self.ed.date_unfit() && self.message.is_empty() {
+            self.refuse("No room for the date: a headline holds 254 characters");
         }
     }
 
@@ -1399,6 +1463,8 @@ impl App {
         self.ed.set_size(height - 1, width);
 
         let look = self.look;
+        // A tag shows what it is worth at this moment.
+        self.ed.set_clock(Clock::of((self.now)()));
         // The list of keys takes the place of the outline, or of the note.
         let mut key_list = Vec::new();
         if let Some(page) = self.help {
@@ -1425,6 +1491,25 @@ impl App {
                 let end = if n == *chosen { width } else { cells.len() };
                 lines.push(line_of((0..end).map(|col| {
                     let style = match n == *chosen && col >= 1 {
+                        true => look.bar,
+                        false => Style::new(),
+                    };
+                    (cells.get(col).copied().unwrap_or(' '), style)
+                })));
+            }
+        }
+        // And so does the list of filters, each behind the letter that runs
+        // it.
+        if let Some(chosen) = self.filters.filter(|_| self.help.is_none()) {
+            let first = (chosen + 2).saturating_sub(height);
+            chosen_row = Some(1 + chosen - first);
+            let rows = Filter::ALL.iter().enumerate();
+            for (n, filter) in rows.skip(first).take(height - 1) {
+                let letter = filter.letter().to_ascii_uppercase();
+                let cells: Vec<char> = format!("  {letter}  {}", filter.name()).chars().collect();
+                let end = if n == chosen { width } else { cells.len() };
+                lines.push(line_of((0..end.min(width)).map(|col| {
+                    let style = match n == chosen && col >= 1 {
                         true => look.bar,
                         false => Style::new(),
                     };
@@ -1482,8 +1567,11 @@ impl App {
                 })));
             }
         }
-        let listed =
-            self.help.is_some() || self.urls.is_some() || options.is_some() || self.lost.is_some();
+        let listed = self.help.is_some()
+            || self.urls.is_some()
+            || self.filters.is_some()
+            || options.is_some()
+            || self.lost.is_some();
         let note = self.ed.note().filter(|_| !listed);
         if let Some(note) = note {
             // A URL in the note is set off, and so is the text that a Search
@@ -1553,6 +1641,20 @@ impl App {
                     (false, true) => style.patch(look.unmade),
                     (false, false) => style,
                 };
+                // A time tag has its own color, but not on a bar that is
+                // reverse video, where the marks have none either. In a
+                // filter's view it is green if it holds under the filter and
+                // red if it does not, on any bar.
+                let tagged = row.tags.iter().find(|(cols, _)| cols.contains(&col));
+                let style = match tagged.map(|(_, show)| show) {
+                    Some(_) if asked => style,
+                    Some(tag::Show::Known) if band.is_none() || look.mark_on_band => {
+                        style.patch(look.tag)
+                    }
+                    Some(tag::Show::Holds) => style.patch(look.holds),
+                    Some(tag::Show::Fails) => style.patch(look.fails),
+                    _ => style,
+                };
                 // The headline that the WikiWord at the cursor leads to has
                 // its first word, which is that word, in reverse video.
                 let target = row.target.as_ref().is_some_and(|word| word.contains(&col));
@@ -1595,6 +1697,7 @@ impl App {
         // nothing about a list, and is left out. The dot stays.
         let listed = self.help.is_some()
             || self.urls.is_some()
+            || self.filters.is_some()
             || self.lost.is_some()
             || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
         let state = match self.ed.changed() {
@@ -1706,6 +1809,9 @@ impl App {
                     false => (URL_LIST_KEYS.to_string(), false),
                 }
             }
+            (None, None, None, None) if self.filters.is_some() && self.message.is_empty() => {
+                (FILTER_KEYS.to_string(), false)
+            }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
         let mut parts: Vec<(Part, String)> = [(Part::State, state), (Part::Said, said)]
@@ -1741,23 +1847,36 @@ impl App {
         let name: Vec<char> = shown_name(&self.name, &self.home).chars().collect();
         let file = name.iter().rev().take_while(|&&c| c != '/').count();
         // A hoisted headline is named after the file, its start at least, if
-        // the window has room for both; the hoisted block by the number of
-        // its parts.
+        // the window has room for both; the hoisted block, and a filter's
+        // view, by the number of its parts, and by the headline that the
+        // cursor's part is under in the outline, if there is room for that
+        // too.
         let hoisted = self.ed.hoisted().filter(|_| headline.is_none() && !listed);
-        let hoisted = hoisted.map(|hoisted| {
-            let text: String = match hoisted {
-                Hoisted::Headline(h) => {
-                    let text = h.text.iter().map(|&b| screen_char(b));
-                    text.take(HOIST_CHARS).collect()
-                }
-                Hoisted::Parts(1) => "the block: 1 part".to_string(),
-                Hoisted::Parts(parts) => format!("the block: {parts} parts"),
-            };
+        let start = |h: &Headline| -> String {
+            let text = h.text.iter().map(|&b| screen_char(b));
+            text.take(HOIST_CHARS).collect()
+        };
+        let hoisted: Vec<String> = match hoisted {
+            Some(Hoisted::Headline(h)) => vec![start(h)],
+            Some(Hoisted::Parts(parts)) => {
+                let what = self.ed.hoisted_by().map_or("the block", Filter::name);
+                let parts = match parts {
+                    1 => format!("{what}: 1 part"),
+                    parts => format!("{what}: {parts} parts"),
+                };
+                let under = self.ed.part_under().map(start);
+                let under = under.map(|under| format!("{parts}, under {}", under.trim_end()));
+                under.into_iter().chain([parts]).collect()
+            }
+            None => Vec::new(),
+        };
+        let hoisted = hoisted.into_iter().map(|text| {
             let shown: String = [MARK_HOIST, ' '].into_iter().chain(text.chars()).collect();
             shown.trim_end().to_string()
         });
         let mut room = room;
-        if let Some(hoisted) = hoisted.filter(|shown| room >= file + 3 + len(shown)) {
+        let mut hoisted = hoisted.filter(|shown| room >= file + 3 + len(shown));
+        if let Some(hoisted) = hoisted.next() {
             room -= 3 + len(&hoisted);
             parts.insert(0, (Part::Hoist, hoisted));
         }
@@ -2089,7 +2208,7 @@ mod tests {
     fn f1_lists_the_keys_until_the_next_key() {
         let (mut app, _scratch) = app("keys");
         keys(&mut app, "down f1");
-        let Drawn { rows, cursor, bar } = draw(&mut app, 120, 46);
+        let Drawn { rows, cursor, bar } = draw(&mut app, 120, 50);
         assert!(
             rows[0].starts_with("═ Keys in the outline: any key goes back   ═"),
             "{}",
@@ -2144,12 +2263,17 @@ mod tests {
             "  a-bksp         Undo last change to the outline       c-v            Paste from the clipboard",
             "  as-bksp        Redo it",
         ]);
-        assert_eq!(rows[39..45], [
+        assert_eq!(rows[39..50], [
+            "                                                     Tags",
+            "Hoist                                                  a-x            Mark headline done, or not done",
+            "  a-[            Hoist Headline: work in it alone      a-f            Filter headlines by their tags",
+            "  c-k [          Hoist the block's headlines           a-r            Filter again",
+            "  a-]            Leave the hoist",
             "                                                     File",
-            "Hoist                                                  F2, c-k d      Save Outline to File",
-            "  a-[            Hoist Headline: work in it alone      a-h            Bring back what a save took away",
-            "  c-k [          Hoist the block's headlines           esc            Leave, saving a changed outline",
-            "  a-]            Leave the hoist                       c-k q          Leave without saving",
+            "                                                       F2, c-k d      Save Outline to File",
+            "                                                       a-h            Bring back what a save took away",
+            "                                                       esc            Leave, saving a changed outline",
+            "                                                       c-k q          Leave without saving",
             "                                                       F1             This list of keys",
         ]);
         // Every command is there, under its keys.
@@ -2162,7 +2286,7 @@ mod tests {
             );
         }
         // The titles are bold, and nothing else is.
-        let (buffer, _) = cells(&mut app, 120, 46);
+        let (buffer, _) = cells(&mut app, 120, 50);
         let bold = where_cells(&buffer, |cell| cell.modifier.contains(Modifier::BOLD));
         assert_eq!(bold[..6], (0..6).map(|x| (x, 1)).collect::<Vec<_>>());
         let titles: usize = otl::outline::KEYS.iter().map(|g| g.title.len()).sum();
@@ -2183,7 +2307,7 @@ mod tests {
     fn a_list_of_keys_too_long_for_the_window_has_pages() {
         let (mut app, _scratch) = app("pages");
         keys(&mut app, "f1");
-        // 20 rows for the list, one column wide: five pages.
+        // 20 rows for the list, one column wide: six pages.
         let mut seen = Vec::new();
         let turns = [
             (1, "pgdn"),
@@ -2191,12 +2315,13 @@ mod tests {
             (3, "pgdn"),
             (4, "pgdn"),
             (5, "pgdn"),
-            (5, "pgup"),
-            (4, "x"),
+            (6, "pgdn"),
+            (6, "pgup"),
+            (5, "x"),
         ];
         for (page, next) in turns {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
-            let said = format!("Keys, page {page} of 5: pgdn or pgup; any other key goes back");
+            let said = format!("Keys, page {page} of 6: pgdn or pgup; any other key goes back");
             assert!(rows[0].contains(&said), "{}", rows[0]);
             if seen.len() < page {
                 seen.push(rows[1..].join("\n"));
@@ -2204,7 +2329,7 @@ mod tests {
             keys(&mut app, next);
         }
         assert!(app.help.is_none());
-        // Between them the five pages have every command once.
+        // Between them the six pages have every command once.
         let seen = seen.join("\n");
         for (keys, name) in otl::outline::KEYS.iter().flat_map(|group| group.commands) {
             let lines = seen.lines().filter(|line| line.contains(name)).count();
@@ -2212,7 +2337,7 @@ mod tests {
         }
         // No page starts with an empty row or ends with a title.
         keys(&mut app, "f1");
-        for _ in 0..5 {
+        for _ in 0..6 {
             let Drawn { rows, .. } = draw(&mut app, 64, 21);
             assert_ne!(rows[1], "");
             let last = rows.iter().rposition(|row| !row.is_empty()).unwrap();
@@ -2220,8 +2345,8 @@ mod tests {
             keys(&mut app, "pgdn");
         }
         // On the first page pgup stays there, on the last pgdn does.
-        assert_eq!(app.help, Some(4));
-        keys(&mut app, "pgup pgup pgup pgup pgup");
+        assert_eq!(app.help, Some(5));
+        keys(&mut app, "pgup pgup pgup pgup pgup pgup");
         assert_eq!(app.help, Some(0));
     }
 
@@ -3393,6 +3518,313 @@ mod tests {
         // What SKPlus has on c-d is on a-d.
         keys(&mut app, "esc c-pgup home a-d a-d");
         assert_eq!(draw(&mut app, 60, 6).cursor, (5, 1));
+    }
+
+    /// The day, as a tag has it, that this machine's clock shows so many
+    /// seconds after the moment of the tests below: `date` knows it by
+    /// another road.
+    fn day_after(seconds: u64) -> String {
+        let date = Command::new("date")
+            .env("LC_ALL", "C")
+            .arg(format!("--date=@{}", 1_784_517_945 + seconds))
+            .arg("+%Y%m%d")
+            .output()
+            .unwrap();
+        String::from_utf8(date.stdout).unwrap().trim().to_string()
+    }
+
+    /// A word typed behind `@` becomes the date it stands for by this
+    /// machine's clock, at the first key that does not go on with it, and
+    /// `a-bksp` gives the word back.
+    #[test]
+    fn a_typed_word_becomes_its_date_by_this_machine_s_clock() {
+        let (mut app, _scratch) = app("tag-date");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        let (today, tomorrow) = (day_after(0), day_after(86_400));
+        assert!(today.len() == 8 && today < tomorrow, "{today} {tomorrow}");
+        let text =
+            |app: &App, n: usize| String::from_utf8(app.ed.headlines()[n].text.clone()).unwrap();
+        keys(&mut app, "end space @ t o d a y");
+        assert_eq!(text(&app, 0), "A top @today");
+        keys(&mut app, "space");
+        assert_eq!(text(&app, 0), format!("A top @{today}"));
+        keys(&mut app, "@ t o m o r r o w down");
+        assert_eq!(text(&app, 0), format!("A top @{today} @{tomorrow}"));
+        assert_eq!(app.message, "");
+        let row = &draw(&mut app, 60, 6).rows[1];
+        assert!(
+            row.ends_with(&format!("A top @{today} @{tomorrow}")),
+            "{row}"
+        );
+        // The date is a change of its own, and the word stays as typed.
+        keys(&mut app, "up a-bksp");
+        assert_eq!(text(&app, 0), format!("A top @{today} @tomorrow"));
+        keys(&mut app, "down up");
+        assert_eq!(text(&app, 0), format!("A top @{today} @tomorrow"));
+        // A pasted word is not typed, and a paste ends a typed one.
+        keys(&mut app, "down end space @ t o d a y");
+        app.paste(" @tomorrow");
+        assert_eq!(text(&app, 1), format!("B mid @{today} @tomorrow"));
+    }
+
+    /// A headline without room for the date keeps the word, and the status
+    /// line says so until the next key.
+    #[test]
+    fn a_date_without_room_is_said_on_the_status_line() {
+        let (mut app, _scratch) = app("tag-room");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "end");
+        app.paste(&"x".repeat(240));
+        assert_eq!(app.ed.headlines()[0].text.len(), 245);
+        // The mark that says done has no room either.
+        keys(&mut app, "a-x");
+        assert_eq!(app.message, "A headline holds 254 characters");
+        assert!(app.refused);
+        keys(&mut app, "space @ t o d a y");
+        assert_eq!(app.message, "");
+        keys(&mut app, "space");
+        assert_eq!(
+            app.message,
+            "No room for the date: a headline holds 254 characters"
+        );
+        assert!(app.refused);
+        assert!(app.ed.headlines()[0].text.ends_with(b"x @today"));
+        keys(&mut app, "left");
+        assert_eq!(app.message, "");
+    }
+
+    /// `a-x` marks the cursor's headline done with today's date, and takes
+    /// the mark away again.
+    #[test]
+    fn a_x_marks_a_headline_done_with_today_s_date() {
+        let (mut app, _scratch) = app("tag-done");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        let today = day_after(0);
+        keys(&mut app, "down a-x");
+        assert_eq!(
+            app.ed.headlines()[1].text,
+            format!("B mid @!{today}").as_bytes()
+        );
+        assert!(app.message.is_empty() && app.ed.changed());
+        let row = &draw(&mut app, 60, 6).rows[2];
+        assert!(row.ends_with(&format!("B mid @!{today}")), "{row}");
+        keys(&mut app, "a-x");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid");
+        assert_eq!(app.message, "");
+    }
+
+    /// A time tag that otled knows is cyan, as the marks are, and a word
+    /// that is none is plain. On a bar that is reverse video it has no color,
+    /// as a mark has none there.
+    #[test]
+    fn a_time_tag_is_cyan_and_a_word_that_is_none_is_plain() {
+        let (mut app, _scratch) = app("tag-cyan");
+        keys(
+            &mut app,
+            "down end space @ b h space @ b h x space @ 2 0 2 6 1 2 0 9 space @ ! up",
+        );
+        assert_eq!(app.ed.headlines()[1].text, b"B mid @bh @bhx @20261209 @!");
+        // The cyan cells of the headline's text: `@bh`, the date and `@!`.
+        let tags = |app: &mut App| -> Vec<u16> {
+            let (buffer, _) = cells(app, 60, 12);
+            let cyan = where_cells(&buffer, |cell| cell.fg == Color::Cyan);
+            let in_text = cyan.iter().filter(|&&(x, y)| y == 2 && x >= 5);
+            in_text.map(|&(x, _)| x).collect()
+        };
+        let known: Vec<u16> = (11..14).chain(20..29).chain(30..32).collect();
+        app.look = Look::new(Some(DARK));
+        assert_eq!(tags(&mut app), known);
+        // On the bar too, which is a band of color there.
+        keys(&mut app, "down");
+        assert_eq!(tags(&mut app), known);
+        // A terminal that has not told its colors: its cyan off the bar,
+        // and none on the bar.
+        app.look = Look::new(None);
+        assert!(tags(&mut app).is_empty());
+        keys(&mut app, "up");
+        assert_eq!(tags(&mut app), known);
+        // A WikiWord inside a tag is the tag's: no amber, and no line.
+        keys(&mut app, "end space @ B H");
+        app.look = Look::new(Some(DARK));
+        let amber = app.look.changed.fg.expect("the dot has a color");
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let capital = where_cells(&buffer, |cell| cell.symbol() == "H");
+        assert_eq!(capital.len(), 1);
+        assert_eq!(buffer[capital[0]].fg, Color::Cyan);
+        assert!(where_cells(&buffer, |cell| cell.underline_color == amber).is_empty());
+    }
+
+    /// `a-f` puts the list of filters in the outline's place: a letter runs
+    /// its filter, enter the chosen one, and esc leaves.
+    #[test]
+    fn a_f_lists_the_filters_and_a_letter_or_enter_runs_one() {
+        let (mut app, _scratch) = app("filters");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        keys(&mut app, "a-r");
+        assert_eq!(app.message, "No filter has run yet");
+        assert!(app.refused);
+        keys(&mut app, "a-f");
+        let Drawn { rows, cursor, .. } = draw(&mut app, 70, 8);
+        assert!(
+            rows[0].starts_with("═ Filters: up, down; enter or a letter runs one, esc goes back ═"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[1..],
+            [
+                "  N  Now",
+                "  T  Today",
+                "  W  This week",
+                "  O  Overdue",
+                "  D  Done this week",
+                "",
+                ""
+            ]
+        );
+        assert_eq!(cursor, (2, 1));
+        // esc leaves, and nothing has run.
+        keys(&mut app, "esc");
+        assert!(app.filters.is_none() && app.ed.last_filter().is_none());
+        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.OTL ═"));
+        // A letter runs its filter. Nothing in this outline has a tag.
+        keys(&mut app, "a-f t");
+        assert_eq!(app.message, "Nothing for Today");
+        assert!(!app.refused && app.filters.is_none() && app.ed.hoisted().is_none());
+        // The list starts on the filter that ran last. A key that is none
+        // of the list's does nothing; enter runs the chosen one.
+        keys(&mut app, "a-f");
+        assert_eq!(app.filters, Some(1));
+        assert_eq!(draw(&mut app, 70, 8).cursor, (2, 2));
+        keys(&mut app, "x down down down down down up f2");
+        assert_eq!(app.filters, Some(3));
+        assert_eq!(app.message, "");
+        keys(&mut app, "enter");
+        assert_eq!(app.message, "Nothing is overdue");
+        assert!(app.filters.is_none());
+        keys(&mut app, "a-f D");
+        assert_eq!(app.message, "Nothing was done this week");
+        keys(&mut app, "a-f n");
+        assert_eq!(app.message, "Nothing for Now");
+        keys(&mut app, "a-f w");
+        assert_eq!(app.message, "Nothing for This week");
+        assert!(!app.ed.changed());
+    }
+
+    /// A filter's view is named on the status line, with the number of its
+    /// parts and what the cursor's part is under. In it a tag is green if it
+    /// holds under the filter and red if it does not, and one that the
+    /// filter does not ask about is plain.
+    #[test]
+    fn a_filter_s_view_names_the_filter_and_colors_the_tags() {
+        let (mut app, _scratch) = app("filter-view");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        app.look = Look::new(Some(DARK));
+        let today = day_after(0);
+        // "B mid" is for today, and "F open leaf" was for a day long ago.
+        keys(&mut app, "down end space @ t o d a y space");
+        keys(&mut app, "c-pgdn end space @ 2 0 2 0 0 1 0 1 c-pgup");
+        keys(&mut app, "a-f t");
+        let Drawn { rows, .. } = draw(&mut app, 70, 8);
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ Today: 1 part, under A top ═ ● ═══"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[1..5],
+            [
+                format!("  ▌B mid @{today}"),
+                "     C deep".to_string(),
+                "       D deepest".to_string(),
+                String::new()
+            ]
+        );
+        // The cells of that color that are a tag's: a mark is cyan too.
+        let colored = |app: &mut App, color: Color| {
+            let (buffer, _) = cells(app, 70, 8);
+            let of_tag = |c: char| c.is_ascii_alphanumeric() || c == '@' || c == '!';
+            where_cells(&buffer, |cell| {
+                cell.fg == color && cell.symbol().chars().all(of_tag)
+            })
+        };
+        let cols = |from: u16, to: u16, y: u16| (from..to).map(|x| (x, y)).collect::<Vec<_>>();
+        assert_eq!(colored(&mut app, Color::Green), cols(9, 18, 1));
+        assert!(colored(&mut app, Color::Red).is_empty());
+        assert!(colored(&mut app, Color::Cyan).is_empty());
+        // Marked done, the headline stays until the filter runs again, and
+        // its done tag is red at once.
+        keys(&mut app, "a-x");
+        assert_eq!(colored(&mut app, Color::Green), cols(9, 18, 1));
+        assert_eq!(colored(&mut app, Color::Red), cols(19, 29, 1));
+        keys(&mut app, "a-r");
+        assert_eq!(app.message, "Nothing for Today");
+        assert!(app.ed.hoisted().is_none());
+        // Outside a view both are tags that otled knows.
+        assert_eq!(
+            colored(&mut app, Color::Cyan),
+            [cols(11, 20, 2), cols(21, 31, 2), cols(15, 24, 7)].concat()
+        );
+        // Done this week asks the done tag alone: the date is plain.
+        keys(&mut app, "a-f d");
+        let rows = draw(&mut app, 70, 8).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ Done this week: 1 part, under A top ═ ● ═══"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(colored(&mut app, Color::Green), cols(19, 29, 1));
+        assert!(colored(&mut app, Color::Red).is_empty());
+        assert!(colored(&mut app, Color::Cyan).is_empty());
+        // In a window without room for it, what the part is under gives way.
+        let rows = draw(&mut app, 46, 8).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ Done this week: 1 part ═ ● ═══"),
+            "{}",
+            rows[0]
+        );
+        // Overdue takes that view's place. Its part is from the top level,
+        // and so is under nothing.
+        keys(&mut app, "a-f o");
+        let rows = draw(&mut app, 70, 8).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ Overdue: 1 part ═ ● ═══"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(rows[1..3], ["  ▌F open leaf @20200101", ""]);
+        assert_eq!(colored(&mut app, Color::Green), cols(15, 24, 1));
+        // One a-] leaves, to the whole outline.
+        keys(&mut app, "a-]");
+        assert!(app.ed.hoisted().is_none());
+        assert!(draw(&mut app, 70, 8).rows[0].starts_with("═ T.OTL ═ ● ═══"));
+    }
+
+    /// The block's view says what the cursor's part is under too.
+    #[test]
+    fn the_status_line_says_what_the_cursor_s_part_is_under() {
+        let (mut app, _scratch) = app("hoist-under");
+        // "C deep" with what is under it, and the outline's last headline.
+        keys(&mut app, "down down c-k l c-pgdn c-k l c-k [");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            "{}",
+            rows[0]
+        );
+        keys(&mut app, "up");
+        let rows = draw(&mut app, 60, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts, under B mid ═══"),
+            "{}",
+            rows[0]
+        );
+        let rows = draw(&mut app, 40, 12).rows;
+        assert!(
+            rows[0].starts_with("═ T.OTL ═ ▲ the block: 2 parts ═══"),
+            "{}",
+            rows[0]
+        );
     }
 
     /// `a-h` lists what the saves took away, the newest save first, and

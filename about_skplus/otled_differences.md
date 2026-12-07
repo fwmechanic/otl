@@ -27,6 +27,9 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-]` | leave the hoist |
 | `a-left` | go back to where `a-u` left for a WikiWord's headline ("WikiWords") |
 | `a-right` | go forward again, to where `a-left` came from |
+| `a-x` | mark the cursor's headline done, with `@!` and today's date, or take that mark away ("Time tags") |
+| `a-f` | list the filters, and show the headlines that one of them finds ("Time tags") |
+| `a-r` | run the filter again |
 
 The first four are for a keyboard without a numeric keypad.
 
@@ -333,7 +336,9 @@ the window shows the outline's own headlines, not copies.
   it stands on the top level with all that is under it, marked or not, and
   the parts follow one another in the outline's order. The cursor stays on
   its headline if that is in a part, and else goes to the first part. The
-  status line says "the block: 3 parts" behind the `▲`.
+  status line says "the block: 3 parts" behind the `▲`, and what the
+  cursor's part is under in the outline, if it is under a headline and
+  the window has room for that: "the block: 3 parts, under Bank".
 - All of the above holds for it: every command has what is in sight for the
   whole outline, a search looks there alone, `a-]` leaves and gives the
   window back, `a-[` hoists a headline of a part further, a save writes the
@@ -758,6 +763,89 @@ by looking.
   SKPlus's own *Go to Previous Position* (`c-q p`) is as it was: one
   position, the headline only, which most commands that move set anew.
 
+## Time tags
+
+SKPlus knows nothing of dates in a headline. In otled a word in a headline's
+text that begins with `@` can say when the headline matters, and a filter
+shows the headlines that matter now. Nothing of it is in the file but the
+words themselves, so SKPlus reads and writes such a file as any other.
+
+- The tags: a day, `@20261209`, which can have a time of day,
+  `@20261209_1500` (that day from 3 pm on); business hours, `@bh`, Monday to
+  Friday from 9:00 to 17:00 by this machine's clock, or by the clock of one
+  of four zones of the United States, `@bhw`, `@bhm`, `@bhc`, `@bhe`
+  (Pacific, Mountain, Central, Eastern, each with daylight time from the
+  second Sunday of March to the first Sunday of November; no holidays); a
+  season, `@spring`, `@summer`, `@fall`, `@winter`, by the month (spring is
+  March to May); and the mark of a done headline, `@!`, with the day it was
+  done if it says one, `@!20261209`. Capitals count for nothing.
+- A word is a tag only where a word can begin (at the text's start, behind
+  a space, behind an opening bracket or quote), and only if it is one of
+  these: `@walmart`, `@bhx` and the `@` of an email address are text. In a
+  note nothing is a tag.
+- A tag is drawn in cyan, as the marks are, so that a typo shows by staying
+  plain. A WikiWord inside a tag (`@BH`) is the tag's.
+- A word typed behind `@` becomes the date it stands for: `@today`,
+  `@tomorrow`, a day of the week (`@wed`, `@wednesday`: its next
+  occurrence, and today if today is that day), a month and day (`@12/9`:
+  in the year that puts it today or ahead), also with a year (`@12/9/27`,
+  `@12/9/2027`). It becomes the date at the first key that does not go on
+  with the word: a space, a period, a comma, a closing bracket, `enter`, a
+  key that moves the cursor or is a command, a save. `a-bksp` takes the
+  date back, and the word then stays as it was typed. Only a typed word
+  changes: one that is pasted or is in the file already stays, and so does
+  one that the cursor left before it was whole. A headline without room
+  for the date keeps the word, and the status line says "No room for the
+  date: a headline holds 254 characters".
+- `a-x` marks the cursor's headline done: `@!` with today's date, at the
+  end of its text. On a headline that has a done mark it takes the mark
+  away, each one if there are several.
+- `a-f` puts the list of filters in the outline's place: Now, Today, This
+  week, Overdue, Done this week. A letter runs its filter (N, T, W, O, D),
+  `enter` runs the one under the bar, and `esc` leaves.
+- Now, Today and This week each have a period: this minute; today, from
+  midnight to midnight; this week, from Monday to Sunday. A tag holds if
+  its time and that period share a moment, and the filter finds a headline
+  that has a tag, with every tag holding, and no done mark. So `@20261209`
+  holds now and today on December 9, and all of its week; with `_1500` it
+  holds now from 3 pm on; `@bh` holds now during business hours, today on
+  a working day, and in any week; `@spring` holds on a day of spring, and
+  in a week that has one.
+- Overdue finds a headline with a date before today and no done mark,
+  whatever other tags it has. Done this week finds one with a done mark
+  whose day is in this week. A headline with a done mark is found by no
+  other filter.
+- What a filter finds shows as the hoisted block does ("The hoisted
+  block"): each headline that it finds is a part, on the top level with all
+  that is under it, and one that is found under another is in that one's
+  part. Nothing is marked for it. All of that section holds for the view:
+  the commands, what is refused, `a-[` inside it, `a-]`, `a-left`. A
+  filter looks at all that is in sight (the whole outline, or what is
+  hoisted), inside closed headlines too. A headline that it found inside a
+  closed one is hidden again when the view is left, unless the cursor is on
+  it: then what hides it is opened.
+- The status line names the filter behind the `▲`, counts the parts, and
+  says what the cursor's part is under in the outline: "Today: 2 parts,
+  under Bank".
+- In a filter's view a tag is green if it holds under that filter and red
+  if it does not (the terminal's green and its red), as it is at that
+  moment: a tag that is changed shows it at once. Overdue colors the dates
+  (green for one that has passed) and the done marks (red). Done this week
+  colors the done marks alone (green for one of this week). A tag that the
+  filter does not ask about is drawn as text. A headline hoisted inside the
+  view keeps the view's colors.
+- The view has what the filter found when it ran. `a-r` runs the filter
+  again, and the new view takes the old one's place; so does another
+  filter that is run from inside a view. The cursor stays on its headline
+  if the new view has it, and goes to the next part after its place if not.
+  Outside a view `a-r` runs the filter that ran last, and says "No filter
+  has run yet" if none has.
+- A filter that finds nothing makes no view, and the status line says so
+  ("Nothing for Today", "Nothing is overdue"). If it was run from inside a
+  view, that view is left.
+- A view is no change: the dot does not come on for it, and nothing of it
+  is in the file.
+
 ## The screen
 
 - No frame, no key legend, no clock and no outline number: one status line
@@ -776,7 +864,8 @@ by looking.
   is seen without being loud: a save is owed. SKPlus's is a small dot (`•`)
   on its frame's bottom line.
 - While a list is in the outline's place (the keys of `f1`, the Search
-  Options, the URLs of `a-u`, what the saves took away), the status line
+  Options, the URLs of `a-u`, the filters of `a-f`, what the saves took
+  away), the status line
   holds only the dot and what the list is, with its keys: the file's name
   (or the note's headline) says nothing about a list, and is left out.
 - What SKPlus says in a box over the window's corner ("Cannot demote here",
@@ -847,7 +936,8 @@ and goes from note to note. It marks a block of headlines, shows and hides
 it, goes to its ends, copies, transfers and deletes it, and writes it to a
 file of its own. It finds and
 replaces text in headlines and in notes, with five of SKPlus's eight Search
-Options, and types the time and date.
+Options, and types the time and date. And it has what SKPlus does not:
+the sections above.
 
 Still left out: *Block Sort*, a copy of the block of another outline,
 the search for words that sound alike, Insert File, a block written as a
