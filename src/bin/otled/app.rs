@@ -367,11 +367,15 @@ const CLOSED_AS_DRAWN: char = '▶';
 /// How far the bar's color is from the terminal's background toward its text,
 /// and a rule's from the text toward the background.
 const BAR_STRENGTH: f32 = 0.22;
-/// The same for the band on the headlines of the marked block, and for the bar
-/// on the cursor's headline when that is in the block: one paler than the bar,
-/// one stronger.
-const BLOCK_STRENGTH: f32 = 0.12;
-const BAR_IN_BLOCK_STRENGTH: f32 = 0.34;
+/// The band on the headlines of the marked block is cyan: the cyan of SKPlus's
+/// own bar. A gray band, paler than the bar, could not be told from the
+/// background on every screen.
+const BLOCK_CYAN: Rgb = (0x00, 0xaa, 0xaa);
+/// How far that band's color is from the terminal's background toward the
+/// cyan, and how far the bar on the cursor's headline, when that is in the
+/// block, is from the band toward the terminal's text.
+const BLOCK_STRENGTH: f32 = 0.35;
+const BAR_IN_BLOCK_STRENGTH: f32 = 0.30;
 const RULE_STRENGTH: f32 = 0.5;
 /// How far the text of a paler row is from the terminal's text toward its
 /// background.
@@ -396,12 +400,27 @@ fn luma(color: Rgb) -> f32 {
 }
 
 /// The color that is `share` of the way from one color to another.
-fn between(from: Rgb, to: Rgb, share: f32) -> Color {
+fn mix(from: Rgb, to: Rgb, share: f32) -> Rgb {
     let part = |from: u8, to: u8| {
         let (from, to) = (f32::from(from), f32::from(to));
         (from + (to - from) * share).round() as u8
     };
-    Color::Rgb(part(from.0, to.0), part(from.1, to.1), part(from.2, to.2))
+    (part(from.0, to.0), part(from.1, to.1), part(from.2, to.2))
+}
+
+fn between(from: Rgb, to: Rgb, share: f32) -> Color {
+    let (red, green, blue) = mix(from, to, share);
+    Color::Rgb(red, green, blue)
+}
+
+/// The band on a headline of the marked block, and the bar on the cursor's
+/// headline when it is one of them, in a terminal of these colors.
+fn block_bands(colors: Colors) -> (Color, Color) {
+    let band = mix(colors.background, BLOCK_CYAN, BLOCK_STRENGTH);
+    (
+        Color::Rgb(band.0, band.1, band.2),
+        between(band, colors.text, BAR_IN_BLOCK_STRENGTH),
+    )
 }
 
 /// The styles of the parts of the screen that otled sets off. The text of
@@ -454,8 +473,9 @@ impl Look {
     /// The bar is a soft band and the rules are dim, both of a color between the
     /// terminal's two. (Dim as an attribute would not do for the rules: WezTerm
     /// draws the line characters itself, and as bright as ever.) The marked
-    /// block is a paler band, and the bar on a headline of the block a stronger
-    /// one, so that the cursor's row is the strongest either way. For a terminal
+    /// block is a cyan band, and the bar on a headline of the block is that
+    /// band taken toward the text's color, so that the cursor's row shows in
+    /// the block too, and shows that it is of the block. For a terminal
     /// that has not told its colors the bar is reverse video, which reads in any
     /// colors, and a mark on it has no color of its own; the block is reverse
     /// video too, dim where the terminal dims it, and the rules are dim. The
@@ -467,13 +487,14 @@ impl Look {
         let mark = Style::new().fg(Color::Cyan);
         let reversed = Style::new().add_modifier(Modifier::REVERSED);
         let (bar, block, bar_in_block, rule) = match colors {
-            Some(Colors { text, background }) => {
-                let band = |strength| Style::new().bg(between(background, text, strength));
+            Some(colors @ Colors { text, background }) => {
+                let bar = Style::new().bg(between(background, text, BAR_STRENGTH));
                 let rule = Style::new().fg(between(text, background, RULE_STRENGTH));
+                let (block, bar_in_block) = block_bands(colors);
                 (
-                    band(BAR_STRENGTH),
-                    band(BLOCK_STRENGTH),
-                    band(BAR_IN_BLOCK_STRENGTH),
+                    bar,
+                    Style::new().bg(block),
+                    Style::new().bg(bar_in_block),
                     rule,
                 )
             }
@@ -1910,8 +1931,8 @@ mod tests {
         }
     }
 
-    /// The headlines of the marked block have a paler band than the bar, and the
-    /// bar on one of them is stronger than on any other headline.
+    /// The headlines of the marked block have a cyan band, and the bar on one
+    /// of them is that band made lighter, not the bar of any other headline.
     #[test]
     fn the_marked_block_is_a_band_of_its_own() {
         let (mut app, _scratch) = app("block");
@@ -1919,7 +1940,12 @@ mod tests {
         // cursor is on C deep.
         keys(&mut app, "down down f9 x esc up f7 down down f8 up");
         app.look = Look::new(Some(DARK));
-        let band = |strength| between(DARK.background, DARK.text, strength);
+        let bar = between(DARK.background, DARK.text, BAR_STRENGTH);
+        let (band, bar_in_block) = block_bands(DARK);
+        // On a black background the band is a dark cyan, and none of the
+        // three is another's color.
+        assert_eq!(band, Color::Rgb(0x00, 0x3c, 0x3c));
+        assert!(band != bar && bar_in_block != bar && bar_in_block != band);
         let cols = |from: u16, y: u16| (from..40).map(|x| (x, y)).collect::<Vec<_>>();
         let (buffer, _) = cells(&mut app, 40, 9);
         assert_eq!(
@@ -1927,15 +1953,12 @@ mod tests {
             ["     B mid", "      ≡C deep", "         D deepest"]
         );
         let block = [cols(4, 2), cols(8, 4)].concat();
+        assert_eq!(where_cells(&buffer, |cell| cell.bg == band), block);
         assert_eq!(
-            where_cells(&buffer, |cell| cell.bg == band(BLOCK_STRENGTH)),
-            block
-        );
-        assert_eq!(
-            where_cells(&buffer, |cell| cell.bg == band(BAR_IN_BLOCK_STRENGTH)),
+            where_cells(&buffer, |cell| cell.bg == bar_in_block),
             cols(6, 3)
         );
-        assert!(where_cells(&buffer, |cell| cell.bg == band(BAR_STRENGTH)).is_empty());
+        assert!(where_cells(&buffer, |cell| cell.bg == bar).is_empty());
         // The note's mark keeps its color on the band.
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
@@ -1945,12 +1968,9 @@ mod tests {
         // With the cursor outside the block, its bar is as ever.
         keys(&mut app, "c-pgup");
         let (buffer, _) = cells(&mut app, 40, 9);
+        assert_eq!(where_cells(&buffer, |cell| cell.bg == bar), cols(2, 1));
         assert_eq!(
-            where_cells(&buffer, |cell| cell.bg == band(BAR_STRENGTH)),
-            cols(2, 1)
-        );
-        assert_eq!(
-            where_cells(&buffer, |cell| cell.bg == band(BLOCK_STRENGTH)),
+            where_cells(&buffer, |cell| cell.bg == band),
             [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
         );
         // Block Mark Hide/Display takes the band away, and brings it back.

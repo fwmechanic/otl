@@ -760,15 +760,17 @@ by looking.
   | Part | Drawn |
   |------|-------|
   | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, the text on it unchanged |
-  | a headline of the marked block | a paler band, taken 12% of the way, from the column before its text to the window's edge, as the bar |
-  | the bar on a headline of the marked block | a stronger band, taken 34% of the way |
+  | a headline of the marked block | a cyan band: the terminal's background taken 35% of the way to cyan (`#00aaaa`, the cyan of SKPlus's bar), from the column before its text to the window's edge, as the bar; the text on it unchanged |
+  | the bar on a headline of the marked block | that band, taken 30% of the way to the text color |
   | the marks `≡` and `►` | cyan |
   | the dot for a changed outline | amber (`#e0a030`), on the terminal's background; on a light background the dot is darker |
   | what otled says when it has not done what a key asked ("Cannot demote here", a refused character, a key that is not a command, a save that failed) | red |
   | the rules of the status line (`═`) | dim: the text's color taken halfway to the background's |
 
   Cyan and red are the terminal's colors 6 and 1, so they follow its color
-  scheme; the amber is otled's own. otled asks the terminal for its two
+  scheme; the amber is otled's own, and so is the cyan of the block's band
+  (a gray band, paler than the bar, could not be told from the background
+  on every screen). otled asks the terminal for its two
   colors when it starts. A terminal that does not tell them gets the bar in
   reverse video, with a note's mark on it uncolored, the marked block in
   reverse video with the dim attribute, the rules with the dim attribute,
