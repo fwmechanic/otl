@@ -353,6 +353,10 @@ struct Look {
     /// it. `WIKI_COLOR` can name another color for the two.
     wiki: Style,
     unmade: Style,
+    /// The word that a headline begins with, while the cursor is in that
+    /// WikiWord elsewhere: where `a-u` would go. Reverse video in the
+    /// WikiWords' color.
+    target: Style,
 }
 
 impl Look {
@@ -423,6 +427,7 @@ impl Look {
             },
             wiki: Style::new(),
             unmade: Style::new(),
+            target: Style::new(),
         }
         .with_wiki_color(amber)
     }
@@ -435,6 +440,7 @@ impl Look {
         self.unmade = Style::new()
             .add_modifier(Modifier::UNDERLINED)
             .underline_color(color);
+        self.target = Style::new().fg(color).add_modifier(Modifier::REVERSED);
         self
     }
 }
@@ -1292,6 +1298,13 @@ impl App {
                     (true, _) => style.patch(look.wiki),
                     (false, true) => style.patch(look.unmade),
                     (false, false) => style,
+                };
+                // The headline that the WikiWord at the cursor leads to has
+                // its first word, which is that word, in reverse video.
+                let target = row.target.as_ref().is_some_and(|word| word.contains(&col));
+                let style = match target && !asked {
+                    true => style.patch(look.target),
+                    false => style,
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
@@ -3412,14 +3425,18 @@ mod tests {
         keys(&mut app, "O T L space down end space O T L");
         assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
         assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
-        // The word is in the WikiWords' color where it is a link, and
-        // nowhere else in the outline; nothing is underlined.
+        // The word is in the WikiWords' color where it is a link, and so
+        // is the first word of the headline it leads to, since the cursor is
+        // behind the link (that one is in reverse video, which has a test of
+        // its own). Nothing else in the outline is, and nothing is
+        // underlined.
         let color = app.look.wiki.fg.expect("a WikiWord has a color");
         let (buffer, _) = cells(&mut app, 60, 12);
         let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
         let mut colored = where_cells(&buffer, |cell| cell.fg == color);
         colored.retain(|at| at.1 > 0);
-        assert_eq!(colored, [(11, 2), (12, 2), (13, 2)]);
+        let (target, link) = ((3..6).map(|x| (x, 1)), (11..14).map(|x| (x, 2)));
+        assert_eq!(colored, target.chain(link).collect::<Vec<_>>());
         assert_eq!(where_cells(&buffer, underlined), []);
 
         // It comes before a URL in the headline's note: the cursor goes to
@@ -3524,6 +3541,49 @@ mod tests {
         assert_eq!(buffer[(2, 1)].underline_color, amber);
         let link = &buffer[(5, 1)];
         assert_eq!((link.fg, underlined(link)), (amber, false));
+    }
+
+    /// While the cursor is in a WikiWord that a headline begins with, that
+    /// headline's first word is in reverse video in the WikiWords' color: it
+    /// is where `a-u` would go.
+    #[test]
+    fn the_headline_that_a_wiki_word_leads_to_is_set_off() {
+        let (mut app, _scratch) = app("wiki-target");
+        keys(&mut app, "O T L space down end space O T L");
+        assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
+        app.look = Look::new(Some(DARK));
+        let amber = app.look.wiki.fg.expect("a WikiWord has a color");
+        let set_off = |app: &mut App, color: Color| {
+            let (buffer, _) = cells(app, 60, 12);
+            let is = |cell: &Cell| cell.fg == color && cell.modifier.contains(Modifier::REVERSED);
+            where_cells(&buffer, is)
+        };
+        // The cursor is right behind the word in the second headline: the
+        // first headline's first word is set off, and nothing else.
+        assert_eq!(set_off(&mut app, amber), [(3, 1), (4, 1), (5, 1)]);
+        // Away from the word, nothing is.
+        keys(&mut app, "home");
+        assert_eq!(set_off(&mut app, amber), []);
+        keys(&mut app, "end");
+
+        // In the color that is named for the WikiWords, and in a terminal
+        // that has not told its colors.
+        app.look = Look::new(Some(DARK)).with_wiki_color(Color::Cyan);
+        assert_eq!(set_off(&mut app, Color::Cyan), [(3, 1), (4, 1), (5, 1)]);
+        // There the cursor's own row is reverse video throughout, the bar,
+        // and its WikiWord with it.
+        app.look = Look::new(None);
+        let mut there = set_off(&mut app, Color::Yellow);
+        there.retain(|at| at.1 == 1);
+        assert_eq!(there, [(3, 1), (4, 1), (5, 1)]);
+
+        // On the headline itself, after `a-u`, nothing is set off: the
+        // cursor is in the word that its own headline begins with.
+        app.look = Look::new(Some(DARK));
+        keys(&mut app, "a-u");
+        assert_eq!(app.ed.window().iter().position(|row| row.current), Some(0));
+        assert_eq!(set_off(&mut app, amber), []);
     }
 
     /// `a-left` goes back to where `a-u` left for a WikiWord's headline, with

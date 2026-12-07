@@ -607,6 +607,12 @@ by looking.
   The dot stays amber either way. A terminal that has not told its colors
   gets its yellow for amber, and one that cannot color a line draws it in
   the text's color.
+- While the cursor is in a WikiWord that a headline begins with, in a
+  headline's text, that headline shows where `a-u` would go: its first word,
+  which is that word, is in reverse video in the WikiWords' color. Only a
+  headline that is in the window can show it, and every such headline does
+  if several begin with the word. A note's window is in the outline's
+  place, so nothing shows it from there.
 - `a-u` is the key, as for a URL. It takes the first of these that is there,
   in the outline and in a note's window:
   - the URL or path that the cursor is in, in a note's window: it is opened

@@ -539,6 +539,10 @@ pub struct Row {
     /// The columns of the other WikiWords in the text, which no headline
     /// begins with: `a-u` on one offers to make its headline.
     pub unmade: Vec<Range<usize>>,
+    /// The columns of the word that this headline begins with, while the
+    /// cursor is in that WikiWord somewhere in a headline's text: this is a
+    /// headline that `a-u` would go to.
+    pub target: Option<Range<usize>>,
 }
 
 /// Where the cursor was when it left for a WikiWord's headline, or when it
@@ -1572,18 +1576,24 @@ impl Editor {
     pub fn window(&self) -> Vec<Row> {
         let mut out = Vec::with_capacity(self.rows);
         let names = self.names();
+        // The WikiWord at the cursor points at the headlines that begin with
+        // it. Not from a note's window, which is in the outline's place.
+        let aim = match self.note {
+            None => self.wiki_in_text(),
+            Some(_) => None,
+        };
         let mut at = (!self.lines.is_empty()).then_some(self.top);
         while let Some(i) = at {
             if out.len() == self.rows {
                 break;
             }
-            out.push(self.row(i, &names));
+            out.push(self.row(i, &names, aim.as_deref()));
             at = self.next_showing(i);
         }
         out
     }
 
-    fn row(&self, i: usize, names: &HashSet<&[u8]>) -> Row {
+    fn row(&self, i: usize, names: &HashSet<&[u8]>, aim: Option<&[u8]>) -> Row {
         let h = &self.lines[i];
         let start = self.text_col(i);
         let mut cells = vec![' '; start];
@@ -1618,6 +1628,10 @@ impl Editor {
                 false => unmade.push(cols),
             }
         }
+        let target = own
+            .filter(|name| aim == Some(&h.text[name.clone()]))
+            .map(|name| in_window(start + name.start)..in_window(start + name.end))
+            .filter(|cols| !cols.is_empty());
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
                 let from = start + run.at.at;
@@ -1639,6 +1653,7 @@ impl Editor {
             asked,
             links,
             unmade,
+            target,
         }
     }
 
@@ -1742,18 +1757,7 @@ impl Editor {
     pub fn wiki_at_cursor(&self) -> Option<Wiki> {
         let word = match &self.note {
             Some(note) => note.wiki_at_cursor()?,
-            None => {
-                let text = &self.lines.get(self.cur)?.text;
-                let pos = self.pos();
-                let words = wiki::wiki_words(&[text]).into_iter().map(|(_, at)| at);
-                let at = words
-                    .into_iter()
-                    .find(|at| at.start <= pos && pos <= at.end)?;
-                if wiki::name_at(text).as_ref() == Some(&at) {
-                    return None;
-                }
-                text[at].to_vec()
-            }
+            None => self.wiki_in_text()?,
         };
         let shown = |bytes: &[u8]| -> String { bytes.iter().map(|&b| screen_char(b)).collect() };
         let begins = |h: &&Headline| wiki::name(&h.text) == Some(&word[..]);
@@ -1766,6 +1770,21 @@ impl Editor {
             word: shown(&word),
             headlines,
         })
+    }
+
+    /// The WikiWord that the cursor is in or right behind in its headline's
+    /// text, unless it is the word that the headline begins with.
+    fn wiki_in_text(&self) -> Option<Vec<u8>> {
+        let text = &self.lines.get(self.cur)?.text;
+        let pos = self.pos();
+        let words = wiki::wiki_words(&[text]).into_iter().map(|(_, at)| at);
+        let at = words
+            .into_iter()
+            .find(|at| at.start <= pos && pos <= at.end)?;
+        if wiki::name_at(text).as_ref() == Some(&at) {
+            return None;
+        }
+        Some(text[at].to_vec())
     }
 
     /// For each row of the open note's window, the columns that show a
@@ -6579,7 +6598,10 @@ mod tests {
 
         // In the word that its own headline begins with, the cursor is at no
         // link. In another WikiWord it is, also right behind it.
+        let targets =
+            |ed: &Editor| -> Vec<_> { ed.window().into_iter().map(|r| r.target).collect() };
         assert_eq!(ed.wiki_at_cursor(), None);
+        assert_eq!(targets(&ed), [None, None, None]);
         keys(&mut ed, "up home right right right right");
         let found = ed.wiki_at_cursor().expect("the cursor is in OTL");
         assert_eq!(found.word, "OTL");
@@ -6587,13 +6609,30 @@ mod tests {
             found.headlines,
             [(0, "OTL format".to_string()), (2, "OTL tools".to_string())]
         );
+        // The headlines it leads to say so, each with the columns of its
+        // first word, which is that word.
+        assert_eq!(targets(&ed), [Some(3..6), None, Some(3..6)]);
         keys(&mut ed, "right right right");
         assert_eq!(ed.wiki_at_cursor(), Some(found));
+        assert_eq!(targets(&ed), [Some(3..6), None, Some(3..6)]);
         keys(&mut ed, "right");
         assert_eq!(ed.wiki_at_cursor(), None);
+        assert_eq!(targets(&ed), [None, None, None]);
         keys(&mut ed, "end");
         let pdf = ed.wiki_at_cursor().expect("the cursor is behind PDF");
         assert_eq!((&pdf.word[..], pdf.headlines.len()), ("PDF", 0));
+        assert_eq!(targets(&ed), [None, None, None]);
+        // A headline that is hoisted away is none of the window's, and the
+        // cursor in a note's window points at none.
+        keys(&mut ed, "home right right right right right a-[");
+        assert_eq!((in_sight(&ed).len(), targets(&ed)), (1, vec![None]));
+        keys(&mut ed, "a-]");
+        assert_eq!(targets(&ed), [Some(3..6), None, Some(3..6)]);
+        keys(&mut ed, "f9 text:OTL");
+        assert!(ed.note().is_some() && ed.wiki_at_cursor().is_some());
+        assert_eq!(targets(&ed), [None, None, None]);
+        keys(&mut ed, "a-bksp esc end");
+        assert_eq!(shape(&ed), ["OTL format", "see OTL and PDF", "OTL tools"]);
 
         // The cursor goes to a headline of the word's, and `c-q p` goes back.
         let changes = ed.history.count();
