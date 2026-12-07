@@ -1,5 +1,7 @@
 # OTL - "Sidekick Plus" Outliner file decoder
 
+[![check](https://github.com/fwmechanic/otl/actions/workflows/check.yml/badge.svg?branch=master)](https://github.com/fwmechanic/otl/actions/workflows/check.yml)
+
 Provide comprehension of the file format (extension .OTL) used by the (circa 1988) Borland MS-DOS "Sidekick Plus" Outliner (called Outlook).
 
 # Build & Dev

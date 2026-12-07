@@ -1,0 +1,30 @@
+# What `make check` runs here, GitHub runs at every push to master and on
+# every pull request. The format check changes no file: it fails on one that
+# is not formatted. Rust is the newest stable version at each run, so a new
+# warning of a new clippy can turn this red with no change in the repository.
+name: check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust, the newest stable version
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy -- -D warnings
+      - name: Test
+        run: cargo test

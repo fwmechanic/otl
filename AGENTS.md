@@ -34,7 +34,8 @@
   - `skdis.py dis|refs|xref`: disassembles the outliner's code segment in `SKPOTL.EXE`, `SKPLUS.EXE` or `SKMAIN.BIN`.
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs of `--canon`, and archive snapshots to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
-- `README.md`: Background and roadmap.
+- `.github/workflows/check.yml`: GitHub's build, at every push to master and on every pull request: on Ubuntu, with the newest stable Rust, what `make check` runs, but with `cargo fmt --all -- --check`, which changes no file and fails on one that is not formatted. It reads the repository and nothing more, and uses no step but GitHub's own `actions/checkout`. The tests need `prlimit`, `date` and `iconv`, which that machine has; nothing in them depends on a home folder, a locale or a time zone. The tools under `tools/` are not run there: they need SideKick Plus itself.
+- `README.md`: Background and roadmap. The badge under its title shows that build's latest run on master.
 
 ## Build, Test, and Development Commands
 - Makefile (preferred):
@@ -65,7 +66,7 @@
 ## Commit & Pull Request Guidelines
 - Commits: concise, imperative present. Examples: "improve --canon output", "recognize A_HASKIDS", "add --text option". Limit subject to ~72 chars; add a body if rationale is non-obvious.
 - PRs: include a clear description, sample input and before/after snippets (e.g., `--canon` diff), flags used (`--validate`, `--show-cursor`, etc.), and any linked issues.
-- CI hygiene: run `cargo fmt`, `cargo clippy`, and `cargo test` locally before opening.
+- CI hygiene: run `cargo fmt`, `cargo clippy`, and `cargo test` locally before opening (`make check`); GitHub runs the same on the push (`.github/workflows/check.yml`).
 
 ## Security & Configuration Tips
 - The tool reads untrusted `.OTL`; bounds checks exist, but avoid committing sample binaries with sensitive data. A file without the `1A 93` magic or without its closing `1A` is an error (exit 1), which is how `watch-otl.sh` tells an unfinished write.
