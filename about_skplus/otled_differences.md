@@ -44,6 +44,7 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 | `c-q l` | *Delete Undo Headline*, in a note *Delete Undo Line* | nothing: otled has an undo of its own on `a-bksp` ("Taking changes back") |
 | `c-d` | *Go to Next Character*, as `right` | *Insert Time & Date at Cursor*, as `c-q t` |
 | `a-d` | nothing | *Go to Next Character*, as SKPlus's `c-d` |
+| `c-k w` | *Block Write to File*: the block as a text file | the block, or else all that is in sight, as a new .OTL file ("A part of the outline as a file of its own") |
 
 - Copy and paste are on the keys they have everywhere else. `pgdn` is what
   it is in SKPlus; only its second key has moved. SKPlus's command on `c-v`,
@@ -98,6 +99,40 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 - A space that SKPlus left unfolded where a headline's text straddled two pages
   of its heap is folded like any other (one byte shorter, read back the same).
   See "Text" in `otl_file_format.md`.
+
+## A part of the outline as a file of its own
+
+SKPlus's *Block Write to File* (`c-k w`) writes the marked block to a text
+file, laid out as the *Options Write* menu says, and its handbook warns
+against the extension OTL for it. To get headlines into another outline
+SKPlus copies a block between two outlines that are open at once. otled has
+neither. Its `c-k w` writes an .OTL file.
+
+- With the block showing, it writes the block: what *Block Copy* takes (see
+  "Copying, transferring and deleting a block" in `outliner_behavior.md`),
+  but with the notes, which *Block Copy* leaves behind. The block's
+  headlines that are under no other one of it are the new outline's top
+  level.
+- With no block showing, it writes the outline as it is in sight. While a
+  headline is hoisted that is the hoisted headline and those under it;
+  otherwise it is the whole outline, a copy under another name.
+- It asks for the file's name on the status line, and says there which of
+  the three it is about to write. `esc`, or `enter` without a name, writes
+  nothing.
+- A name without a folder is beside the outline's file, one that starts
+  with `~/` is in the home folder, and a name without an extension gets
+  `.OTL`. No folder is made.
+- A file that is there already is never written over, where SKPlus asks
+  whether to. The status line says so and the name is asked for again, there
+  to change; so it is when the file cannot be written for another reason.
+- The outline is not changed: the dot stays as it is, the block stays
+  marked, and there is nothing for `a-bksp` to take back. The new file is
+  not opened. To move headlines out of the outline, delete the block after
+  writing it (`c-k y`).
+- No headline is marked in the new file. Its cursor is on the block's first
+  headline, or where it is in what is in sight.
+- Nobody can read the new file who cannot read the outline's.
+- `F2` stays what it is, in a hoist too: the whole outline to its own file.
 
 ## What the saves took away
 
@@ -765,12 +800,14 @@ opens and closes them, edits their text, and makes, cuts, joins, deletes,
 promotes, demotes and moves them. It opens a headline's note, where the keys
 that move, type and delete in a headline do the same across the note's lines,
 and goes from note to note. It marks a block of headlines, shows and hides
-it, goes to its ends, and copies, transfers and deletes it. It finds and
+it, goes to its ends, copies, transfers and deletes it, and writes it to a
+file of its own. It finds and
 replaces text in headlines and in notes, with five of SKPlus's eight Search
 Options, and types the time and date.
 
 Still left out: *Block Sort*, a copy of the block of another outline,
-the search for words that sound alike, Insert File, Write, Print, numbering, line
+the search for words that sound alike, Insert File, a block written as a
+text file (`c-k w` writes an .OTL file here), Print, numbering, line
 drawing, several outlines at once, Browse mode, the menus and
 SKPlus's own help. In a note also the
 Notepad's other commands: its blocks, its own search (the outline's goes

@@ -138,6 +138,44 @@ impl OutlineFile {
         Ok(())
     }
 
+    /// The file that a name given for a new file stands for: in the home
+    /// folder (`home`) if the name starts with `~/`, where the name says if
+    /// it starts at the root, and else beside the outline's file. A name
+    /// without an extension gets `.OTL`.
+    pub fn beside(&self, name: &str, home: &str) -> PathBuf {
+        let name = name.trim();
+        let path = match name.strip_prefix("~/") {
+            Some(rest) => Path::new(home).join(rest),
+            None => self.folder().join(name),
+        };
+        match path.extension().is_none() && !name.ends_with('/') {
+            true => {
+                let mut with = path.into_os_string();
+                with.push(".OTL");
+                PathBuf::from(with)
+            }
+            false => path,
+        }
+    }
+
+    /// The folder that the outline's file is in.
+    pub fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
+    }
+
+    /// Write a new file. One that is there already is not written over: that
+    /// is the error `AlreadyExists`, and the file stays as it is. Nobody may
+    /// read the new file who may not read the outline's.
+    pub fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let like = fs::metadata(&self.path).ok();
+        let mut file = create(path, like.as_ref(), true)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if written.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        written
+    }
+
     /// Save. A save of what the file already holds does nothing: there is then
     /// no new version, and none to keep. Otherwise the new contents are written
     /// beside the file; the file as it was, if there was one, is kept as an old
@@ -326,6 +364,62 @@ mod tests {
         let kept = dir.join(".kbackup");
         assert_eq!(mode(&kept.join(&names(&kept)[0])), 0o600);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A new file goes beside the outline's unless its name says where, with
+    /// `.OTL` if the name has no extension.
+    #[test]
+    fn a_new_file_is_beside_the_outline() {
+        let dir = scratch("beside");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"outline").unwrap();
+        let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let beside = |name: &str| file.beside(name, "/home/me");
+        assert_eq!(beside("part"), dir.join("part.OTL"));
+        assert_eq!(beside(" part.otl "), dir.join("part.otl"));
+        assert_eq!(beside("notes.txt"), dir.join("notes.txt"));
+        assert_eq!(beside("sub/part"), dir.join("sub/part.OTL"));
+        assert_eq!(beside("/else/part"), Path::new("/else/part.OTL"));
+        assert_eq!(beside("~/part"), Path::new("/home/me/part.OTL"));
+        assert_eq!(beside("~/a.b/part"), Path::new("/home/me/a.b/part.OTL"));
+        // A folder is no file to write.
+        assert_eq!(beside("sub/"), dir.join("sub/"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A new file is written only where no file is: one that is there stays
+    /// as it is. Nobody may read the new one who may not read the outline's.
+    #[test]
+    fn a_new_file_is_never_written_over_another() {
+        let dir = scratch("write-new");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"outline").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let new = file.beside("part", "");
+        file.write_new(&new, b"a part").unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"a part");
+        assert_eq!(
+            fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Not over it, not over the outline's file, and not into a folder
+        // that is not there.
+        let again = file.write_new(&new, b"another").unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&new).unwrap(), b"a part");
+        let own = file
+            .write_new(&file.beside("T", ""), b"another")
+            .unwrap_err();
+        assert_eq!(own.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"outline");
+        let nowhere = file
+            .write_new(&file.beside("sub/part", ""), b"x")
+            .unwrap_err();
+        assert_eq!(nowhere.kind(), io::ErrorKind::NotFound);
+        assert_eq!(names(&dir), ["T.OTL", "part.OTL"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

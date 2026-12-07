@@ -7,7 +7,7 @@ use otl::key::{Base, Key, KeyGroup};
 use otl::lost::{self, Lost};
 use otl::note::{MAX_LINE_CHARS, MAX_NOTE_BYTES, SKPLUS_NOTE_BYTES};
 use otl::outline::{
-    cp437_byte, screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Prompt,
+    cp437_byte, screen_char, Back, Editor, Headline, NotPasted, Outcome, Pasted, Portion, Prompt,
     MARK_CLOSED, MARK_NOTE,
 };
 use otl::search;
@@ -196,6 +196,16 @@ fn xdg_open(url: &str) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// What the status line asks while `c-k w` waits for the name of the new
+/// file: which part of the outline goes there.
+fn write_asks(what: Portion) -> &'static str {
+    match what {
+        Portion::Block => "Write the block to:",
+        Portion::Hoisted => "Write the hoisted headlines to:",
+        Portion::Whole => "Write the whole outline to:",
+    }
 }
 
 /// What reads the host's clipboard for `c-v`: its text, or why there is none
@@ -1123,7 +1133,45 @@ impl App {
             }
             Outcome::Replaced(1) => self.say("Replaced in 1 place"),
             Outcome::Replaced(places) => self.say(format!("Replaced in {places} places")),
+            Outcome::Write(name) => self.write_part(&name),
+            Outcome::NothingToWrite => self.refuse("Nothing to write"),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
+        }
+    }
+
+    /// `c-k w`, once it has the name: the block, or else all that is in
+    /// sight, goes to a new .OTL file of that name, beside the outline's
+    /// file unless the name says where. The outline stays as it is. A file
+    /// that is there already is not written over: the status line says so,
+    /// and the name is asked for again, as it is when the file cannot be
+    /// written for another reason. SKPlus's *Block Write to File* writes a
+    /// text file, and asks whether to write over one that is there.
+    fn write_part(&mut self, name: &str) {
+        let path = self.file.beside(name, &self.home);
+        // A file beside the outline's is named as the outline's is: without
+        // its folder.
+        let shown = match path.strip_prefix(self.file.folder()) {
+            Ok(beside) => beside.to_string_lossy().to_string(),
+            Err(_) => shown_name(&path.to_string_lossy(), &self.home),
+        };
+        let (otl, headlines) = self.ed.portion_otl();
+        match self.file.write_new(&path, &otl) {
+            Ok(()) => {
+                let count = match headlines {
+                    1 => "1 headline".to_string(),
+                    n => format!("{n} headlines"),
+                };
+                self.say(format!("Wrote {count} to {shown}"));
+            }
+            Err(e) => {
+                self.ed.ask_write(name);
+                match e.kind() {
+                    io::ErrorKind::AlreadyExists => {
+                        self.refuse(format!("{shown} is there already: give another name"))
+                    }
+                    _ => self.refuse(format!("Not written: {shown}: {e}")),
+                }
+            }
         }
     }
 
@@ -1545,6 +1593,7 @@ impl App {
             Some(Prompt::Replace {
                 with: Some(field), ..
             }) => Some(("Replace with:", field)),
+            Some(Prompt::Write { what, name }) => Some((write_asks(*what), name)),
             Some(Prompt::Options { .. }) | None => None,
         };
         let boxed = field.is_some();
@@ -2056,18 +2105,19 @@ mod tests {
             "  c-t            Delete Word                           c-k y          Block Delete",
         ]);
         assert_eq!(rows[33..39], [
-            "  c-q y          Delete Rest of Headline",
-            "  c-y            Delete Headline                     Clipboard",
-            "                                                       c-c            Copy headline to the clipboard",
-            "Undo                                                   c-v            Paste from the clipboard",
-            "  a-bksp         Undo last change to the outline",
-            "  as-bksp        Redo it                             File",
+            "  c-q y          Delete Rest of Headline               c-k w          Block Write to a new .OTL file",
+            "  c-y            Delete Headline",
+            "                                                     Clipboard",
+            "Undo                                                   c-c            Copy headline to the clipboard",
+            "  a-bksp         Undo last change to the outline       c-v            Paste from the clipboard",
+            "  as-bksp        Redo it",
         ]);
-        assert_eq!(rows[39..44], [
-            "                                                       F2, c-k d      Save Outline to File",
-            "Hoist                                                  a-h            Bring back what a save took away",
-            "  a-[            Hoist Headline: work in it alone      esc            Leave, saving a changed outline",
-            "  a-]            Leave the hoist                       c-k q          Leave without saving",
+        assert_eq!(rows[39..45], [
+            "                                                     File",
+            "Hoist                                                  F2, c-k d      Save Outline to File",
+            "  a-[            Hoist Headline: work in it alone      a-h            Bring back what a save took away",
+            "  a-]            Leave the hoist                       esc            Leave, saving a changed outline",
+            "                                                       c-k q          Leave without saving",
             "                                                       F1             This list of keys",
         ]);
         // Every command is there, under its keys.
@@ -2515,6 +2565,111 @@ mod tests {
         }
         assert_eq!(app.message, "A line of a note holds 248 characters");
         assert_eq!(app.ed.headlines()[0].note.as_ref().unwrap().len(), 248);
+    }
+
+    /// `c-k w` writes a part of the outline to a new .OTL file, which SKPlus
+    /// does not do: the status line asks for the file's name and says which
+    /// part it is, the file goes beside the outline's, one that is there is
+    /// not written over and the name is asked for again, and the outline and
+    /// its own file stay as they were.
+    #[test]
+    fn c_k_w_writes_a_part_to_a_new_file() {
+        let (mut app, scratch) = app("write-part");
+        let read = |name: &str| fs::read(scratch.dir.join(name)).unwrap();
+        let texts = |otl: &[u8]| -> Vec<String> {
+            let lines = Editor::from_otl(otl).unwrap();
+            let text = |h: &Headline| format!("{} {}", h.level, String::from_utf8_lossy(&h.text));
+            lines.headlines().iter().map(text).collect()
+        };
+        let status = |app: &mut App| draw(app, 78, 6).rows[0].clone();
+
+        // No block shows and no headline is hoisted: the whole outline.
+        keys(&mut app, "c-k w");
+        let row = status(&mut app);
+        assert!(
+            row.starts_with("═ T.OTL ═ Write the whole outline to: "),
+            "{row}"
+        );
+        keys(&mut app, "c o p y");
+        let row = status(&mut app);
+        assert!(
+            row.starts_with("═ T.OTL ═ Write the whole outline to: copy "),
+            "{row}"
+        );
+        keys(&mut app, "enter");
+        assert_eq!(app.message, "Wrote 7 headlines to copy.OTL");
+        assert!(!app.refused && app.ed.prompt().is_none() && !app.ed.changed());
+        let copy = read("copy.OTL");
+        assert_eq!(copy, app.ed.to_otl());
+
+        // A file that is there is not written over. The status line says so,
+        // and the name is asked for again, there to change.
+        keys(&mut app, "down c-k w c o p y enter");
+        assert_eq!(app.message, "copy.OTL is there already: give another name");
+        assert!(app.refused);
+        let row = status(&mut app);
+        assert!(
+            row.starts_with("═ T.OTL ═ copy.OTL is there already: give another name "),
+            "{row}"
+        );
+        assert_eq!(read("copy.OTL"), copy);
+        keys(&mut app, "2");
+        let row = status(&mut app);
+        assert!(
+            row.starts_with("═ T.OTL ═ Write the whole outline to: copy2 "),
+            "{row}"
+        );
+        keys(&mut app, "enter");
+        assert_eq!(app.message, "Wrote 7 headlines to copy2.OTL");
+        assert_eq!(read("copy2.OTL"), app.ed.to_otl());
+
+        // A hoisted headline: it and those under it. A folder that is not
+        // there is not made: the name is asked for again.
+        keys(&mut app, "a-[ c-k w");
+        let row = status(&mut app);
+        assert!(row.contains("═ Write the hoisted headlines to: "), "{row}");
+        keys(&mut app, "s u b / m i d enter");
+        assert!(
+            app.message.starts_with("Not written: sub/mid.OTL: "),
+            "{}",
+            app.message
+        );
+        assert!(app.refused && app.ed.prompt().is_some());
+        keys(&mut app, "esc c-k w m i d enter");
+        assert_eq!(app.message, "Wrote 3 headlines to mid.OTL");
+        assert_eq!(
+            texts(&read("mid.OTL")),
+            ["0 B mid", "1 C deep", "2 D deepest"]
+        );
+        // None of this has changed the outline.
+        assert!(!app.ed.changed());
+        keys(&mut app, "a-]");
+
+        // A block that shows: the block, and one headline is "1 headline".
+        keys(&mut app, "down c-k l c-k w");
+        let row = status(&mut app);
+        assert!(row.contains("═ Write the block to: "), "{row}");
+        keys(&mut app, "b l k enter");
+        assert_eq!(app.message, "Wrote 2 headlines to blk.OTL");
+        assert_eq!(texts(&read("blk.OTL")), ["0 C deep", "1 D deepest"]);
+        keys(&mut app, "c-k l down c-k l c-k w o n e enter");
+        assert_eq!(app.message, "Wrote 1 headline to one.OTL");
+        assert_eq!(texts(&read("one.OTL")), ["0 D deepest"]);
+
+        // A file that is elsewhere is named with its folder, and `~/` is
+        // the home folder, in the name given and in what is said.
+        let home = scratch.dir.with_extension("home");
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir(&home).unwrap();
+        app.home = home.to_string_lossy().to_string();
+        keys(&mut app, "c-k w ~ / f a r enter");
+        assert_eq!(app.message, "Wrote 1 headline to ~/far.OTL");
+        let far = fs::read(home.join("far.OTL")).unwrap();
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(texts(&far), ["0 D deepest"]);
+
+        // The outline's own file is as it was.
+        assert_eq!(fs::read(&scratch.path).unwrap(), OUTLINE);
     }
 
     /// A paste has its characters that an .OTL file cannot hold made plain,

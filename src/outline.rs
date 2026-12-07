@@ -149,6 +149,14 @@ impl Field {
         }
     }
 
+    /// A field with a text to go on with: no character typed takes its place.
+    fn with(text: Vec<u8>) -> Field {
+        Field {
+            text,
+            offered: false,
+        }
+    }
+
     /// The text is the one given last time, and no key has changed it yet: a
     /// character typed now takes its place.
     pub fn offered(&self) -> bool {
@@ -181,6 +189,17 @@ impl Field {
     }
 }
 
+/// What `c-k w` writes to a file of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Portion {
+    /// The marked block, as *Block Copy* takes it, with its notes.
+    Block,
+    /// The hoisted headline and those under it: all that is in sight.
+    Hoisted,
+    /// The whole outline.
+    Whole,
+}
+
 /// One of SKPlus's boxes that take more than a Y or an N, while it is open. The
 /// keys go to it; `esc` closes it and nothing has happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +212,10 @@ pub enum Prompt {
     /// *Search Options*, a menu as SKPlus has one: the row the cursor is on
     /// (`search::ROWS`).
     Options { row: usize },
+    /// `c-k w`: the name of the new file that a part of the outline (`what`)
+    /// is to be written to. SKPlus's *Block Write to File* asks so for the
+    /// name of a text file.
+    Write { what: Portion, name: Field },
 }
 
 /// What the editor remembers of searching.
@@ -375,6 +398,12 @@ pub enum Outcome {
     /// A *Search Replace* has ended, and replaced the text in so many places
     /// (not none).
     Replaced(usize),
+    /// `c-k w`, and the name it asked for: write what `Editor::portion_otl`
+    /// gives to a new file of that name. If that cannot be done,
+    /// `Editor::ask_write` asks for the name again.
+    Write(String),
+    /// `c-k w` on an outline without a headline.
+    NothingToWrite,
     /// Not a command of this version.
     Unknown(Key),
 }
@@ -485,6 +514,7 @@ pub const KEYS: &[KeyGroup] = &[
             ("c-k c", "Block Copy"),
             ("c-k v", "Block Transfer"),
             ("c-k y", "Block Delete"),
+            ("c-k w", "Block Write to a new .OTL file"),
         ],
     },
     KeyGroup {
@@ -912,54 +942,60 @@ impl Editor {
     /// The outline as an .OTL file, as SKPlus would save it: the cursor's bit on the
     /// cursor's headline, the note and sibling bits from what the outline holds.
     pub fn to_otl(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&MAGIC);
-        buf.push(SECTION_END);
-        push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
-        let mut prev: i64 = -1;
         // The whole outline, also while a headline is hoisted.
-        let lines = self.headlines();
-        let cursor = self.cur + self.outside().0;
-        let sibling_follows = |i: usize| {
-            let next = lines[i + 1..].iter().find(|h| h.level <= lines[i].level);
-            next.is_some_and(|h| h.level == lines[i].level)
-        };
-        for (i, h) in lines.iter().enumerate() {
-            let mut attr = 0u8;
-            if h.note.is_some() {
-                attr |= A_NOTE;
-            }
-            if h.no_indent {
-                attr |= A_NOINDENT;
-            }
-            if i == cursor {
-                attr |= A_CURSOR;
-            }
-            if sibling_follows(i) {
-                attr |= A_SIBFOLLOWS;
-            }
-            if h.marked {
-                attr |= A_MARKED;
-            }
-            let open_word = if h.open {
-                h.open_word | OPEN_BIT
-            } else {
-                h.open_word & !OPEN_BIT
-            };
-            let level = h.level as i64;
-            push_record(
-                &mut buf,
-                &h.text,
-                h.term,
-                attr,
-                open_word,
-                (level - prev) as i16,
-                h.note.as_deref(),
-            );
-            prev = level;
+        otl_of(&self.headlines(), self.cur + self.outside().0)
+    }
+
+    /// Which part of the outline `c-k w` writes to a file of its own: the
+    /// marked block, if any of it shows, or else all that is in sight, which
+    /// is the whole outline unless a headline is hoisted.
+    pub fn portion(&self) -> Portion {
+        match (self.block().is_empty(), self.hoists.is_empty()) {
+            (false, _) => Portion::Block,
+            (true, false) => Portion::Hoisted,
+            (true, true) => Portion::Whole,
         }
-        buf.push(SECTION_END);
-        buf
+    }
+
+    /// That part as an .OTL file of its own, and how many headlines it has.
+    /// The block is what *Block Copy* takes, with its notes: the headlines of
+    /// it that are under no other one of it are the new outline's top level,
+    /// and the cursor is on the first. What is in sight is written as it is,
+    /// with the cursor where it is. No headline is marked in the new file.
+    /// SKPlus has no such command: its *Block Write to File* writes a text
+    /// file.
+    pub fn portion_otl(&self) -> (Vec<u8>, usize) {
+        let block = self.block();
+        let (mut lines, cursor) = match block.is_empty() {
+            true => (self.lines.clone(), self.cur),
+            false => (self.block_for(&block, 0, true), 0),
+        };
+        for h in &mut lines {
+            h.marked = false;
+        }
+        (otl_of(&lines, cursor), lines.len())
+    }
+
+    /// `c-k w`: ask for the name of the new file.
+    fn write_asks(&mut self) -> Outcome {
+        if self.lines.is_empty() {
+            return Outcome::NothingToWrite;
+        }
+        let (what, name) = (self.portion(), Field::with(Vec::new()));
+        self.prompt = Some(Prompt::Write { what, name });
+        Outcome::Done
+    }
+
+    /// Ask for the file's name again, with `name` there to change: the
+    /// program could not write a file of that name (`Outcome::Write`).
+    pub fn ask_write(&mut self, name: &str) {
+        if self.note.is_some() || self.notice.is_some() || self.lines.is_empty() {
+            return;
+        }
+        let mut text: Vec<u8> = name.chars().filter_map(cp437_byte).collect();
+        text.truncate(MAX_TEXT_CHARS);
+        let (what, name) = (self.portion(), Field::with(text));
+        self.prompt = Some(Prompt::Write { what, name });
     }
 
     /// All of the outline's headlines, also those out of sight while a
@@ -1104,7 +1140,8 @@ impl Editor {
                 | Prompt::Replace {
                     text: field,
                     with: None,
-                } => field,
+                }
+                | Prompt::Write { name: field, .. } => field,
                 Prompt::Replace {
                     with: Some(field), ..
                 } => field,
@@ -2351,6 +2388,8 @@ impl Editor {
         let command = match (first.base, letter) {
             (Base::Char('k'), 'd') => return Outcome::Save,
             (Base::Char('k'), 'q') => return Outcome::Abandon,
+            // SKPlus's writes the block to a text file.
+            (Base::Char('k'), 'w') => return self.write_asks(),
             (Base::Char('q'), 'r') => Command::StartOfFile,
             (Base::Char('q'), 'c') => Command::EndOfFile,
             (Base::Char('q'), 'e') => Command::StartOfWindow,
@@ -2513,11 +2552,19 @@ impl Editor {
                 self.keep_last_column_clear();
                 return outcome;
             }
+            Prompt::Write { name, .. } if enter => {
+                // Without a name there is no file to write.
+                if name.text.is_empty() {
+                    return Outcome::Done;
+                }
+                return Outcome::Write(name.text.iter().map(|&b| screen_char(b)).collect());
+            }
             Prompt::Find(field)
             | Prompt::Replace {
                 text: field,
                 with: None,
-            } => field.key(key),
+            }
+            | Prompt::Write { name: field, .. } => field.key(key),
             Prompt::Replace {
                 with: Some(field), ..
             } => field.key(key),
@@ -3972,6 +4019,56 @@ impl Editor {
             h.open = true;
         }
     }
+}
+
+/// Headlines as an .OTL file, as SKPlus would save them: the cursor's bit on
+/// the headline at `cursor`, the note and sibling bits from what they hold.
+fn otl_of(lines: &[Headline], cursor: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&MAGIC);
+    buf.push(SECTION_END);
+    push_record(&mut buf, b"", TEXT_END, 0, WORD_OPEN, -1, None);
+    let mut prev: i64 = -1;
+    let sibling_follows = |i: usize| {
+        let next = lines[i + 1..].iter().find(|h| h.level <= lines[i].level);
+        next.is_some_and(|h| h.level == lines[i].level)
+    };
+    for (i, h) in lines.iter().enumerate() {
+        let mut attr = 0u8;
+        if h.note.is_some() {
+            attr |= A_NOTE;
+        }
+        if h.no_indent {
+            attr |= A_NOINDENT;
+        }
+        if i == cursor {
+            attr |= A_CURSOR;
+        }
+        if sibling_follows(i) {
+            attr |= A_SIBFOLLOWS;
+        }
+        if h.marked {
+            attr |= A_MARKED;
+        }
+        let open_word = if h.open {
+            h.open_word | OPEN_BIT
+        } else {
+            h.open_word & !OPEN_BIT
+        };
+        let level = h.level as i64;
+        push_record(
+            &mut buf,
+            &h.text,
+            h.term,
+            attr,
+            open_word,
+            (level - prev) as i16,
+            h.note.as_deref(),
+        );
+        prev = level;
+    }
+    buf.push(SECTION_END);
+    buf
 }
 
 /// Whether a character is part of a word, for the commands that go by words:
@@ -6573,6 +6670,103 @@ mod tests {
             ["A", ".a1", ".a2", "B", ".b1", ".b2", "..deep", "C"]
         );
         ed
+    }
+
+    /// `c-k w` writes a part of the outline to a file of its own, which
+    /// SKPlus does not do (its *Block Write to File* writes a text file): the
+    /// key asks for the file's name, and `portion_otl` gives what is to be
+    /// written: the block as *Block Copy* takes it, with its notes, if it
+    /// shows, or else all that is in sight. The outline is not changed.
+    #[test]
+    fn c_k_w_writes_the_block_or_what_is_in_sight() {
+        let name = |ed: &Editor| match ed.prompt() {
+            Some(Prompt::Write { what, name }) => {
+                assert!(!name.offered());
+                Some((*what, String::from_utf8_lossy(&name.text).to_string()))
+            }
+            _ => None,
+        };
+        let written = |ed: &Editor| {
+            let (otl, headlines) = ed.portion_otl();
+            let new = Editor::from_otl(&otl).unwrap();
+            assert_eq!(new.lines.len(), headlines);
+            assert!(new.lines.iter().all(|h| !h.marked));
+            assert_eq!(sound(&new), Ok(()));
+            new
+        };
+
+        // No block shows and no headline is hoisted: the whole outline, as a
+        // save writes it. The name is typed, or pasted; `esc` closes the box,
+        // and so does `enter` without a name.
+        let mut ed = to_hoist();
+        keys(&mut ed, "up up up f9 text:a text:note esc up");
+        ed.set_changed(false);
+        let before = (ed.to_otl(), shape(&ed));
+        assert_eq!(keys(&mut ed, "c-k w"), [Outcome::Prefix, Outcome::Done]);
+        assert_eq!(name(&ed), Some((Portion::Whole, String::new())));
+        assert_eq!(keys(&mut ed, "enter"), [Outcome::Done]);
+        assert_eq!(name(&ed), None);
+        keys(&mut ed, "c-k w text:co bksp esc");
+        assert_eq!(name(&ed), None);
+        keys(&mut ed, "c-k w text:co");
+        assert_eq!(ed.paste("py.OTL\nmore"), Ok(Pasted::Nothing));
+        assert_eq!(name(&ed), Some((Portion::Whole, "copy.OTL".to_string())));
+        assert_eq!(
+            keys(&mut ed, "enter"),
+            [Outcome::Write("copy.OTL".to_string())]
+        );
+        assert_eq!(name(&ed), None);
+        assert_eq!(ed.portion_otl(), (before.0.clone(), 8));
+        assert_eq!(shape(&written(&ed)), before.1);
+
+        // The program could not write: the name is asked for again, and what
+        // is typed goes behind it.
+        ed.ask_write("copy.OTL");
+        keys(&mut ed, "2");
+        assert_eq!(name(&ed), Some((Portion::Whole, "copy.OTL2".to_string())));
+        keys(&mut ed, "esc");
+
+        // A hoisted headline: it and those under it, a level up as they show,
+        // with the cursor where it is.
+        keys(&mut ed, "a-[ down down");
+        assert_eq!(in_sight(&ed), ["B", ".b1", ".b2", "..deep"]);
+        keys(&mut ed, "c-k w");
+        assert_eq!(name(&ed), Some((Portion::Hoisted, String::new())));
+        keys(&mut ed, "esc");
+        let new = written(&ed);
+        assert_eq!(shape(&new), ["B", ".b1[anote]", ".b2", "..deep"]);
+        // (A file's cursor is the previous position of the outline read.)
+        assert_eq!(new.previous, Some(2));
+        keys(&mut ed, "a-]");
+
+        // A block that shows: its headlines, those under no other one of it
+        // on the top level, with their notes, and the cursor on the first.
+        // Here it is b1 and, with what is under it, b2; then C as well.
+        keys(&mut ed, "up f7 down c-k l c-k w");
+        assert_eq!(name(&ed), Some((Portion::Block, String::new())));
+        keys(&mut ed, "esc");
+        let new = written(&ed);
+        assert_eq!(shape(&new), ["b1[anote]", "b2", ".deep"]);
+        assert_eq!(new.previous, Some(0));
+        keys(&mut ed, "c-pgdn c-k l");
+        assert_eq!(shape(&written(&ed)), ["b1[anote]", "b2", ".deep", "C"]);
+        // The block is still marked, and the outline is as it was but for
+        // its marks.
+        assert_eq!(ed.portion(), Portion::Block);
+        assert_eq!(shape(&ed), before.1);
+
+        // In a hoist that the block is outside of, all that is in sight; and
+        // once the block does not show, the whole outline again.
+        keys(&mut ed, "c-pgup a-[");
+        assert_eq!(ed.portion(), Portion::Hoisted);
+        assert_eq!(shape(&written(&ed)), ["A", ".a1", ".a2"]);
+        keys(&mut ed, "a-] c-k h");
+        assert_eq!(ed.portion(), Portion::Whole);
+        assert_eq!(written(&ed).lines.len(), 8);
+
+        // In a note's window the key is not this command.
+        keys(&mut ed, "f9 c-k w");
+        assert!(ed.note().is_some() && ed.prompt().is_none());
     }
 
     /// A WikiWord is a link to the headline that begins with it, wherever else
