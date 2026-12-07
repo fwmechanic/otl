@@ -1872,8 +1872,8 @@ mod tests {
         assert_eq!(rows[39..44], [
             "                                                       F2, c-k d      Save Outline to File",
             "Hoist                                                  a-h            Bring back what a save took away",
-            "  a-]            Hoist Headline: work in it alone      esc            Leave, saving a changed outline",
-            "  a-[            Leave the hoist                       c-k q          Leave without saving",
+            "  a-[            Hoist Headline: work in it alone      esc            Leave, saving a changed outline",
+            "  a-]            Leave the hoist                       c-k q          Leave without saving",
             "                                                       F1             This list of keys",
         ]);
         // Every command is there, under its keys.
@@ -3564,10 +3564,10 @@ mod tests {
     #[test]
     fn a_hoist_shows_the_headline_alone_and_names_it() {
         let (mut app, scratch) = app("hoist");
-        keys(&mut app, "a-[");
+        keys(&mut app, "a-]");
         assert_eq!(app.message, "No headline is hoisted");
         assert!(app.refused);
-        keys(&mut app, "down a-]");
+        keys(&mut app, "down a-[");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(rows[0].starts_with("═ T.OTL ═ ▲ B mid ═══"), "{}", rows[0]);
         assert_eq!(
@@ -3575,7 +3575,7 @@ mod tests {
             ["  ▌B mid", "     C deep", "       D deepest", ""]
         );
         // Nothing is outside it now that it could be hoisted out of.
-        keys(&mut app, "a-]");
+        keys(&mut app, "a-[");
         assert_eq!(app.message, "Nothing is outside this headline");
         assert!(app.refused && !app.ed.changed());
         // In a window too narrow for all of the line, the hoisted headline's
@@ -3599,17 +3599,19 @@ mod tests {
             rows[0]
         );
 
-        // Left, the outline is whole, and the window is where it was.
-        keys(&mut app, "a-[");
+        // Left, the outline is whole, and the window is where it was when
+        // the headline was hoisted: the headline before it is on the first
+        // row again.
+        keys(&mut app, "a-]");
         let rows = draw(&mut app, 60, 12).rows;
         assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
         assert_eq!(
             rows[1..5],
             [
+                "   A top",
                 "    ▌xB mid",
                 "       C deep",
-                "         D deepest",
-                "     B2 mid leaf"
+                "         D deepest"
             ]
         );
     }

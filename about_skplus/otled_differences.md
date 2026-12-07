@@ -22,8 +22,8 @@ in SKPlus. Those are the places where it is likely to depart next.
 | `a-h` | list what the saves took away, and bring a headline of it back ("What the saves took away") |
 | `a-bksp` | take back the latest change: to the outline, or in a note's window to the note ("Taking changes back") |
 | `as-bksp` | put back the change that `a-bksp` took back last |
-| `a-]` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
-| `a-[` | leave the hoist |
+| `a-[` | hoist the cursor's headline: it and those under it are the whole outline for a while ("Hoisting") |
+| `a-]` | leave the hoist |
 | `a-left` | go back to where `a-u` left for a WikiWord's headline ("WikiWords") |
 | `a-right` | go forward again, to where `a-left` came from |
 
@@ -250,9 +250,10 @@ change:
 ## Hoisting
 
 SKPlus always has the whole outline in its window. otled can hoist a
-headline, as other outliners do (MORE had the name for it):
+headline, as other outliners do (MORE had the name for it). The two keys
+are the ones that GrandView 2.0 had for it:
 
-- `a-]` hoists the cursor's headline. It stands at the window's top, on
+- `a-[` hoists the cursor's headline. It stands at the window's top, on
   the top level, with all that is under it, and nothing else of the outline
   shows. The status line names it after the file, behind a `▲`, if the
   window has room for both.
@@ -262,11 +263,14 @@ headline, as other outliners do (MORE had the name for it):
   *Search Find* and *Search Replace* look in them alone.
 - A headline that is made beside the hoisted one, on its level, shows with
   it, and is beside it afterwards.
-- `a-[` leaves the hoist: the outline is whole again, with the cursor on
-  the headline it is on and the window where it is. A headline can be
-  hoisted inside a hoist, and each `a-[` leaves one.
-- `a-]` on a headline that has everything in sight under it already
-  says "Nothing is outside this headline", and `a-[` with nothing
+- `a-]` leaves the hoist: the outline is whole again, with the cursor on
+  the headline it is on. The window is where it was when the headline was
+  hoisted, so that hoisting a headline and leaving it again moves nothing;
+  if the cursor has gone where that window would not show it, the window
+  moves as little as it takes. A headline can be hoisted inside a hoist,
+  and each `a-]` leaves one, and gives back the window of its own.
+- `a-[` on a headline that has everything in sight under it already
+  says "Nothing is outside this headline", and `a-]` with nothing
   hoisted "No headline is hoisted".
 - What needs something outside the hoist leaves it: `a-bksp` and `as-bksp`
   when the change they take back or put back is not inside it, and `a-h`
