@@ -285,7 +285,14 @@ const RULE_STRENGTH: f32 = 0.5;
 /// How far the text of a paler row is from the terminal's text toward its
 /// background.
 const PALE_STRENGTH: f32 = 0.5;
+/// The variable that names another color for the WikiWords than amber.
+const WIKI_COLOR: &str = "OTLED_WIKI_COLOR";
 
+/// The color that such a variable names: `#rrggbb`, or one of the terminal's
+/// own colors by its name (`cyan`, `lightred`, `bright blue`) or its number.
+fn named_color(name: &str) -> Option<Color> {
+    name.trim().parse().ok()
+}
 /// The color of the dot for a changed outline.
 const AMBER: Rgb = (0xe0, 0xa0, 0x30);
 /// How far the dot is from amber toward the terminal's text color, on a light
@@ -309,7 +316,7 @@ fn between(from: Rgb, to: Rgb, share: f32) -> Color {
 /// The styles of the parts of the screen that otled sets off. The text of
 /// headlines and notes and the background are the terminal's own, and so are the
 /// three colors named here: its colors 6, 3 and 1, which follow its scheme.
-/// The amber of the changed dot is otled's own.
+/// The amber of the changed dot and of the WikiWords is otled's own.
 #[derive(Debug, Clone, Copy)]
 struct Look {
     /// The bar on the cursor's headline.
@@ -340,6 +347,12 @@ struct Look {
     /// A row of the list of what the saves took away whose text the outline
     /// has again.
     pale: Style,
+    /// A WikiWord that a headline begins with, which is a link to that
+    /// headline: the word in amber, the changed dot's color. And one that no
+    /// headline begins with: the word as any text, with an amber line under
+    /// it. `WIKI_COLOR` can name another color for the two.
+    wiki: Style,
+    unmade: Style,
 }
 
 impl Look {
@@ -374,24 +387,25 @@ impl Look {
                 (reversed, reversed.patch(dim), reversed, dim)
             }
         };
+        let amber = match colors {
+            Some(Colors { text, background }) => {
+                // On a light background amber alone is faint: it is darker
+                // there.
+                let darker = match luma(background) > luma(text) {
+                    true => CHANGED_DARKER,
+                    false => 0.0,
+                };
+                between(AMBER, text, darker)
+            }
+            None => Color::Yellow,
+        };
         Look {
             bar,
             block,
             bar_in_block,
             mark,
             mark_on_band: colors.is_some(),
-            changed: match colors {
-                Some(Colors { text, background }) => {
-                    // On a light background amber alone is faint: the dot is
-                    // darker there.
-                    let darker = match luma(background) > luma(text) {
-                        true => CHANGED_DARKER,
-                        false => 0.0,
-                    };
-                    Style::new().fg(between(AMBER, text, darker))
-                }
-                None => Style::new().fg(Color::Yellow),
-            },
+            changed: Style::new().fg(amber),
             refusal: Style::new().fg(Color::Red),
             rule,
             link: Style::new().add_modifier(Modifier::UNDERLINED),
@@ -407,7 +421,21 @@ impl Look {
                 }
                 None => Style::new().add_modifier(Modifier::DIM),
             },
+            wiki: Style::new(),
+            unmade: Style::new(),
         }
+        .with_wiki_color(amber)
+    }
+
+    /// The WikiWords in this color: a word that has a headline in it, and
+    /// the line under one that has none. A paler line of the text's own
+    /// color was hard to see at any size of font.
+    fn with_wiki_color(mut self, color: Color) -> Look {
+        self.wiki = Style::new().fg(color);
+        self.unmade = Style::new()
+            .add_modifier(Modifier::UNDERLINED)
+            .underline_color(color);
+        self
     }
 }
 
@@ -574,6 +602,12 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
 
     let session = Session::start(true)?;
     app.look = Look::new(session.colors());
+    if let Ok(name) = std::env::var(WIKI_COLOR) {
+        match named_color(&name) {
+            Some(color) => app.look = app.look.with_wiki_color(color),
+            None => app.refuse(format!("{WIKI_COLOR}: \"{name}\" is no color")),
+        }
+    }
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
         .and_then(|mut terminal| app.run(&mut terminal))
         .map_err(|e| format!("the terminal failed: {e}"));
@@ -1195,16 +1229,18 @@ impl App {
             // A URL in the note is set off, and so is the text that a Search
             // Replace asks about.
             let links = note.window_links();
-            // And so is a WikiWord that a headline begins with.
+            // And so is a WikiWord: one that a headline begins with, and one
+            // that none begins with.
             let wiki = self.ed.note_wiki_links();
-            let links = links
-                .into_iter()
-                .zip(wiki)
-                .map(|(urls, wiki)| [urls, wiki].concat());
+            let unmade = self.ed.note_wiki_unmade();
             let asked = self.ed.note_asked();
             let rows = note.window().into_iter().zip(links).enumerate();
             for (at, (row, links)) in rows {
                 let asked = asked.as_ref().filter(|asked| asked.0 == at);
+                let within = |words: &[Vec<std::ops::Range<usize>>], col: usize| {
+                    let words = words.get(at).map_or(&[][..], |cols| &cols[..]);
+                    words.iter().any(|word| word.contains(&col))
+                };
                 let cells: Vec<char> = row.chars().collect();
                 let end = asked.map_or(0, |asked| asked.1.end).max(cells.len());
                 lines.push(line_of((0..end.min(width)).map(|col| {
@@ -1212,6 +1248,8 @@ impl App {
                     let style = match asked.is_some_and(|asked| asked.1.contains(&col)) {
                         true => look.asked_in_note,
                         false if link => look.link,
+                        false if within(&wiki, col) => look.wiki,
+                        false if within(&unmade, col) => look.unmade,
                         false => Style::new(),
                     };
                     (cells.get(col).copied().unwrap_or(' '), style)
@@ -1245,10 +1283,15 @@ impl App {
                     (None, true) => look.mark,
                     (None, false) => Style::new(),
                 };
-                // A WikiWord that a headline begins with is a link.
-                let style = match row.links.iter().any(|link| link.contains(&col)) {
-                    true => style.patch(look.link),
-                    false => style,
+                // A WikiWord that a headline begins with is a link, in the
+                // WikiWords' color; one that none begins with has a line of
+                // that color.
+                let within =
+                    |words: &[std::ops::Range<usize>]| words.iter().any(|word| word.contains(&col));
+                let style = match (within(&row.links), within(&row.unmade)) {
+                    (true, _) => style.patch(look.wiki),
+                    (false, true) => style.patch(look.unmade),
+                    (false, false) => style,
                 };
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
@@ -3369,13 +3412,15 @@ mod tests {
         keys(&mut app, "O T L space down end space O T L");
         assert_eq!(app.ed.headlines()[0].text, b"OTL A top");
         assert_eq!(app.ed.headlines()[1].text, b"B mid OTL");
-        // The word is underlined where it is a link, and nowhere else.
+        // The word is in the WikiWords' color where it is a link, and
+        // nowhere else in the outline; nothing is underlined.
+        let color = app.look.wiki.fg.expect("a WikiWord has a color");
         let (buffer, _) = cells(&mut app, 60, 12);
         let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
-        assert_eq!(
-            where_cells(&buffer, underlined),
-            [(11, 2), (12, 2), (13, 2)]
-        );
+        let mut colored = where_cells(&buffer, |cell| cell.fg == color);
+        colored.retain(|at| at.1 > 0);
+        assert_eq!(colored, [(11, 2), (12, 2), (13, 2)]);
+        assert_eq!(where_cells(&buffer, underlined), []);
 
         // It comes before a URL in the headline's note: the cursor goes to
         // the word's headline, and nothing is opened.
@@ -3425,12 +3470,68 @@ mod tests {
         assert_eq!(opened.borrow().len(), 1);
     }
 
+    /// A WikiWord that a headline begins with is drawn in amber, the changed
+    /// dot's color. One that no headline begins with has an amber line under
+    /// it, and is itself drawn as any text. A terminal that has not told its
+    /// colors gives its yellow for both, and another color can be named.
+    #[test]
+    fn a_wiki_word_is_amber_and_one_without_a_headline_has_an_amber_line() {
+        let (mut app, _scratch) = app("wiki-amber");
+        keys(&mut app, "O T L space down end space O T L space P D F");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid OTL PDF");
+        let underlined = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
+        app.look = Look::new(Some(DARK));
+        let amber = app.look.changed.fg.expect("the dot has a color");
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let (link, unmade, plain) = (&buffer[(11, 2)], &buffer[(15, 2)], &buffer[(5, 2)]);
+        assert_eq!((link.fg, underlined(link)), (amber, false));
+        assert!(underlined(unmade));
+        assert_eq!((unmade.underline_color, unmade.fg), (amber, plain.fg));
+        assert_ne!(plain.fg, amber);
+        let lines = where_cells(&buffer, underlined);
+        assert_eq!(lines, (15..18).map(|x| (x, 2)).collect::<Vec<_>>());
+
+        app.look = Look::new(None);
+        let (buffer, _) = cells(&mut app, 60, 12);
+        assert_eq!(buffer[(11, 2)].fg, Color::Yellow);
+        let unmade = &buffer[(15, 2)];
+        assert_eq!(
+            (underlined(unmade), unmade.underline_color),
+            (true, Color::Yellow)
+        );
+
+        // Another color, as `OTLED_WIKI_COLOR` names it: for the WikiWords
+        // alone, and the dot stays amber.
+        app.look = Look::new(Some(DARK)).with_wiki_color(named_color("cyan").unwrap());
+        let (buffer, _) = cells(&mut app, 60, 12);
+        assert_eq!(
+            (buffer[(11, 2)].fg, buffer[(15, 2)].underline_color),
+            (Color::Cyan, Color::Cyan)
+        );
+        assert_eq!(app.look.changed.fg, Some(amber));
+        assert_eq!(named_color("#e0a030"), Some(Color::Rgb(0xe0, 0xa0, 0x30)));
+        assert_eq!(named_color(" bright blue "), Some(Color::LightBlue));
+        assert_eq!(named_color("9"), Some(Color::Indexed(9)));
+        assert_eq!(named_color("amberish"), None);
+        assert_eq!(named_color(""), None);
+
+        // In a note's window too.
+        app.look = Look::new(Some(DARK));
+        keys(&mut app, "f9 a space X Y space O T L");
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let lines = where_cells(&buffer, underlined);
+        assert_eq!(lines, (2..4).map(|x| (x, 1)).collect::<Vec<_>>());
+        assert_eq!(buffer[(2, 1)].underline_color, amber);
+        let link = &buffer[(5, 1)];
+        assert_eq!((link.fg, underlined(link)), (amber, false));
+    }
+
     /// `a-left` goes back to where `a-u` left for a WikiWord's headline, with
     /// the cursor where it was, and `a-right` forward again. With no place to
     /// go to, each says so.
     #[test]
     fn a_left_and_a_right_go_back_and_forward() {
-        let (mut app, _scratch) = app("wiki");
+        let (mut app, _scratch) = app("wiki-back");
         keys(&mut app, "a-left");
         assert_eq!(
             (&app.message[..], app.refused),

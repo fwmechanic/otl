@@ -7,6 +7,9 @@ default-run = "otl"
 [dependencies]
 crossterm = "0.29"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# For the color of an underline; ratatui brings it in anyway. (ratatui's own
+# feature of that name would put every other backend into Cargo.lock.)
+ratatui-crossterm = { version = "0.1", default-features = false, features = ["underline-color"] }
 # For the local time in an old version's name; crossterm brings it in anyway.
 libc = "0.2"
 # For the wait on the terminal's answer; crossterm brings it in anyway.

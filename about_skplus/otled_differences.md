@@ -587,10 +587,22 @@ by looking.
 - A WikiWord's headline is a headline that begins with it: the word is the
   first run of letters and digits in the headline's text. It is looked for
   in the whole outline, also while a headline is hoisted.
-- A WikiWord that has a headline is underlined wherever else it stands, in
-  a headline's text and in a note's window. The word that a headline begins
-  with is that headline's name and not underlined there; a WikiWord that no
-  headline begins with is drawn as any word.
+- A WikiWord that has a headline is drawn in amber, the color of the
+  changed dot, wherever else it stands, in a headline's text and in a note's
+  window. The word that a headline begins with is that headline's name and
+  drawn as any text there.
+- A WikiWord that no headline begins with is drawn as any text, with an
+  amber line under it: `a-u` on it offers to make its headline. So one color
+  says WikiWord, the word in it says that there is a headline to go to, and
+  the line says that there is none yet. (A paler line of the text's own
+  color, the first try, was hard to see at any size of font.)
+- The color can be another: the variable `OTLED_WIKI_COLOR` in the
+  environment names it, as `#rrggbb` or as one of the terminal's own colors
+  by name (`cyan`, `lightred`, `bright blue`) or number. If it names no
+  color, otled says so on the status line when it starts and keeps amber.
+  The dot stays amber either way. A terminal that has not told its colors
+  gets its yellow for amber, and one that cannot color a line draws it in
+  the text's color.
 - `a-u` is the key, as for a URL. It takes the first of these that is there,
   in the outline and in a note's window:
   - the URL or path that the cursor is in, in a note's window: it is opened

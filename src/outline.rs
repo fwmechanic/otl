@@ -536,6 +536,9 @@ pub struct Row {
     /// The columns of the WikiWords in the text that some headline begins
     /// with: links to that headline (`crate::wiki`).
     pub links: Vec<Range<usize>>,
+    /// The columns of the other WikiWords in the text, which no headline
+    /// begins with: `a-u` on one offers to make its headline.
+    pub unmade: Vec<Range<usize>>,
 }
 
 /// Where the cursor was when it left for a WikiWord's headline, or when it
@@ -1598,13 +1601,17 @@ impl Editor {
         // A WikiWord is a link if a headline begins with it, but not where
         // it is the word that this headline begins with.
         let own = wiki::name_at(&h.text);
-        let links = wiki::wiki_words(&[&h.text])
-            .into_iter()
-            .map(|(_, at)| at)
-            .filter(|at| Some(at) != own.as_ref() && names.contains(&h.text[at.clone()]))
-            .map(|at| in_window(start + at.start)..in_window(start + at.end))
-            .filter(|cols| !cols.is_empty())
-            .collect();
+        let (mut links, mut unmade) = (Vec::new(), Vec::new());
+        for (_, at) in wiki::wiki_words(&[&h.text]) {
+            let cols = in_window(start + at.start)..in_window(start + at.end);
+            if Some(&at) == own.as_ref() || cols.is_empty() {
+                continue;
+            }
+            match names.contains(&h.text[at]) {
+                true => links.push(cols),
+                false => unmade.push(cols),
+            }
+        }
         let asked = match (&self.replacing, self.notice) {
             (Some(run), Some(Notice::Replace)) if run.at.head == i && run.at.note.is_none() => {
                 let from = start + run.at.at;
@@ -1625,6 +1632,7 @@ impl Editor {
                 .is_some_and(|note| !urls_in_note(note).is_empty()),
             asked,
             links,
+            unmade,
         }
     }
 
@@ -1760,6 +1768,13 @@ impl Editor {
         let names = self.names();
         let links = |note: &Note| note.window_wiki(|word| names.contains(word));
         self.note.as_ref().map(links).unwrap_or_default()
+    }
+
+    /// And the columns that show a WikiWord that no headline begins with.
+    pub fn note_wiki_unmade(&self) -> Vec<Vec<Range<usize>>> {
+        let names = self.names();
+        let unmade = |note: &Note| note.window_wiki(|word| !names.contains(word));
+        self.note.as_ref().map(unmade).unwrap_or_default()
     }
 
     /// The cursor goes to a headline, by its place in the whole outline, as
@@ -6533,6 +6548,9 @@ mod tests {
         // with; a word that no headline begins with is none.
         let links: Vec<_> = ed.window().into_iter().map(|row| row.links).collect();
         assert_eq!(links, [vec![], vec![7..10], vec![]]);
+        // That one is told apart: no headline is made for it yet.
+        let unmade: Vec<_> = ed.window().into_iter().map(|row| row.unmade).collect();
+        assert_eq!(unmade, [vec![], vec![15..18], vec![]]);
 
         // In the word that its own headline begins with, the cursor is at no
         // link. In another WikiWord it is, also right behind it.
@@ -6569,6 +6587,7 @@ mod tests {
         );
         assert_eq!((ed.cur, ed.previous, ed.cursor_col()), (3, Some(1), 6));
         assert_eq!(ed.window()[1].links, [7..10, 15..18]);
+        assert!(ed.window()[1].unmade.is_empty());
         keys(&mut ed, "a-bksp");
         assert_eq!(shape(&ed).len(), 3);
         sound(&ed).unwrap();
@@ -6580,6 +6599,7 @@ mod tests {
             "c-pgdn f9 text:ask space text:OTL space text:or space text:XY",
         );
         assert_eq!(ed.note_wiki_links(), [vec![4..7]]);
+        assert_eq!(ed.note_wiki_unmade(), [vec![11..13]]);
         assert_eq!(
             ed.wiki_at_cursor().map(|wiki| wiki.headlines.len()),
             Some(0)

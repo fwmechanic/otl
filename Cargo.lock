@@ -376,6 +376,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "ratatui-crossterm",
  "rustix",
  "serde",
  "serde_json",

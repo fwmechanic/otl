@@ -11,7 +11,10 @@ Usage: otled [--indent N] FILE.OTL
        otled --keytest
 
   --indent N   columns each level is indented by (0 to 8; SKPlus starts at 2)
-  --keytest    ask for SKPlus's keys one at a time and say how each arrived";
+  --keytest    ask for SKPlus's keys one at a time and say how each arrived
+
+  OTLED_WIKI_COLOR in the environment names the color of the WikiWords, in
+  place of amber: #rrggbb, or one of the terminal's colors (cyan, lightred)";
 
 fn fail(why: &str) -> ! {
     eprintln!("otled: {why}");
