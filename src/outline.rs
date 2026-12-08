@@ -2147,7 +2147,7 @@ impl Editor {
     }
 
     /// `a-x`: mark the cursor's headline done, with the tag `@!` and today's
-    /// date at the end of its text (`@!20261209`), or, if it has a done tag,
+    /// date at the end of its text (`@!261209`), or, if it has a done tag,
     /// take that away. A headline without room for the tag gets none.
     fn mark_done(&mut self) -> Outcome {
         let Some(clock) = self.clock else {
@@ -6987,9 +6987,9 @@ mod tests {
                         "@<fri",
                         "@>12/31",
                         "@nothing",
-                        "@20261201",
-                        "@<20261203",
-                        "@>20261205",
+                        "@261201",
+                        "@<261203",
+                        "@>261205",
                     ];
                     let word = (seed >> 19) as usize % WORDS.len();
                     type_text(&mut ed, WORDS[word]);
@@ -7283,36 +7283,36 @@ mod tests {
         let mut ed = typed_on_monday("call @wed");
         assert_eq!(text_of(&ed, 0), "call @wed");
         type_text(&mut ed, " ");
-        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @20261209", 15));
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @261209", 13));
         type_text(&mut ed, "at 3");
-        assert_eq!(text_of(&ed, 0), "call @20261209 at 3");
+        assert_eq!(text_of(&ed, 0), "call @261209 at 3");
         assert!(ed.changed && !ed.date_unfit());
         // So does what ends a sentence or closes a bracket.
         let ed = typed_on_monday("(@fri) @sat, @Sunday.");
-        assert_eq!(text_of(&ed, 0), "(@20261211) @20261212, @20261213.");
+        assert_eq!(text_of(&ed, 0), "(@261211) @261212, @261213.");
         // And a key that moves the cursor, or makes a headline.
         let mut ed = typed_on_monday("@tomorrow");
         keys(&mut ed, "home");
-        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("@20261208", 0));
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("@261208", 0));
         let mut ed = typed_on_monday("pay the rent @12/9");
         keys(&mut ed, "enter");
         assert_eq!(
             (text_of(&ed, 0).as_str(), ed.cur),
-            ("pay the rent @20261209", 1)
+            ("pay the rent @261209", 1)
         );
         let mut ed = typed_on_monday("@1/5/27");
         keys(&mut ed, "c-k");
-        assert_eq!(text_of(&ed, 0), "@20270105");
+        assert_eq!(text_of(&ed, 0), "@270105");
         // In the middle of a text, what is behind the word moves along.
         let mut ed = typed_on_monday("ab");
         keys(&mut ed, "left");
         type_text(&mut ed, " @today ");
-        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("a @20261207 b", 12));
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("a @261207 b", 10));
         // `bksp` at the word's end is still at work on it.
         let mut ed = typed_on_monday("@wee");
         keys(&mut ed, "bksp");
         type_text(&mut ed, "d ");
-        assert_eq!(text_of(&ed, 0), "@20261209");
+        assert_eq!(text_of(&ed, 0), "@261209");
         // Until it has taken the `@` too.
         let mut ed = typed_on_monday("on @we");
         keys(&mut ed, "bksp bksp bksp");
@@ -7322,21 +7322,29 @@ mod tests {
         // What else comes in ends the word too: a paste, the time and date.
         let mut ed = typed_on_monday("@wed");
         ed.paste(" late").unwrap();
-        assert_eq!(text_of(&ed, 0), "@20261209 late");
+        assert_eq!(text_of(&ed, 0), "@261209 late");
         let mut ed = typed_on_monday("@wed");
         assert_eq!(ed.date("!"), Outcome::Done);
-        assert_eq!(text_of(&ed, 0), "@20261209!");
+        assert_eq!(text_of(&ed, 0), "@261209!");
+        // What `c-d` types has the whole year, and behind an `@` it is a
+        // tag as it is.
+        let mut ed = typed_on_monday("at @");
+        assert_eq!(ed.date("20261207_1200 Mon"), Outcome::Done);
+        assert_eq!(text_of(&ed, 0), "at @20261207_1200 Mon");
+        let start = ed.text_col(0);
+        let tags = &ed.window()[0].tags;
+        assert_eq!(tags[..], [(start + 3..start + 17, tag::Show::Known)]);
         // A save has the date.
         let mut ed = typed_on_monday("@wed");
         assert_eq!(keys(&mut ed, "f2"), [Outcome::Save]);
-        assert_eq!(text_of(&ed, 0), "@20261209");
+        assert_eq!(text_of(&ed, 0), "@261209");
     }
 
     /// `a-bksp` takes the date back, and the word then stays as it was typed.
     #[test]
     fn a_typed_date_is_taken_back_as_a_change_of_its_own() {
         let mut ed = typed_on_monday("call @wed ");
-        assert_eq!(text_of(&ed, 0), "call @20261209");
+        assert_eq!(text_of(&ed, 0), "call @261209");
         assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
         assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed", 10));
         type_text(&mut ed, "now ");
@@ -7344,7 +7352,7 @@ mod tests {
         // It can be put back, as any change.
         let mut ed = typed_on_monday("call @wed ");
         keys(&mut ed, "a-bksp as-bksp");
-        assert_eq!(text_of(&ed, 0), "call @20261209");
+        assert_eq!(text_of(&ed, 0), "call @261209");
         // A word that is no date is typed as any text is: one change.
         let mut ed = typed_on_monday("at @walmart buy milk");
         assert_eq!(ed.history.count(), 1);
@@ -7415,17 +7423,17 @@ mod tests {
     /// A headline without room for the date keeps the word, and says so once.
     #[test]
     fn a_date_that_does_not_fit() {
-        let mut ed = typed_on_monday(&format!("{} @wed", "x".repeat(246)));
-        assert_eq!(ed.lines[0].text.len(), 251);
+        let mut ed = typed_on_monday(&format!("{} @wed", "x".repeat(247)));
+        assert_eq!(ed.lines[0].text.len(), 252);
         type_text(&mut ed, " ");
-        assert_eq!(ed.lines[0].text.len(), 251);
+        assert_eq!(ed.lines[0].text.len(), 252);
         assert!(text_of(&ed, 0).ends_with(" @wed"));
         assert!(ed.date_unfit() && !ed.date_unfit());
         // A date that is shorter than its word fits a full headline.
         let mut ed = typed_on_monday(&format!("{} @12/09/2026", "x".repeat(242)));
         assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
         keys(&mut ed, "home");
-        assert!(text_of(&ed, 0).ends_with(" @20261209") && !ed.date_unfit());
+        assert!(text_of(&ed, 0).ends_with(" @261209") && !ed.date_unfit());
     }
 
     /// `a-x` marks the cursor's headline done with today's date, and takes
@@ -7438,30 +7446,30 @@ mod tests {
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
         assert_eq!(
             (text_of(&ed, 0).as_str(), ed.pos()),
-            ("call the bank @!20261207", 1)
+            ("call the bank @!261207", 1)
         );
         assert!(ed.changed);
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
         assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call the bank", 1));
         // It is a change like any.
         keys(&mut ed, "a-bksp");
-        assert_eq!(text_of(&ed, 0), "call the bank @!20261207");
+        assert_eq!(text_of(&ed, 0), "call the bank @!261207");
         // A headline without text, and one that is full.
         let mut ed = typed_on_monday("");
         keys(&mut ed, "a-x");
-        assert_eq!(text_of(&ed, 0), "@!20261207");
-        let mut ed = typed_on_monday(&"x".repeat(244));
+        assert_eq!(text_of(&ed, 0), "@!261207");
+        let mut ed = typed_on_monday(&"x".repeat(246));
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Full]);
-        assert_eq!(ed.lines[0].text.len(), 244);
+        assert_eq!(ed.lines[0].text.len(), 246);
         keys(&mut ed, "bksp");
         assert_eq!(keys(&mut ed, "a-x"), [Outcome::Done]);
         assert_eq!(ed.lines[0].text.len(), MAX_TEXT_CHARS);
         // A mark typed by hand counts, wherever it is, with a date or
         // without. The cursor stays on its character.
-        let mut ed = typed_on_monday("pay @!20261201 the rent");
+        let mut ed = typed_on_monday("pay @!261201 the rent");
         keys(&mut ed, "a-x");
         assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("pay the rent", 12));
-        let mut ed = typed_on_monday("@! pay the rent @!20261130");
+        let mut ed = typed_on_monday("@! pay the rent @!261130");
         keys(&mut ed, "home c-f c-f");
         assert_eq!(ed.pos(), 7);
         keys(&mut ed, "a-x");
@@ -7472,14 +7480,14 @@ mod tests {
     /// tag's.
     #[test]
     fn a_row_has_the_columns_of_its_tags() {
-        let ed = typed_on_monday("see OTL @bh @BH @bhx @20261209");
+        let ed = typed_on_monday("see OTL @bh @BH @bhx @261209");
         let start = ed.text_col(0);
         let row = &ed.window()[0];
         let cols = |from: usize, to: usize| start + from..start + to;
         let known = |cols| (cols, tag::Show::Known);
         assert_eq!(
             row.tags,
-            [known(cols(8, 11)), known(cols(12, 15)), known(cols(21, 30))]
+            [known(cols(8, 11)), known(cols(12, 15)), known(cols(21, 28))]
         );
         assert_eq!(
             (&row.links[..], &row.unmade[..]),
@@ -7497,16 +7505,16 @@ mod tests {
     fn tagged() -> Editor {
         const LINES: [&str; 11] = [
             "Bank",
-            ".call back @20261207 @bh",
+            ".call back @261207 @bh",
             "..ask about the fee",
-            ".send the form @20261209",
+            ".send the form @261209",
             "House",
-            ".fix the gate @20261130",
-            ".pay the plumber @!20261207",
+            ".fix the gate @261130",
+            ".pay the plumber @!261207",
             ".order seeds @spring",
-            "Errands @20261207",
+            "Errands @261207",
             ".buy milk",
-            ".call the bank @20261215",
+            ".call the bank @261215",
         ];
         dotted(&LINES)
     }
@@ -7544,18 +7552,18 @@ mod tests {
     #[test]
     fn a_typed_word_behind_a_sign_becomes_its_date() {
         let ed = typed_on_monday("pay @<wed, start @>12/9 ");
-        assert_eq!(text_of(&ed, 0), "pay @<20261209, start @>20261209");
+        assert_eq!(text_of(&ed, 0), "pay @<261209, start @>261209");
         let mut ed = typed_on_monday("(@<tomorrow");
         keys(&mut ed, "enter");
-        assert_eq!(text_of(&ed, 0), "(@<20261208");
+        assert_eq!(text_of(&ed, 0), "(@<261208");
         // `bksp` is still at work on the word, the sign too.
         let mut ed = typed_on_monday("@>");
         keys(&mut ed, "bksp");
         type_text(&mut ed, "<fri ");
-        assert_eq!(text_of(&ed, 0), "@<20261211");
+        assert_eq!(text_of(&ed, 0), "@<261211");
         // `a-bksp` takes the date back, and the word stays as it was typed.
         let mut ed = typed_on_monday("pay @<fri ");
-        assert_eq!(text_of(&ed, 0), "pay @<20261211");
+        assert_eq!(text_of(&ed, 0), "pay @<261211");
         keys(&mut ed, "a-bksp");
         assert_eq!(text_of(&ed, 0), "pay @<fri");
         // The sign is one, right behind the `@`; elsewhere it ends the word.
@@ -7566,8 +7574,8 @@ mod tests {
             ("@w<ed ", "@w<ed"),
             ("@<spring ", "@<spring"),
             ("@<walmart ", "@<walmart"),
-            ("@<20261209 ", "@<20261209"),
-            ("@wed<", "@20261209<"),
+            ("@<261209 ", "@<261209"),
+            ("@wed<", "@261209<"),
             ("a@<wed ", "a@<wed"),
         ] {
             assert_eq!(text_of(&typed_on_monday(typed), 0), is, "{typed}");
@@ -7581,14 +7589,14 @@ mod tests {
         use tag::Show::{Holds, Known};
         let lines = [
             "Taxes",
-            ".file the return @<20261209",
-            ".pay the bill @<20261207",
-            ".gather the papers @>20261208 @<20261215",
-            ".send the form @<20261207_1500",
+            ".file the return @<261209",
+            ".pay the bill @<261207",
+            ".gather the papers @>261208 @<261215",
+            ".send the form @<261207_1500",
             "Garden",
-            ".order seeds @>20261201",
-            ".plant them @>20270301",
-            ".mow @<20261201 @!20261207",
+            ".order seeds @>261201",
+            ".plant them @>270301",
+            ".mow @<261201 @!261207",
         ];
         let found = |filter: Filter, clock: Clock| -> Vec<String> {
             let mut ed = dotted(&lines);
@@ -7667,11 +7675,11 @@ mod tests {
         assert_eq!(
             in_sight(&ed),
             [
-                "call back @20261207 @bh",
+                "call back @261207 @bh",
                 ".ask about the fee",
-                "Errands @20261207",
+                "Errands @261207",
                 ".buy milk",
-                ".call the bank @20261215"
+                ".call the bank @261215"
             ]
         );
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
@@ -7707,28 +7715,28 @@ mod tests {
             let top = ed.lines.iter().filter(|h| h.level == 0);
             found.push(top.map(text_of_h).collect::<Vec<_>>());
         }
-        let (call, errands) = ("call back @20261207 @bh", "Errands @20261207");
+        let (call, errands) = ("call back @261207 @bh", "Errands @261207");
         assert_eq!(
             found,
             [
                 vec![call, errands],
                 vec![call, errands],
-                vec![call, "send the form @20261209", errands],
-                vec!["fix the gate @20261130"],
-                vec!["pay the plumber @!20261207"],
+                vec![call, "send the form @261209", errands],
+                vec!["fix the gate @261130"],
+                vec!["pay the plumber @!261207"],
             ]
         );
         // Overdue asks the dates and the done marks, and no other tag.
         let mut ed = tagged();
         keys(&mut ed, "down");
-        type_text(&mut ed, "@20261130 ");
+        type_text(&mut ed, "@261130 ");
         ed.filter(Filter::Overdue);
-        assert_eq!(text_of(&ed, 0), "@20261130 call back @20261207 @bh");
+        assert_eq!(text_of(&ed, 0), "@261130 call back @261207 @bh");
         assert_eq!(shown_tags(&ed)[..2], [vec![Holds, Fails], vec![]]);
         // And Done this week the done marks alone.
         let mut ed = tagged();
         keys(&mut ed, "down down down down down down end");
-        type_text(&mut ed, " @20261130 @! @bh");
+        type_text(&mut ed, " @261130 @! @bh");
         ed.filter(Filter::DoneThisWeek);
         assert_eq!(shown_tags(&ed), [vec![Holds, Fails]]);
     }
@@ -7758,10 +7766,10 @@ mod tests {
         // A headline found under one that is found is in that one's part.
         let mut ed = tagged();
         keys(&mut ed, "c-pgdn end");
-        type_text(&mut ed, " @20261207");
+        type_text(&mut ed, " @261207");
         ed.filter(Filter::Today);
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
-        assert_eq!(in_sight(&ed)[4], ".call the bank @20261215 @20261207");
+        assert_eq!(in_sight(&ed)[4], ".call the bank @261215 @261207");
     }
 
     /// A filter that finds nothing makes no view. `a-r` runs the view's
@@ -7786,13 +7794,13 @@ mod tests {
         // until the filter runs again.
         ed.filter(Filter::Today);
         keys(&mut ed, "a-x");
-        assert_eq!(text_of(&ed, 0), "call back @20261207 @bh @!20261207");
+        assert_eq!(text_of(&ed, 0), "call back @261207 @bh @!261207");
         assert_eq!(shown_tags(&ed)[0], [Holds, Holds, Fails]);
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
         assert_eq!(keys(&mut ed, "a-r"), [Outcome::Done]);
         assert_eq!(
             in_sight(&ed),
-            ["Errands @20261207", ".buy milk", ".call the bank @20261215"]
+            ["Errands @261207", ".buy milk", ".call the bank @261215"]
         );
         // One view took the other's place: one `a-]` leaves.
         assert_eq!(
@@ -7825,7 +7833,7 @@ mod tests {
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(3)));
         // The cursor stayed on its headline, which is in a part of the new
         // view too.
-        assert_eq!(text_of(&ed, ed.cur), "call the bank @20261215");
+        assert_eq!(text_of(&ed, ed.cur), "call the bank @261215");
         keys(&mut ed, "a-]");
         assert_eq!((ed.hoisted(), ed.cur, ed.top), (None, 10, top));
     }
@@ -7840,7 +7848,7 @@ mod tests {
         assert_eq!(ed.filter(Filter::Today), Outcome::NothingFor(Filter::Today));
         assert_eq!(ed.hoists.len(), 1);
         assert_eq!(ed.filter(Filter::Overdue), Outcome::Done);
-        assert_eq!(in_sight(&ed), ["fix the gate @20261130"]);
+        assert_eq!(in_sight(&ed), ["fix the gate @261130"]);
         assert_eq!(
             (ed.hoists.len(), ed.hoisted()),
             (2, Some(Hoisted::Parts(1)))
@@ -7849,7 +7857,7 @@ mod tests {
         // A headline hoisted inside the view is still in the view: the tags
         // have the filter's colors, and `a-r` filters what is hoisted.
         keys(&mut ed, "a-enter");
-        type_text(&mut ed, "buy hinges @20261201");
+        type_text(&mut ed, "buy hinges @261201");
         keys(&mut ed, "a-[");
         assert_eq!((ed.hoists.len(), ed.hoisted_by()), (3, None));
         assert_eq!(shown_tags(&ed), [vec![tag::Show::Holds]]);
@@ -7863,7 +7871,7 @@ mod tests {
         assert_eq!(ed.hoisted(), None);
         assert_eq!(
             shape(&ed)[5..7],
-            [".fix the gate @20261130", "..buy hinges @20261201"]
+            [".fix the gate @261130", "..buy hinges @261201"]
         );
     }
 
@@ -7890,13 +7898,13 @@ mod tests {
         keys(&mut ed, "c-kp-");
         ed.filter(Filter::Today);
         keys(&mut ed, "down down");
-        assert_eq!(text_of(&ed, ed.cur), "Errands @20261207");
+        assert_eq!(text_of(&ed, ed.cur), "Errands @261207");
         assert!(ed.go_to_headline(4));
         assert_eq!((ed.hoisted(), ed.cur), (None, 4));
         assert_eq!(keys(&mut ed, "a-left"), [Outcome::Done]);
         assert_eq!(ed.hoisted_by(), Some(Filter::Today));
         assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
-        assert_eq!(text_of(&ed, ed.cur), "Errands @20261207");
+        assert_eq!(text_of(&ed, ed.cur), "Errands @261207");
         assert!(!ed.headlines()[0].open);
         assert_eq!(sound(&ed), Ok(()));
         // And forward again, out of the view.

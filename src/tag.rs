@@ -1,10 +1,10 @@
 //! Time tags, which SKPlus knows nothing of: a word in a headline's text that
-//! begins with `@` and says when the headline matters. `@20261209` is a day,
-//! `@20261209_1500` that day from 3 pm on, `@<20261209` a deadline (all the
-//! time before that day), `@>20261209` the time from that day on, `@bh`
-//! business hours, `@spring` a season, and `@!` marks the headline done, with
-//! the day if it says one (`@!20261209`). Nothing of it is in the file but the
-//! words themselves.
+//! begins with `@` and says when the headline matters. `@261209` is a day
+//! (December 9, 2026: the year has its last two digits), `@261209_1500` that
+//! day from 3 pm on, `@<261209` a deadline (all the time before that day),
+//! `@>261209` the time from that day on, `@bh` business hours, `@spring` a
+//! season, and `@!` marks the headline done, with the day if it says one
+//! (`@!261209`). Nothing of it is in the file but the words themselves.
 //!
 //! A filter (`Filter`) asks the tags which headlines matter: now, today,
 //! this week, which are overdue and which were done this week.
@@ -184,20 +184,20 @@ impl Season {
 /// What a tag says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// `@20261209`: a day. With a time of day, `@20261209_1500`, it has the
+    /// `@261209`: a day. With a time of day, `@261209_1500`, it has the
     /// minute of the day that the time is.
     Date(Day, Option<u32>),
-    /// `@<20261209`: a deadline, all the time before that day, or before its
-    /// time of day if it has one (`@<20261209_1500`).
+    /// `@<261209`: a deadline, all the time before that day, or before its
+    /// time of day if it has one (`@<261209_1500`).
     Before(Day, Option<u32>),
-    /// `@>20261209`: not before that day, or its time of day: all the time
+    /// `@>261209`: not before that day, or its time of day: all the time
     /// from there on.
     From(Day, Option<u32>),
     /// `@bh`, `@bhw`, `@bhm`, `@bhc`, `@bhe`: business hours in a zone.
     Hours(Zone),
     /// `@spring`, `@summer`, `@fall`, `@winter`.
     Season(Season),
-    /// `@!`: done, on the day that it says if it says one (`@!20261209`).
+    /// `@!`: done, on the day that it says if it says one (`@!261209`).
     Done(Option<Day>),
 }
 
@@ -233,17 +233,36 @@ pub fn closes(b: u8) -> bool {
     !(in_tag(b) || matches!(b, b'-' | b'/' | b'@'))
 }
 
-/// The day that eight digits are, `20261209`.
+/// The first of the years that a tag writes with two digits: `26` is 2026,
+/// and `99` is 2099.
+const CENTURY: i32 = 2000;
+
+/// The day that a tag's digits are: six of them, `261209`, with the year's
+/// last two digits, which is how otled writes a day; or eight, `20261209`,
+/// with the whole year.
 fn day_of(digits: &[u8]) -> Option<Day> {
     let number = |digits: &[u8]| std::str::from_utf8(digits).ok()?.parse::<u32>().ok();
-    if digits.len() != 8 || !digits.iter().all(u8::is_ascii_digit) {
+    if !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Day::new(
-        number(&digits[..4])? as i32,
-        number(&digits[4..6])?,
-        number(&digits[6..])?,
-    )
+    let year = match digits.len() {
+        6 => CENTURY + number(&digits[..2])? as i32,
+        8 => number(&digits[..4])? as i32,
+        _ => return None,
+    };
+    let rest = &digits[digits.len() - 4..];
+    Day::new(year, number(&rest[..2])?, number(&rest[2..])?)
+}
+
+/// A day as a tag writes it: `261209`, with the year's last two digits, and
+/// with the whole year only for a year that two digits cannot say
+/// (`19991209`).
+fn digits_of(day: Day) -> String {
+    if (CENTURY..CENTURY + 100).contains(&day.year) {
+        format!("{:02}{:02}{:02}", day.year - CENTURY, day.month, day.day)
+    } else {
+        format!("{:04}{:02}{:02}", day.year, day.month, day.day)
+    }
 }
 
 /// The minute of the day that four digits are, `1500`.
@@ -323,19 +342,19 @@ pub fn tags(text: &[u8]) -> Vec<Tag> {
     found
 }
 
-/// The dated tag of a day: `@20261209`.
+/// The dated tag of a day: `@261209`.
 pub fn dated(day: Day) -> String {
-    format!("@{:04}{:02}{:02}", day.year, day.month, day.day)
+    format!("@{}", digits_of(day))
 }
 
-/// The tag that marks a headline done on a day: `@!20261209`.
+/// The tag that marks a headline done on a day: `@!261209`.
 pub fn done(day: Day) -> String {
-    format!("@!{:04}{:02}{:02}", day.year, day.month, day.day)
+    format!("@!{}", digits_of(day))
 }
 
 /// The tag that a word typed behind `@` becomes on `today`, if it stands
-/// for a day (`typed_day`): `wed` the dated tag `@20261209`, and behind one of
-/// the two signs the same with that sign, `<wed` the deadline `@<20261209`.
+/// for a day (`typed_day`): `wed` the dated tag `@261209`, and behind one of
+/// the two signs the same with that sign, `<wed` the deadline `@<261209`.
 pub fn typed_tag(word: &[u8], today: Day) -> Option<String> {
     let (sign, word) = match word.split_first() {
         Some((&sign, rest)) if qualifies(sign as char) => (Some(sign as char), rest),
@@ -627,23 +646,17 @@ mod tests {
         let verdicts =
             |word: &str, clock: Clock| [Now, Today, Week].map(|f| judged(f, word, clock));
         // A day: while it is that day, and in its week.
-        assert_eq!(verdicts("@20261209", at(0, 0)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@20261209", at(23, 59)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@20261207", at(10, 0)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@20261213", at(10, 0)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@20261206", at(10, 0)), [Fails, Fails, Fails]);
-        assert_eq!(verdicts("@20261214", at(10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@261209", at(0, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@261209", at(23, 59)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@261207", at(10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@261213", at(10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@261206", at(10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@261214", at(10, 0)), [Fails, Fails, Fails]);
         // With a time of day: now from that minute on, and today all day.
-        assert_eq!(
-            verdicts("@20261209_1500", at(14, 59)),
-            [Fails, Holds, Holds]
-        );
-        assert_eq!(verdicts("@20261209_1500", at(15, 0)), [Holds, Holds, Holds]);
-        assert_eq!(
-            verdicts("@20261209_1500", at(23, 59)),
-            [Holds, Holds, Holds]
-        );
-        assert_eq!(verdicts("@20261210_0900", at(15, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@261209_1500", at(14, 59)), [Fails, Holds, Holds]);
+        assert_eq!(verdicts("@261209_1500", at(15, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@261209_1500", at(23, 59)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@261210_0900", at(15, 0)), [Fails, Fails, Holds]);
         // Business hours: 9:00 to 17:00 now, on a working day today, and
         // in any week.
         assert_eq!(verdicts("@bh", at(8, 59)), [Fails, Holds, Holds]);
@@ -680,7 +693,7 @@ mod tests {
         assert_eq!(verdicts("@fall", february), [Fails, Fails, Fails]);
         // A done mark holds under none of the three.
         assert_eq!(verdicts("@!", at(10, 0)), [Fails, Fails, Fails]);
-        assert_eq!(verdicts("@!20261209", at(10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@!261209", at(10, 0)), [Fails, Fails, Fails]);
     }
 
     /// Overdue asks the dates and Done this week the done marks, and neither
@@ -690,21 +703,21 @@ mod tests {
         use Filter::{DoneThisWeek, Overdue};
         use Verdict::{Fails, Holds, NotAsked};
         let now = local(day(2026, 12, 9), 10, 0, -7);
-        assert_eq!(judged(Overdue, "@20261208", now), Holds);
-        assert_eq!(judged(Overdue, "@20261208_2359", now), Holds);
-        assert_eq!(judged(Overdue, "@20261209", now), Fails);
-        assert_eq!(judged(Overdue, "@20261209_0800", now), Fails);
-        assert_eq!(judged(Overdue, "@20270101", now), Fails);
+        assert_eq!(judged(Overdue, "@261208", now), Holds);
+        assert_eq!(judged(Overdue, "@261208_2359", now), Holds);
+        assert_eq!(judged(Overdue, "@261209", now), Fails);
+        assert_eq!(judged(Overdue, "@261209_0800", now), Fails);
+        assert_eq!(judged(Overdue, "@270101", now), Fails);
         assert_eq!(judged(Overdue, "@!", now), Fails);
         assert_eq!(judged(Overdue, "@bh", now), NotAsked);
         assert_eq!(judged(Overdue, "@spring", now), NotAsked);
         // The week is Monday to Sunday.
-        assert_eq!(judged(DoneThisWeek, "@!20261207", now), Holds);
-        assert_eq!(judged(DoneThisWeek, "@!20261213", now), Holds);
-        assert_eq!(judged(DoneThisWeek, "@!20261206", now), Fails);
-        assert_eq!(judged(DoneThisWeek, "@!20261214", now), Fails);
+        assert_eq!(judged(DoneThisWeek, "@!261207", now), Holds);
+        assert_eq!(judged(DoneThisWeek, "@!261213", now), Holds);
+        assert_eq!(judged(DoneThisWeek, "@!261206", now), Fails);
+        assert_eq!(judged(DoneThisWeek, "@!261214", now), Fails);
         assert_eq!(judged(DoneThisWeek, "@!", now), Fails);
-        assert_eq!(judged(DoneThisWeek, "@20261209", now), NotAsked);
+        assert_eq!(judged(DoneThisWeek, "@261209", now), NotAsked);
         assert_eq!(judged(DoneThisWeek, "@bh", now), NotAsked);
     }
 
@@ -721,22 +734,22 @@ mod tests {
         assert_eq!(found("buy milk", at(10)), []);
         assert_eq!(found("buy milk @walmart", at(10)), []);
         // Every tag has to hold.
-        assert_eq!(found("call @20261209 @bh", at(10)), [Now, Today, Week]);
-        assert_eq!(found("call @20261209 @bh", at(18)), [Today, Week]);
-        assert_eq!(found("call @20261211 @bh", at(10)), [Week]);
-        assert_eq!(found("plant @20261209 @spring", at(10)), []);
+        assert_eq!(found("call @261209 @bh", at(10)), [Now, Today, Week]);
+        assert_eq!(found("call @261209 @bh", at(18)), [Today, Week]);
+        assert_eq!(found("call @261211 @bh", at(10)), [Week]);
+        assert_eq!(found("plant @261209 @spring", at(10)), []);
         assert_eq!(found("call @bh", at(10)), [Now, Today, Week]);
         // A date before today is overdue, whatever else the headline has.
-        assert_eq!(found("call @20261208 @bh", at(10)), [Week, Overdue]);
-        assert_eq!(found("call @20261130", at(10)), [Overdue]);
-        assert_eq!(found("call @20261130 @20261209 @spring", at(10)), [Overdue]);
+        assert_eq!(found("call @261208 @bh", at(10)), [Week, Overdue]);
+        assert_eq!(found("call @261130", at(10)), [Overdue]);
+        assert_eq!(found("call @261130 @261209 @spring", at(10)), [Overdue]);
         // A done headline is found by Done this week alone, and by that
         // only with a day of this week.
-        assert_eq!(found("call @20261209 @!20261209", at(10)), [DoneThisWeek]);
-        assert_eq!(found("call @20261130 @!20261208", at(10)), [DoneThisWeek]);
-        assert_eq!(found("call @20261130 @!20261201", at(10)), []);
-        assert_eq!(found("call @20261209 @!", at(10)), []);
-        assert_eq!(found("call @!20261201 @!20261207", at(10)), [DoneThisWeek]);
+        assert_eq!(found("call @261209 @!261209", at(10)), [DoneThisWeek]);
+        assert_eq!(found("call @261130 @!261208", at(10)), [DoneThisWeek]);
+        assert_eq!(found("call @261130 @!261201", at(10)), []);
+        assert_eq!(found("call @261209 @!", at(10)), []);
+        assert_eq!(found("call @!261201 @!261207", at(10)), [DoneThisWeek]);
         // Each has its name, its letter in the list, and its words for
         // having found nothing.
         let names = Filter::ALL.map(Filter::name);
@@ -755,28 +768,28 @@ mod tests {
     fn a_deadline_and_a_date_that_says_not_before() {
         let wednesday = day(2026, 12, 9);
         assert_eq!(
-            found("pay @<20261209 (@<20261209_1500) start @>20261209, @>20261209_0900"),
+            found("pay @<261209 (@<261209_1500) start @>261209, @>261209_0900"),
             [
-                ("@<20261209", Kind::Before(wednesday, None)),
-                ("@<20261209_1500", Kind::Before(wednesday, Some(900))),
-                ("@>20261209", Kind::From(wednesday, None)),
-                ("@>20261209_0900", Kind::From(wednesday, Some(540))),
+                ("@<261209", Kind::Before(wednesday, None)),
+                ("@<261209_1500", Kind::Before(wednesday, Some(900))),
+                ("@>261209", Kind::From(wednesday, None)),
+                ("@>261209_0900", Kind::From(wednesday, Some(540))),
             ]
         );
         // The sign stands right behind the `@`, once, and before a date.
         for text in [
             "@< @> @<wed @>12/9 @<bh @>spring @<! @<!20261209",
-            "@<<20261209 @><20261209 @>>20261209 @<2026129 @<20261309",
-            "@<20261209_2500 @>20261209_150 pay@<20261209 @<20261209-11",
+            "@<<20261209 @><20261209 @>>20261209 @<2026129 @<261309",
+            "@<261209_2500 @>261209_150 pay@<261209 @<261209-11",
         ] {
             assert!(found(text).is_empty(), "{text}");
         }
         // Behind a date the sign ends the tag, as a bracket would.
         assert_eq!(
-            found("@20261209< @20261209>"),
+            found("@261209< @261209>"),
             [
-                ("@20261209", Kind::Date(wednesday, None)),
-                ("@20261209", Kind::Date(wednesday, None)),
+                ("@261209", Kind::Date(wednesday, None)),
+                ("@261209", Kind::Date(wednesday, None)),
             ]
         );
         assert!(qualifies('<') && qualifies('>') && !qualifies('!') && !qualifies('@'));
@@ -797,71 +810,115 @@ mod tests {
             |word: &str, clock: Clock| [Now, Today, Week].map(|f| judged(f, word, clock));
         // A deadline: its own day is late, but its week still has days
         // before it.
-        assert_eq!(verdicts("@<20261210", on(9, 10, 0)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@<20261209", on(8, 23, 59)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@<20261209", on(9, 0, 0)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@<20261208", on(9, 10, 0)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@<20261207", on(9, 10, 0)), [Fails, Fails, Fails]);
-        assert_eq!(verdicts("@<20270601", on(9, 10, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@<261210", on(9, 10, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@<261209", on(8, 23, 59)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@<261209", on(9, 0, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@<261208", on(9, 10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@<261207", on(9, 10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@<270601", on(9, 10, 0)), [Holds, Holds, Holds]);
         // With a time of day: until that minute, and that day has its
         // morning.
         assert_eq!(
-            verdicts("@<20261209_1500", on(9, 14, 59)),
+            verdicts("@<261209_1500", on(9, 14, 59)),
             [Holds, Holds, Holds]
         );
         assert_eq!(
-            verdicts("@<20261209_1500", on(9, 15, 0)),
+            verdicts("@<261209_1500", on(9, 15, 0)),
             [Fails, Holds, Holds]
         );
         assert_eq!(
-            verdicts("@<20261209_1500", on(10, 0, 0)),
+            verdicts("@<261209_1500", on(10, 0, 0)),
             [Fails, Fails, Holds]
         );
         // Not before a date: from its first minute on, with no end.
-        assert_eq!(verdicts("@>20261209", on(8, 23, 59)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@>20261209", on(9, 0, 0)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@>20200101", on(9, 10, 0)), [Holds, Holds, Holds]);
-        assert_eq!(verdicts("@>20261213", on(9, 10, 0)), [Fails, Fails, Holds]);
-        assert_eq!(verdicts("@>20261214", on(9, 10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@>261209", on(8, 23, 59)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@>261209", on(9, 0, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@>200101", on(9, 10, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@>261213", on(9, 10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@>261214", on(9, 10, 0)), [Fails, Fails, Fails]);
         assert_eq!(
-            verdicts("@>20261209_1500", on(9, 14, 59)),
+            verdicts("@>261209_1500", on(9, 14, 59)),
             [Fails, Holds, Holds]
         );
         assert_eq!(
-            verdicts("@>20261209_1500", on(9, 15, 0)),
+            verdicts("@>261209_1500", on(9, 15, 0)),
             [Holds, Holds, Holds]
         );
         // A deadline is overdue from the minute it has passed; Overdue does
         // not ask the other, and Done this week asks neither.
         let now = on(9, 10, 0);
-        assert_eq!(judged(Overdue, "@<20261208", now), Holds);
-        assert_eq!(judged(Overdue, "@<20261209", now), Holds);
-        assert_eq!(judged(Overdue, "@<20261209", on(8, 23, 59)), Fails);
-        assert_eq!(judged(Overdue, "@<20261209_1000", now), Holds);
-        assert_eq!(judged(Overdue, "@<20261209_1001", now), Fails);
-        assert_eq!(judged(Overdue, "@<20261210", now), Fails);
-        assert_eq!(judged(Overdue, "@>20261201", now), NotAsked);
-        assert_eq!(judged(DoneThisWeek, "@<20261209", now), NotAsked);
-        assert_eq!(judged(DoneThisWeek, "@>20261209", now), NotAsked);
+        assert_eq!(judged(Overdue, "@<261208", now), Holds);
+        assert_eq!(judged(Overdue, "@<261209", now), Holds);
+        assert_eq!(judged(Overdue, "@<261209", on(8, 23, 59)), Fails);
+        assert_eq!(judged(Overdue, "@<261209_1000", now), Holds);
+        assert_eq!(judged(Overdue, "@<261209_1001", now), Fails);
+        assert_eq!(judged(Overdue, "@<261210", now), Fails);
+        assert_eq!(judged(Overdue, "@>261201", now), NotAsked);
+        assert_eq!(judged(DoneThisWeek, "@<261209", now), NotAsked);
+        assert_eq!(judged(DoneThisWeek, "@>261209", now), NotAsked);
 
         // The headlines that the filters find by them.
         let found = |text: &str, clock: Clock| -> Vec<Filter> {
             let finds = |f: &Filter| f.finds(text.as_bytes(), clock);
             Filter::ALL.into_iter().filter(finds).collect()
         };
-        assert_eq!(found("pay @<20261210", now), [Now, Today, Week]);
-        assert_eq!(found("pay @<20261209", now), [Week, Overdue]);
-        assert_eq!(found("pay @<20261201", now), [Overdue]);
-        assert_eq!(found("pay @<20261201 @!20261208", now), [DoneThisWeek]);
-        assert_eq!(found("call @<20261211 @bh", now), [Now, Today, Week]);
-        assert_eq!(found("call @<20261211 @bh", on(9, 18, 0)), [Today, Week]);
+        assert_eq!(found("pay @<261210", now), [Now, Today, Week]);
+        assert_eq!(found("pay @<261209", now), [Week, Overdue]);
+        assert_eq!(found("pay @<261201", now), [Overdue]);
+        assert_eq!(found("pay @<261201 @!261208", now), [DoneThisWeek]);
+        assert_eq!(found("call @<261211 @bh", now), [Now, Today, Week]);
+        assert_eq!(found("call @<261211 @bh", on(9, 18, 0)), [Today, Week]);
         // The two make a span, since every tag has to hold. Alone, a date
         // that says "not before" is never overdue.
-        assert_eq!(found("plan @>20261201 @<20261210", now), [Now, Today, Week]);
-        assert_eq!(found("plan @>20261210 @<20261220", now), [Week]);
-        assert_eq!(found("plan @>20261201 @<20261209", now), [Week, Overdue]);
-        assert_eq!(found("plan @>20261201", now), [Now, Today, Week]);
-        assert_eq!(found("plan @>20270101", now), []);
+        assert_eq!(found("plan @>261201 @<261210", now), [Now, Today, Week]);
+        assert_eq!(found("plan @>261210 @<261220", now), [Week]);
+        assert_eq!(found("plan @>261201 @<261209", now), [Week, Overdue]);
+        assert_eq!(found("plan @>261201", now), [Now, Today, Week]);
+        assert_eq!(found("plan @>270101", now), []);
+    }
+
+    /// A tag's day is written with the last two digits of its year, which
+    /// are a year from 2000 to 2099. The whole year is read too, and is
+    /// written only for a year that two digits cannot say.
+    #[test]
+    fn a_day_s_year_has_two_digits() {
+        let wednesday = day(2026, 12, 9);
+        assert_eq!(
+            found("@261209 @20261209 @<20261209_1500 @>20261209 @!20261209"),
+            [
+                ("@261209", Kind::Date(wednesday, None)),
+                ("@20261209", Kind::Date(wednesday, None)),
+                ("@<20261209_1500", Kind::Before(wednesday, Some(900))),
+                ("@>20261209", Kind::From(wednesday, None)),
+                ("@!20261209", Kind::Done(Some(wednesday))),
+            ]
+        );
+        assert_eq!(kind(b"000101"), Some(Kind::Date(day(2000, 1, 1), None)));
+        assert_eq!(kind(b"991231"), Some(Kind::Date(day(2099, 12, 31), None)));
+        assert_eq!(kind(b"19991231"), Some(Kind::Date(day(1999, 12, 31), None)));
+        assert_eq!(kind(b"280229"), Some(Kind::Date(day(2028, 2, 29), None)));
+        assert_eq!(kind(b"270229"), None);
+        // Written: two digits where they can say the year.
+        assert_eq!(dated(day(2000, 1, 1)), "@000101");
+        assert_eq!(dated(day(2099, 12, 31)), "@991231");
+        assert_eq!(dated(day(1999, 12, 31)), "@19991231");
+        assert_eq!(dated(day(2100, 1, 1)), "@21000101");
+        assert_eq!(done(day(2100, 1, 1)), "@!21000101");
+        let monday = day(2026, 12, 7);
+        let tag = |word: &str| typed_tag(word.as_bytes(), monday);
+        assert_eq!(tag("12/9/2027").as_deref(), Some("@271209"));
+        assert_eq!(tag("12/9/27").as_deref(), Some("@271209"));
+        assert_eq!(tag("<12/9/1999").as_deref(), Some("@<19991209"));
+        // Each reads as the day that it was written for.
+        for written in [
+            day(1999, 12, 31),
+            monday,
+            day(2099, 12, 31),
+            day(2100, 1, 1),
+        ] {
+            let tag = dated(written);
+            assert_eq!(kind(&tag.as_bytes()[1..]), Some(Kind::Date(written, None)));
+        }
     }
 
     /// Days are counted from 1970, and a day that the calendar does not have
@@ -963,13 +1020,13 @@ mod tests {
     fn the_tags_in_a_text() {
         let wednesday = day(2026, 12, 9);
         assert_eq!(
-            found("call back @20261209 @bhe, then (@spring) @20261209_1500 @!20261209 @!"),
+            found("call back @261209 @bhe, then (@spring) @261209_1500 @!261209 @!"),
             [
-                ("@20261209", Kind::Date(wednesday, None)),
+                ("@261209", Kind::Date(wednesday, None)),
                 ("@bhe", Kind::Hours(Zone::Eastern)),
                 ("@spring", Kind::Season(Season::Spring)),
-                ("@20261209_1500", Kind::Date(wednesday, Some(900))),
-                ("@!20261209", Kind::Done(Some(wednesday))),
+                ("@261209_1500", Kind::Date(wednesday, Some(900))),
+                ("@!261209", Kind::Done(Some(wednesday))),
                 ("@!", Kind::Done(None)),
             ]
         );
@@ -996,7 +1053,8 @@ mod tests {
     fn what_is_no_tag() {
         for text in [
             "@walmart @bhx @springs @wed @12/9 @tomorrow",
-            "@20261309 @20260230 @2026129 @202612090 @20261209_2460 @20261209_150",
+            "@261309 @260230 @26129 @2612090 @261209_2460 @261209_150",
+            "@20261309 @20260230 @202612090 @2026129 @20261209_2460",
             "@!2026 @!! @!x @ @@bh @_bh",
             "joe@bh mail@spring.example a@!",
             "@spring-cleaning @bh/2 @bh@bhe @fall_back",
@@ -1054,9 +1112,9 @@ mod tests {
         ] {
             assert_eq!(typed(word), None, "{word}");
         }
-        assert_eq!(dated(day(2026, 12, 9)), "@20261209");
-        assert_eq!(dated(day(2027, 1, 5)), "@20270105");
-        assert_eq!(done(day(2026, 12, 9)), "@!20261209");
+        assert_eq!(dated(day(2026, 12, 9)), "@261209");
+        assert_eq!(dated(day(2027, 1, 5)), "@270105");
+        assert_eq!(done(day(2026, 12, 9)), "@!261209");
         assert_eq!(
             kind(&done(today).as_bytes()[1..]),
             Some(Kind::Done(Some(today)))
@@ -1064,10 +1122,10 @@ mod tests {
         assert!(goes_on('w') && goes_on('9') && goes_on('/') && !goes_on(' ') && !goes_on('@'));
         // The tag that a typed word becomes, with the sign that it has.
         let tag = |word: &str| typed_tag(word.as_bytes(), today);
-        assert_eq!(tag("wed").as_deref(), Some("@20261209"));
-        assert_eq!(tag("<wed").as_deref(), Some("@<20261209"));
-        assert_eq!(tag(">12/9").as_deref(), Some("@>20261209"));
-        assert_eq!(tag("<tomorrow").as_deref(), Some("@<20261208"));
+        assert_eq!(tag("wed").as_deref(), Some("@261209"));
+        assert_eq!(tag("<wed").as_deref(), Some("@<261209"));
+        assert_eq!(tag(">12/9").as_deref(), Some("@>261209"));
+        assert_eq!(tag("<tomorrow").as_deref(), Some("@<261208"));
         for word in [
             "<",
             ">",

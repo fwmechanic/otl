@@ -769,18 +769,21 @@ SKPlus knows nothing of dates in a headline. In otled a word in a headline's
 text that begins with `@` can say when the headline matters, and a filter
 shows the headlines that matter now. Nothing of it is in the file but the
 words themselves, so SKPlus reads and writes such a file as any other.
-- The tags: a day, `@20261209`, which can have a time of day, `@20261209_1500`
-  (that day from 3 pm on); a deadline, `@<20261209`, which is all the time
-  before that day, or before its time of day (`@<20261209_1500`); its
-  opposite, `@>20261209`, not before that day, which is all the time from it
-  on; business hours, `@bh`, Monday to Friday from 9:00 to 17:00 by this
-  machine's clock, or by the clock of one of four zones of the United States,
-  `@bhw`, `@bhm`, `@bhc`, `@bhe` (Pacific, Mountain, Central, Eastern, each
-  with daylight time from the second Sunday of March to the first Sunday of
+- The tags: a day, `@261209` (December 9, 2026), which can have a time of day,
+  `@261209_1500` (that day from 3 pm on); a deadline, `@<261209`, which is all
+  the time before that day, or before its time of day (`@<261209_1500`); its
+  opposite, `@>261209`, not before that day, which is all the time from it on;
+  business hours, `@bh`, Monday to Friday from 9:00 to 17:00 by this machine's
+  clock, or by the clock of one of four zones of the United States, `@bhw`,
+  `@bhm`, `@bhc`, `@bhe` (Pacific, Mountain, Central, Eastern, each with
+  daylight time from the second Sunday of March to the first Sunday of
   November; no holidays); a season, `@spring`, `@summer`, `@fall`, `@winter`,
   by the month (spring is March to May); and the mark of a done headline,
-  `@!`, with the day it was done if it says one, `@!20261209`. Capitals count
-  for nothing.
+  `@!`, with the day it was done if it says one, `@!261209`. Capitals count
+  for nothing. A day is written as year, month and day with two digits each;
+  the two digits of the year are a year from 2000 to 2099. The whole year can
+  be written too (`@20261209`, in each of these tags), and otled itself writes
+  it only for a year outside those hundred.
 - A word is a tag only where a word can begin (at the text's start, behind a
   space, behind an opening bracket or quote), and only if it is one of these:
   `@walmart`, `@bhx` and the `@` of an email address are text. The signs `<`
@@ -793,14 +796,14 @@ words themselves, so SKPlus reads and writes such a file as any other.
   and today if today is that day), a month and day (`@12/9`: in the year that
   puts it today or ahead), also with a year (`@12/9/27`, `@12/9/2027`). Behind
   `@<` or `@>` such a word becomes its date too, and keeps the sign: `@<wed`
-  becomes `@<20261209`. It becomes the date at the first key that does not go
-  on with the word: a space, a period, a comma, a closing bracket, `enter`, a
-  key that moves the cursor or is a command, a save. `a-bksp` takes the date
-  back, and the word then stays as it was typed. Only a typed word changes:
-  one that is pasted or is in the file already stays, and so does one that the
-  cursor left before it was whole. A headline without room for the date keeps
-  the word, and the status line says "No room for the date: a headline holds
-  254 characters".
+  becomes `@<261209`. It becomes the date at the first key that does not go on
+  with the word: a space, a period, a comma, a closing bracket, `enter`, a key
+  that moves the cursor or is a command, a save. `a-bksp` takes the date back,
+  and the word then stays as it was typed. Only a typed word changes: one that
+  is pasted or is in the file already stays, and so does one that the cursor
+  left before it was whole. A headline without room for the date keeps the
+  word, and the status line says "No room for the date: a headline holds 254
+  characters".
 - `a-x` marks the cursor's headline done: `@!` with today's date, at the end
   of its text. On a headline that has a done mark it takes the mark away, each
   one if there are several.
@@ -810,21 +813,20 @@ words themselves, so SKPlus reads and writes such a file as any other.
 - Now, Today and This week each have a period: this minute; today, from
   midnight to midnight; this week, from Monday to Sunday. A tag holds if its
   time and that period share a moment, and the filter finds a headline that
-  has a tag, with every tag holding, and no done mark. So `@20261209` holds
-  now and today on December 9, and all of its week; with `_1500` it holds now
-  from 3 pm on; `@bh` holds now during business hours, today on a working day,
-  and in any week; `@spring` holds on a day of spring, and in a week that has
-  one.
+  has a tag, with every tag holding, and no done mark. So `@261209` holds now
+  and today on December 9, and all of its week; with `_1500` it holds now from
+  3 pm on; `@bh` holds now during business hours, today on a working day, and
+  in any week; `@spring` holds on a day of spring, and in a week that has one.
 - A deadline falls under the same rule, and so does its opposite. A date
   without a time of day names its day's first minute, so the day of a deadline
-  is itself late: `@<20261209` holds now and today through December 8, and no
-  more on December 9. `@>20261209` holds from December 9 on, with no end. Both
-  on one headline make a span, since every tag has to hold: with `@>20261201`
-  and `@<20261209` it holds from December 1 through December 8. Under This
-  week each holds as long as the week has a moment of its time: a deadline
-  through the week that its day is in (not if that day is the week's Monday),
-  its opposite from the week of its day on. A deadline that is not done shows
-  from the day it is written, however far off its day is; `@>` is what keeps a
+  is itself late: `@<261209` holds now and today through December 8, and no
+  more on December 9. `@>261209` holds from December 9 on, with no end. Both
+  on one headline make a span, since every tag has to hold: with `@>261201`
+  and `@<261209` it holds from December 1 through December 8. Under This week
+  each holds as long as the week has a moment of its time: a deadline through
+  the week that its day is in (not if that day is the week's Monday), its
+  opposite from the week of its day on. A deadline that is not done shows from
+  the day it is written, however far off its day is; `@>` is what keeps a
   headline out until a day.
 - Overdue finds a headline with a date before today, or with a deadline that
   has passed (at its day's first minute, or at its time of day), and no done

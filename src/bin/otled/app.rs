@@ -471,7 +471,7 @@ struct Look {
     /// WikiWord elsewhere: where `a-u` would go. Reverse video in the
     /// WikiWords' color.
     target: Style,
-    /// A time tag that otled knows (`@bh`, `@20261209`): cyan, as the marks
+    /// A time tag that otled knows (`@bh`, `@261209`): cyan, as the marks
     /// are, so that a word that is none (`@bhx`) shows by staying plain.
     tag: Style,
     /// In a filter's view, a tag that holds under the filter, and one that
@@ -3527,7 +3527,7 @@ mod tests {
         let date = Command::new("date")
             .env("LC_ALL", "C")
             .arg(format!("--date=@{}", 1_784_517_945 + seconds))
-            .arg("+%Y%m%d")
+            .arg("+%y%m%d")
             .output()
             .unwrap();
         String::from_utf8(date.stdout).unwrap().trim().to_string()
@@ -3541,7 +3541,7 @@ mod tests {
         let (mut app, _scratch) = app("tag-date");
         app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
         let (today, tomorrow) = (day_after(0), day_after(86_400));
-        assert!(today.len() == 8 && today < tomorrow, "{today} {tomorrow}");
+        assert!(today.len() == 6 && today < tomorrow, "{today} {tomorrow}");
         let text =
             |app: &App, n: usize| String::from_utf8(app.ed.headlines()[n].text.clone()).unwrap();
         keys(&mut app, "end space @ t o d a y");
@@ -3574,13 +3574,13 @@ mod tests {
         let (mut app, _scratch) = app("tag-room");
         app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
         keys(&mut app, "end");
-        app.paste(&"x".repeat(240));
-        assert_eq!(app.ed.headlines()[0].text.len(), 245);
+        app.paste(&"x".repeat(242));
+        assert_eq!(app.ed.headlines()[0].text.len(), 247);
         // The mark that says done has no room either.
         keys(&mut app, "a-x");
         assert_eq!(app.message, "A headline holds 254 characters");
         assert!(app.refused);
-        keys(&mut app, "space @ t o d a y");
+        keys(&mut app, "space @ w e d");
         assert_eq!(app.message, "");
         keys(&mut app, "space");
         assert_eq!(
@@ -3588,7 +3588,7 @@ mod tests {
             "No room for the date: a headline holds 254 characters"
         );
         assert!(app.refused);
-        assert!(app.ed.headlines()[0].text.ends_with(b"x @today"));
+        assert!(app.ed.headlines()[0].text.ends_with(b"x @wed"));
         keys(&mut app, "left");
         assert_eq!(app.message, "");
     }
@@ -3644,7 +3644,7 @@ mod tests {
             .collect();
         let row = &draw(&mut app, 60, 12).rows[1];
         let at = row.find('@').expect("the row has the tags") as u16;
-        let tags: Vec<u16> = (at..at + 10).chain(at + 11..at + 21).collect();
+        let tags: Vec<u16> = (at..at + 8).chain(at + 9..at + 17).collect();
         assert_eq!(in_text, tags, "{row}");
         // The deadline is still ahead, so Today finds the headline, and its
         // tags are green there.
@@ -3653,7 +3653,7 @@ mod tests {
         assert!(status.contains("Today: 1 part"), "{status}");
         let (buffer, _) = cells(&mut app, 60, 12);
         let green = where_cells(&buffer, |cell| cell.fg == Color::Green);
-        assert_eq!(green.len(), 20);
+        assert_eq!(green.len(), 16);
         // Overdue finds nothing: the deadline has not passed.
         keys(&mut app, "a-f o");
         assert_eq!(app.message, "Nothing is overdue");
@@ -3667,9 +3667,9 @@ mod tests {
         let (mut app, _scratch) = app("tag-cyan");
         keys(
             &mut app,
-            "down end space @ b h space @ b h x space @ 2 0 2 6 1 2 0 9 space @ ! up",
+            "down end space @ b h space @ b h x space @ 2 6 1 2 0 9 space @ ! up",
         );
-        assert_eq!(app.ed.headlines()[1].text, b"B mid @bh @bhx @20261209 @!");
+        assert_eq!(app.ed.headlines()[1].text, b"B mid @bh @bhx @261209 @!");
         // The cyan cells of the headline's text: `@bh`, the date and `@!`.
         let tags = |app: &mut App| -> Vec<u16> {
             let (buffer, _) = cells(app, 60, 12);
@@ -3677,7 +3677,7 @@ mod tests {
             let in_text = cyan.iter().filter(|&&(x, y)| y == 2 && x >= 5);
             in_text.map(|&(x, _)| x).collect()
         };
-        let known: Vec<u16> = (11..14).chain(20..29).chain(30..32).collect();
+        let known: Vec<u16> = (11..14).chain(20..27).chain(28..30).collect();
         app.look = Look::new(Some(DARK));
         assert_eq!(tags(&mut app), known);
         // On the bar too, which is a band of color there.
@@ -3767,7 +3767,8 @@ mod tests {
         app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
         app.look = Look::new(Some(DARK));
         let today = day_after(0);
-        // "B mid" is for today, and "F open leaf" was for a day long ago.
+        // "B mid" is for today, and "F open leaf" was for a day long ago,
+        // typed with its whole year, which is a tag too.
         keys(&mut app, "down end space @ t o d a y space");
         keys(&mut app, "c-pgdn end space @ 2 0 2 0 0 1 0 1 c-pgup");
         keys(&mut app, "a-f t");
@@ -3795,21 +3796,21 @@ mod tests {
             })
         };
         let cols = |from: u16, to: u16, y: u16| (from..to).map(|x| (x, y)).collect::<Vec<_>>();
-        assert_eq!(colored(&mut app, Color::Green), cols(9, 18, 1));
+        assert_eq!(colored(&mut app, Color::Green), cols(9, 16, 1));
         assert!(colored(&mut app, Color::Red).is_empty());
         assert!(colored(&mut app, Color::Cyan).is_empty());
         // Marked done, the headline stays until the filter runs again, and
         // its done tag is red at once.
         keys(&mut app, "a-x");
-        assert_eq!(colored(&mut app, Color::Green), cols(9, 18, 1));
-        assert_eq!(colored(&mut app, Color::Red), cols(19, 29, 1));
+        assert_eq!(colored(&mut app, Color::Green), cols(9, 16, 1));
+        assert_eq!(colored(&mut app, Color::Red), cols(17, 25, 1));
         keys(&mut app, "a-r");
         assert_eq!(app.message, "Nothing for Today");
         assert!(app.ed.hoisted().is_none());
         // Outside a view both are tags that otled knows.
         assert_eq!(
             colored(&mut app, Color::Cyan),
-            [cols(11, 20, 2), cols(21, 31, 2), cols(15, 24, 7)].concat()
+            [cols(11, 18, 2), cols(19, 27, 2), cols(15, 24, 7)].concat()
         );
         // Done this week asks the done tag alone: the date is plain.
         keys(&mut app, "a-f d");
@@ -3819,7 +3820,7 @@ mod tests {
             "{}",
             rows[0]
         );
-        assert_eq!(colored(&mut app, Color::Green), cols(19, 29, 1));
+        assert_eq!(colored(&mut app, Color::Green), cols(17, 25, 1));
         assert!(colored(&mut app, Color::Red).is_empty());
         assert!(colored(&mut app, Color::Cyan).is_empty());
         // In a window without room for it, what the part is under gives way.
