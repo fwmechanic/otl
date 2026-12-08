@@ -791,6 +791,18 @@ words themselves, so SKPlus reads and writes such a file as any other.
   `@<<20261209` are text. In a note nothing is a tag.
 - A tag is drawn in cyan, as the marks are, so that a typo shows by staying
   plain. A WikiWord inside a tag (`@BH`) is the tag's.
+- While the cursor is on a tag, on any of its characters, the status line says
+  what the tag is worth at that moment: the day that its digits are, by name,
+  and how far off that is. "Wed Dec 9: in 2d"; "deadline Fri Dec 11: 4d away";
+  "starts Mon Dec 28: in 3w"; "Mon Nov 30: 1w overdue", and "1w ago" on a
+  headline that is done; "done Fri Dec 4: 3d ago"; "business hours, Eastern:
+  open, 2h 50min left" or "closed, opens in 15h"; "winter: now, 2mo 3w left"
+  or "spring: in 2mo 3w". A day of another year has the year ("Mon Mar 1
+  2027"). The time is in the two largest of years, months, weeks and days that
+  it has (`y`, `mo`, `w`, `d`: "1y 2mo", "2mo 3w", "2w 3d", "5d"), by the
+  calendar, and a tag with a time of day that is less than a day off has hours
+  and minutes ("2h 50min"). What otled has to say of a key comes first, until
+  the next key, and a note's window and a list say nothing of a tag.
 - A word typed behind `@` becomes the date it stands for: `@today`,
   `@tomorrow`, a day of the week (`@wed`, `@wednesday`: its next occurrence,
   and today if today is that day), a month and day (`@12/9`: in the year that

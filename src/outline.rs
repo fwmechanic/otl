@@ -2146,6 +2146,22 @@ impl Editor {
         Some(tag::typed_tag(typed, clock.today())?.into_bytes())
     }
 
+    /// What there is to say, at this moment, of the time tag that the cursor
+    /// is on in its headline's text (`tag::describe`): for the status line.
+    /// Nothing while a note's window is open, and nothing without a clock.
+    pub fn tag_at_cursor(&self) -> Option<String> {
+        let clock = self.clock?;
+        if self.note.is_some() || self.lines.is_empty() {
+            return None;
+        }
+        let tags = tag::tags(self.text());
+        let done = tags
+            .iter()
+            .any(|tag| matches!(tag.kind, tag::Kind::Done(_)));
+        let on = tags.iter().find(|tag| tag.at.contains(&self.pos()))?;
+        Some(tag::describe(on.kind, done, clock))
+    }
+
     /// `a-x`: mark the cursor's headline done, with the tag `@!` and today's
     /// date at the end of its text (`@!261209`), or, if it has a done tag,
     /// take that away. A headline without room for the tag gets none.
@@ -7657,6 +7673,54 @@ mod tests {
         keys(&mut ed, "a-]");
         assert_eq!(ed.filter(Filter::Overdue), Outcome::Done);
         assert_eq!(shown_tags(&ed), [vec![Holds]]);
+    }
+
+    /// What there is to say of the tag that the cursor is on, for the status
+    /// line: of a tag in the headline's text, on any of its characters.
+    #[test]
+    fn the_tag_at_the_cursor_has_something_to_say() {
+        let said = |ed: &Editor| ed.tag_at_cursor();
+        let mut ed = typed_on_monday("pay @<261211 now @bh");
+        // Behind the text, and on a character that is no tag's.
+        assert_eq!(said(&ed), None);
+        keys(&mut ed, "home");
+        assert_eq!(said(&ed), None);
+        // On each character of the tag, the `@` and the last digit too.
+        let deadline = Some("deadline Fri Dec 11: 4d away".to_string());
+        for pos in 0..ed.text().len() {
+            ed.set_pos(pos);
+            let on = (4..12).contains(&pos);
+            let hours = (17..20).contains(&pos);
+            let is = said(&ed);
+            assert_eq!(is == deadline, on, "{pos}");
+            assert_eq!(is.is_some(), on || hours, "{pos}");
+        }
+        // By the clock that the program gave last.
+        ed.set_pos(4);
+        ed.set_clock(Clock {
+            utc: monday_noon().utc + 4 * 86_400,
+            ahead: 0,
+        });
+        let late = "deadline Fri Dec 11: overdue since today";
+        assert_eq!(said(&ed).as_deref(), Some(late));
+        // A done headline's deadline is not overdue.
+        keys(&mut ed, "a-x");
+        assert_eq!(text_of(&ed, 0), "pay @<261211 now @bh @!261211");
+        assert_eq!(said(&ed).as_deref(), Some("deadline Fri Dec 11: today"));
+        keys(&mut ed, "end left");
+        assert_eq!(said(&ed).as_deref(), Some("done Fri Dec 11: today"));
+        // Nothing while a note's window is open, and nothing without a clock.
+        ed.set_pos(4);
+        keys(&mut ed, "f9");
+        type_text(&mut ed, "@261211");
+        keys(&mut ed, "left");
+        assert_eq!(said(&ed), None);
+        keys(&mut ed, "esc");
+        assert!(said(&ed).is_some());
+        let mut ed = Editor::new();
+        type_text(&mut ed, "@261211");
+        keys(&mut ed, "left");
+        assert_eq!(said(&ed), None);
     }
 
     /// A filter hoists the headlines that it finds, each with all that is

@@ -157,6 +157,17 @@ impl Zone {
     pub fn shows(self, clock: Clock) -> (Day, u32) {
         clock.shows(self.ahead(clock))
     }
+
+    /// The zone's name, which this machine's own has none of.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Zone::Here => None,
+            Zone::Pacific => Some("Pacific"),
+            Zone::Mountain => Some("Mountain"),
+            Zone::Central => Some("Central"),
+            Zone::Eastern => Some("Eastern"),
+        }
+    }
 }
 
 /// A season, by its months.
@@ -177,6 +188,25 @@ impl Season {
             6..=8 => Season::Summer,
             9..=11 => Season::Fall,
             _ => Season::Winter,
+        }
+    }
+
+    /// The first of its three months.
+    pub fn first_month(self) -> u32 {
+        match self {
+            Season::Spring => 3,
+            Season::Summer => 6,
+            Season::Fall => 9,
+            Season::Winter => 12,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Season::Spring => "spring",
+            Season::Summer => "summer",
+            Season::Fall => "fall",
+            Season::Winter => "winter",
         }
     }
 }
@@ -553,6 +583,226 @@ impl Filter {
     }
 }
 
+/// A day as the status line names it: "Wed Dec 9", and with its year if that
+/// is not this year, "Mon Mar 1 2027".
+fn named(day: Day, today: Day) -> String {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let name = format!(
+        "{} {} {}",
+        DAYS[day.weekday() as usize],
+        MONTHS[day.month as usize - 1],
+        day.day
+    );
+    match day.year == today.year {
+        true => name,
+        false => format!("{name} {}", day.year),
+    }
+}
+
+/// Two numbers with their units and a space between them, without the second
+/// if it is nothing: "2w 3d", "3w".
+fn two(first: i64, unit: &str, second: i64, small: &str) -> String {
+    match second {
+        0 => format!("{first}{unit}"),
+        _ => format!("{first}{unit} {second}{small}"),
+    }
+}
+
+/// How long it is from a day to a later one, in the two largest of years,
+/// months, weeks and days that it has: "1y 2mo", "2mo 3w", "2w 3d", "5d". A month
+/// is the calendar's: from the 7th to the 7th.
+fn span(from: Day, to: Day) -> String {
+    let mut months = (to.year - from.year) * 12 + to.month as i32 - from.month as i32;
+    if to.day < from.day {
+        months -= 1;
+    }
+    // The day so many months after the first, or its month's last day if the
+    // month has no such day.
+    let month = from.year * 12 + from.month as i32 - 1 + months;
+    let (year, month) = (month.div_euclid(12), month.rem_euclid(12) as u32 + 1);
+    let whole = (1..=from.day)
+        .rev()
+        .find_map(|day| Day::new(year, month, day));
+    let days = to.count() - whole.unwrap_or(from).count();
+    let (years, months) = (i64::from(months / 12), i64::from(months % 12));
+    let (weeks, rest) = (days / 7, days % 7);
+    if years > 0 {
+        two(years, "y", months, "mo")
+    } else if months > 0 {
+        two(months, "mo", weeks, "w")
+    } else if weeks > 0 {
+        two(weeks, "w", rest, "d")
+    } else {
+        format!("{rest}d")
+    }
+}
+
+/// How long so many minutes are, for a time of less than some days: "2d 15h",
+/// "2h 50min", "45min". (A month is `mo`, and neither is a bare `m`.)
+fn short(minutes: i64) -> String {
+    let minutes = minutes.max(1);
+    if minutes >= 1440 {
+        two(minutes / 1440, "d", minutes % 1440 / 60, "h")
+    } else if minutes >= 60 {
+        two(minutes / 60, "h", minutes % 60, "min")
+    } else {
+        format!("{minutes}min")
+    }
+}
+
+/// What there is to say of a tag at this moment, for the status line while
+/// the cursor is on it: the day that its digits are, by name, and how far
+/// off that is ("deadline Fri Dec 11: 4d away", "starts Mon Dec 28: in 3w",
+/// "Mon Nov 30: 1w overdue"); whether business hours are open, and for how
+/// long, or when they open; how long a season still has, or when it begins.
+/// `done` says that the tag's headline is done: a day that has passed is
+/// then so long ago, and not overdue.
+pub fn describe(kind: Kind, done: bool, clock: Clock) -> String {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let today = clock.today();
+    let name = |day: Day, minute: Option<u32>| match minute {
+        Some(minute) => format!("{} {}:{:02}", named(day, today), minute / 60, minute % 60),
+        None => named(day, today),
+    };
+    // The seconds from now to the moment that a day and a time of day name.
+    let until = |day: Day, minute: u32| {
+        day.count() * DAY_SECONDS - clock.ahead + 60 * i64::from(minute) - clock.utc
+    };
+    // How far off a moment is that is ahead, and one that has passed: by the
+    // calendar, or by the clock if it is less than a day.
+    let ahead = |day: Day, seconds: i64| match seconds >= DAY_SECONDS {
+        true => span(today, day),
+        false => short(seconds / 60),
+    };
+    let past = |day: Day, seconds: i64| match seconds >= DAY_SECONDS && day < today {
+        true => span(day, today),
+        false => short(seconds / 60),
+    };
+    let late = |long: String| match done {
+        true => format!("{long} ago"),
+        false => format!("{long} overdue"),
+    };
+    match kind {
+        Kind::Date(day, minute) => {
+            let seconds = until(day, minute.unwrap_or(0));
+            let name = name(day, minute);
+            match day.cmp(&today) {
+                Less => format!("{name}: {}", late(span(day, today))),
+                Equal if minute.is_none() => format!("{name}: today"),
+                _ if seconds <= 0 => format!("{name}: now"),
+                Greater if minute.is_none() => format!("{name}: in {}", span(today, day)),
+                _ => format!("{name}: in {}", ahead(day, seconds)),
+            }
+        }
+        Kind::Before(day, None) => {
+            let name = name(day, None);
+            match day.cmp(&today) {
+                Greater => format!("deadline {name}: {} away", span(today, day)),
+                Equal if done => format!("deadline {name}: today"),
+                Equal => format!("deadline {name}: overdue since today"),
+                Less => format!("deadline {name}: {}", late(span(day, today))),
+            }
+        }
+        Kind::Before(day, Some(minute)) => {
+            let seconds = until(day, minute);
+            let name = name(day, Some(minute));
+            if seconds > 0 {
+                format!("deadline {name}: {} away", ahead(day, seconds))
+            } else if seconds > -60 {
+                match done {
+                    true => format!("deadline {name}: now"),
+                    false => format!("deadline {name}: overdue now"),
+                }
+            } else {
+                format!("deadline {name}: {}", late(past(day, -seconds)))
+            }
+        }
+        Kind::From(day, None) => {
+            let name = name(day, None);
+            match day.cmp(&today) {
+                Greater => format!("starts {name}: in {}", span(today, day)),
+                Equal => format!("starts {name}: today"),
+                Less => format!("started {name}: {} ago", span(day, today)),
+            }
+        }
+        Kind::From(day, Some(minute)) => {
+            let seconds = until(day, minute);
+            let name = name(day, Some(minute));
+            if seconds > 0 {
+                format!("starts {name}: in {}", ahead(day, seconds))
+            } else if seconds > -60 {
+                format!("starts {name}: now")
+            } else {
+                format!("started {name}: {} ago", past(day, -seconds))
+            }
+        }
+        Kind::Done(None) => "done".to_string(),
+        Kind::Done(Some(day)) => {
+            let name = name(day, None);
+            match day.cmp(&today) {
+                Greater => format!("done {name}: in {}", span(today, day)),
+                Equal => format!("done {name}: today"),
+                Less => format!("done {name}: {} ago", span(day, today)),
+            }
+        }
+        Kind::Hours(zone) => {
+            let what = match zone.name() {
+                Some(name) => format!("business hours, {name}"),
+                None => "business hours".to_string(),
+            };
+            let (day, minute) = zone.shows(clock);
+            let working = |day: Day| day.weekday() < 5;
+            if working(day) && (9 * 60..17 * 60).contains(&minute) {
+                let left = short(i64::from(17 * 60 - minute));
+                return format!("{what}: open, {left} left");
+            }
+            // The zone's next working day that has its 9:00 ahead.
+            let later = i64::from(!(working(day) && minute < 9 * 60));
+            let opens = (day.count() + later..)
+                .find(|&count| working(Day::from_count(count)))
+                .unwrap_or(day.count());
+            // As far ahead as the zone is on that day (see `judges`).
+            let zone_ahead = zone.ahead(Clock {
+                utc: opens * DAY_SECONDS + 18 * 3600,
+                ..clock
+            });
+            let seconds = opens * DAY_SECONDS - zone_ahead + 9 * 3600 - clock.utc;
+            format!("{what}: closed, opens in {}", short(seconds / 60))
+        }
+        Kind::Season(season) => {
+            let what = season.name();
+            // The first day of the season, this year's and the next's, and
+            // the first day after it.
+            let (first, months) = (season.first_month(), 3);
+            let begins = |year: i32| Day {
+                year,
+                month: first,
+                day: 1,
+            };
+            if Season::of(today.month) == season {
+                let end = first + months;
+                // Winter begins in December and ends in the year after.
+                let year = today.year + i32::from(today.month >= first && end > 12);
+                let after = Day {
+                    year,
+                    month: (end - 1) % 12 + 1,
+                    day: 1,
+                };
+                format!("{what}: now, {} left", span(today, after))
+            } else {
+                let next = [begins(today.year), begins(today.year + 1)]
+                    .into_iter()
+                    .find(|day| *day > today)
+                    .unwrap_or(today);
+                format!("{what}: in {}", span(today, next))
+            }
+        }
+    }
+}
+
 /// The day that a word typed behind `@` stands for on `today`, if it is one
 /// of the words that become a date: `today`, `tomorrow`, a day of the week
 /// (`wed`, `wednesday`), and a month and day (`12/9`), with a year or without
@@ -919,6 +1169,138 @@ mod tests {
             let tag = dated(written);
             assert_eq!(kind(&tag.as_bytes()[1..]), Some(Kind::Date(written, None)));
         }
+    }
+
+    /// What the status line says of a tag while the cursor is on it: the day
+    /// by name and how far off it is, in the two largest of years, months,
+    /// weeks and days, or in hours and minutes within a day.
+    #[test]
+    fn what_there_is_to_say_of_a_tag() {
+        // Monday, December 7, 2026, ten past noon, on a machine seven hours
+        // behind the world's time.
+        let at = |hour, minute| local(day(2026, 12, 7), hour, minute, -7);
+        let noon = at(12, 10);
+        let said_at =
+            |word: &str, clock: Clock| describe(kind(word[1..].as_bytes()).unwrap(), false, clock);
+        let said = |word: &str| said_at(word, noon);
+        let done = |word: &str| describe(kind(word[1..].as_bytes()).unwrap(), true, noon);
+        // A day.
+        assert_eq!(said("@261209"), "Wed Dec 9: in 2d");
+        assert_eq!(said("@20261209"), "Wed Dec 9: in 2d");
+        assert_eq!(said("@261207"), "Mon Dec 7: today");
+        assert_eq!(said("@261221"), "Mon Dec 21: in 2w");
+        assert_eq!(said("@261224"), "Thu Dec 24: in 2w 3d");
+        assert_eq!(said("@270301"), "Mon Mar 1 2027: in 2mo 3w");
+        assert_eq!(said("@271207"), "Tue Dec 7 2027: in 1y");
+        assert_eq!(said("@280229"), "Tue Feb 29 2028: in 1y 2mo");
+        assert_eq!(said("@261202"), "Wed Dec 2: 5d overdue");
+        assert_eq!(said("@261130"), "Mon Nov 30: 1w overdue");
+        assert_eq!(done("@261130"), "Mon Nov 30: 1w ago");
+        assert_eq!(said("@251130"), "Sun Nov 30 2025: 1y overdue");
+        // With a time of day: by the clock within a day.
+        assert_eq!(said("@261207_1500"), "Mon Dec 7 15:00: in 2h 50min");
+        assert_eq!(said("@261207_1300"), "Mon Dec 7 13:00: in 50min");
+        assert_eq!(said("@261207_0905"), "Mon Dec 7 9:05: now");
+        assert_eq!(said("@261208_0900"), "Tue Dec 8 9:00: in 20h 50min");
+        assert_eq!(said("@261208_1500"), "Tue Dec 8 15:00: in 1d");
+        assert_eq!(said("@261206_1500"), "Sun Dec 6 15:00: 1d overdue");
+        // A deadline.
+        assert_eq!(said("@<261211"), "deadline Fri Dec 11: 4d away");
+        assert_eq!(said("@<261224"), "deadline Thu Dec 24: 2w 3d away");
+        assert_eq!(said("@<261207"), "deadline Mon Dec 7: overdue since today");
+        assert_eq!(done("@<261207"), "deadline Mon Dec 7: today");
+        assert_eq!(said("@<261202"), "deadline Wed Dec 2: 5d overdue");
+        assert_eq!(done("@<261202"), "deadline Wed Dec 2: 5d ago");
+        assert_eq!(
+            said("@<261207_1500"),
+            "deadline Mon Dec 7 15:00: 2h 50min away"
+        );
+        assert_eq!(
+            said_at("@<261207_1500", at(15, 0)),
+            "deadline Mon Dec 7 15:00: overdue now"
+        );
+        assert_eq!(
+            said_at("@<261207_1500", at(17, 10)),
+            "deadline Mon Dec 7 15:00: 2h 10min overdue"
+        );
+        assert_eq!(
+            said("@<261206_1500"),
+            "deadline Sun Dec 6 15:00: 21h 10min overdue"
+        );
+        assert_eq!(
+            said("@<261205_1500"),
+            "deadline Sat Dec 5 15:00: 2d overdue"
+        );
+        assert_eq!(done("@<261205_1500"), "deadline Sat Dec 5 15:00: 2d ago");
+        // Not before a day.
+        assert_eq!(said("@>261228"), "starts Mon Dec 28: in 3w");
+        assert_eq!(said("@>270103"), "starts Sun Jan 3 2027: in 3w 6d");
+        assert_eq!(said("@>261207"), "starts Mon Dec 7: today");
+        assert_eq!(said("@>261201"), "started Tue Dec 1: 6d ago");
+        assert_eq!(said("@>261207_1500"), "starts Mon Dec 7 15:00: in 2h 50min");
+        assert_eq!(
+            said_at("@>261207_1500", at(15, 0)),
+            "starts Mon Dec 7 15:00: now"
+        );
+        assert_eq!(
+            said_at("@>261207_1500", at(17, 10)),
+            "started Mon Dec 7 15:00: 2h 10min ago"
+        );
+        // Done.
+        assert_eq!(said("@!"), "done");
+        assert_eq!(said("@!261207"), "done Mon Dec 7: today");
+        assert_eq!(said("@!261204"), "done Fri Dec 4: 3d ago");
+        assert_eq!(said("@!261210"), "done Thu Dec 10: in 3d");
+        // Business hours: this machine's are the Mountain zone's here.
+        assert_eq!(said("@bh"), "business hours: open, 4h 50min left");
+        assert_eq!(
+            said("@bhm"),
+            "business hours, Mountain: open, 4h 50min left"
+        );
+        assert_eq!(said("@bhe"), "business hours, Eastern: open, 2h 50min left");
+        assert_eq!(said("@bhw"), "business hours, Pacific: open, 5h 50min left");
+        assert_eq!(
+            said_at("@bh", at(8, 0)),
+            "business hours: closed, opens in 1h"
+        );
+        assert_eq!(
+            said_at("@bh", at(18, 0)),
+            "business hours: closed, opens in 15h"
+        );
+        assert_eq!(
+            said_at("@bhe", at(18, 0)),
+            "business hours, Eastern: closed, opens in 13h"
+        );
+        // From Friday evening to Monday morning, and on a Saturday.
+        let friday = local(day(2026, 12, 11), 18, 0, -7);
+        assert_eq!(
+            said_at("@bh", friday),
+            "business hours: closed, opens in 2d 15h"
+        );
+        let saturday = local(day(2026, 12, 12), 10, 0, -7);
+        assert_eq!(
+            said_at("@bhc", saturday),
+            "business hours, Central: closed, opens in 1d 22h"
+        );
+        // A season: how long it still has, or when it begins.
+        assert_eq!(said("@winter"), "winter: now, 2mo 3w left");
+        assert_eq!(said("@spring"), "spring: in 2mo 3w");
+        assert_eq!(said("@summer"), "summer: in 5mo 3w");
+        assert_eq!(said("@fall"), "fall: in 8mo 3w");
+        let january = local(day(2027, 1, 15), 12, 0, -7);
+        assert_eq!(said_at("@winter", january), "winter: now, 1mo 2w left");
+        let june = local(day(2027, 6, 1), 12, 0, -7);
+        assert_eq!(said_at("@summer", june), "summer: now, 3mo left");
+        assert_eq!(said_at("@spring", june), "spring: in 9mo");
+        // The time between two days, in its two largest units.
+        let between = |from: Day, to: Day| span(from, to);
+        assert_eq!(between(day(2026, 12, 7), day(2026, 12, 13)), "6d");
+        assert_eq!(between(day(2026, 12, 7), day(2026, 12, 14)), "1w");
+        assert_eq!(between(day(2026, 12, 7), day(2027, 1, 7)), "1mo");
+        assert_eq!(between(day(2027, 1, 31), day(2027, 3, 1)), "1mo");
+        assert_eq!(between(day(2027, 1, 31), day(2027, 2, 28)), "4w");
+        assert_eq!(between(day(2026, 12, 7), day(2028, 3, 20)), "1y 3mo");
+        assert_eq!(between(day(2024, 2, 29), day(2026, 12, 7)), "2y 9mo");
     }
 
     /// Days are counted from 1970, and a day that the calendar does not have

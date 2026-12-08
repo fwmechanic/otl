@@ -1812,6 +1812,11 @@ impl App {
             (None, None, None, None) if self.filters.is_some() && self.message.is_empty() => {
                 (FILTER_KEYS.to_string(), false)
             }
+            // With nothing else to say, what the time tag at the cursor is
+            // worth at this moment.
+            (None, None, None, None) if self.message.is_empty() && !listed => {
+                (self.ed.tag_at_cursor().unwrap_or_default(), false)
+            }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
         let mut parts: Vec<(Part, String)> = [(Part::State, state), (Part::Said, said)]
@@ -3611,6 +3616,65 @@ mod tests {
         keys(&mut app, "a-x");
         assert_eq!(app.ed.headlines()[1].text, b"B mid");
         assert_eq!(app.message, "");
+    }
+
+    /// The day, as the status line names it, that this machine's clock shows
+    /// so many seconds after the moment of these tests.
+    fn day_named(seconds: u64) -> String {
+        let date = Command::new("date")
+            .env("LC_ALL", "C")
+            .arg(format!("--date=@{}", 1_784_517_945 + seconds))
+            .arg("+%a %b %-d")
+            .output()
+            .unwrap();
+        String::from_utf8(date.stdout).unwrap().trim().to_string()
+    }
+
+    /// While the cursor is on a time tag, the status line says what the tag
+    /// is worth at that moment, unless it has something else to say.
+    #[test]
+    fn the_status_line_says_what_the_tag_at_the_cursor_is_worth() {
+        let (mut app, _scratch) = app("tag-said");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        let status = |app: &mut App| draw(app, 70, 6).rows[0].clone();
+        keys(&mut app, "end space @ < t o m o r r o w space");
+        // Behind the tag there is nothing to say.
+        assert!(status(&mut app).starts_with("═ T.OTL ═ ● ═══"));
+        keys(&mut app, "left left");
+        let said = format!("deadline {}: 1d away", day_named(86_400));
+        let whole = format!("═ T.OTL ═ ● ═ {said} ═══");
+        assert!(status(&mut app).starts_with(&whole), "{}", status(&mut app));
+        assert_eq!(app.message, "");
+        // It is said as long as the cursor is on the tag, at its `@` too.
+        keys(&mut app, "left left left left left left left");
+        assert!(status(&mut app).contains(&said));
+        keys(&mut app, "left");
+        assert!(!status(&mut app).contains("deadline"));
+        keys(&mut app, "right");
+        assert!(status(&mut app).contains(&said));
+        // What otled has to say comes first, until the next key.
+        keys(&mut app, "a-r");
+        let row = status(&mut app);
+        assert!(
+            row.contains("No filter has run yet") && !row.contains("deadline"),
+            "{row}"
+        );
+        keys(&mut app, "right");
+        assert!(status(&mut app).contains(&said));
+        // A list in the outline's place has the line to itself.
+        keys(&mut app, "a-f");
+        assert!(!status(&mut app).contains("deadline"));
+        keys(&mut app, "esc");
+        assert!(status(&mut app).contains(&said));
+        // In a window too narrow for both, the file's name gives way.
+        let narrow = draw(&mut app, 38, 6).rows[0].clone();
+        assert!(narrow.starts_with(&format!("═ ● ═ {said} ═")), "{narrow}");
+        // The day's own tag, and one that is done.
+        keys(&mut app, "down end space @ t o d a y space left left");
+        let today = day_named(0);
+        assert!(status(&mut app).contains(&format!("═ {today}: today ═")));
+        keys(&mut app, "a-x end left");
+        assert!(status(&mut app).contains(&format!("═ done {today}: today ═")));
     }
 
     /// A deadline and a date that says "not before": the word typed behind
