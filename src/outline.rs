@@ -573,12 +573,20 @@ pub struct Row {
     /// The row's characters, from the window's first column, without trailing spaces.
     pub text: String,
     /// The cursor's headline. SKPlus draws a bar across this row, from the column
-    /// before its text (`bar_from`) to the window's edge.
+    /// before its text, where the marks are, to the window's edge. otled's
+    /// bar starts at the text.
     pub current: bool,
-    pub bar_from: usize,
+    /// The column where the headline's text starts in the window; the first
+    /// column, if the window has moved sideways beyond that.
+    pub text_from: usize,
     /// The columns of the row's marks for a closed headline and for a note, where
     /// the window shows them.
     pub marks: Vec<usize>,
+    /// The column of the cursor's mark (`MARK_CURRENT`), where the window
+    /// shows it: SKPlus draws one on the cursor's headline unless that has a
+    /// note, whose mark is in the same column. otled draws none: the bar
+    /// alone says where the cursor is.
+    pub cursor_mark: Option<usize>,
     /// The headline is in the marked block, and the block shows. SKPlus draws
     /// such a row as a bar of another color, but for the cursor's own row.
     pub in_block: bool,
@@ -1922,6 +1930,7 @@ impl Editor {
         // Two columns before the text: the mark of a closed headline with something
         // under it. One column before: the mark of a note, or else of the cursor.
         let mut marks = Vec::new();
+        let mut cursor_mark = None;
         if !h.open && self.has_children(i) {
             cells[start - 2] = MARK_CLOSED;
             marks.push(start - 2);
@@ -1931,6 +1940,7 @@ impl Editor {
             marks.push(start - 1);
         } else if i == self.cur {
             cells[start - 1] = MARK_CURRENT;
+            cursor_mark = Some(start - 1);
         }
         cells.extend(h.text.iter().map(|&b| screen_char(b)));
         let text: String = cells.into_iter().skip(self.left).take(self.cols).collect();
@@ -1986,8 +1996,9 @@ impl Editor {
         Row {
             text: text.trim_end().to_string(),
             current: i == self.cur,
-            bar_from: (start - 1).saturating_sub(self.left),
+            text_from: start.saturating_sub(self.left),
             marks: marks.into_iter().filter_map(shown).collect(),
+            cursor_mark: cursor_mark.and_then(shown),
             in_block: h.marked && self.block_shown,
             link: h
                 .note

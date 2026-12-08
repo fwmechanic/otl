@@ -441,8 +441,9 @@ struct Look {
     bar_in_block: Style,
     /// The marks before a headline: of a note, and of a closed headline.
     mark: Style,
-    /// A mark on the bar or on the block's band keeps its color.
-    mark_on_band: bool,
+    /// A time tag on the bar or on the block's band keeps its color. (The
+    /// marks are before the text, where neither is.)
+    tag_on_band: bool,
     /// The dot for a changed outline: amber, on the terminal's background. A
     /// terminal that has not told its colors gets the dot in its yellow.
     changed: Style,
@@ -488,7 +489,7 @@ impl Look {
     /// band taken toward the text's color, so that the cursor's row shows in
     /// the block too, and shows that it is of the block. For a terminal
     /// that has not told its colors the bar is reverse video, which reads in any
-    /// colors, and a mark on it has no color of its own; the block is reverse
+    /// colors, and a time tag on it has no color of its own; the block is reverse
     /// video too, dim where the terminal dims it, and the rules are dim. The
     /// text a *Search Replace* asks about is on the bar and has to stand out
     /// from it: reverse video on the soft band, and where the bar is reverse
@@ -531,7 +532,7 @@ impl Look {
             block,
             bar_in_block,
             mark,
-            mark_on_band: colors.is_some(),
+            tag_on_band: colors.is_some(),
             changed: Style::new().fg(amber),
             refusal: Style::new().fg(Color::Red),
             rule,
@@ -1610,8 +1611,9 @@ impl App {
             self.ed.window()
         };
         for row in outline {
-            // The bar, and the band of the marked block, run on from the text to
-            // the window's edge.
+            // The bar, and the band of the marked block, run from where the
+            // text starts to the window's edge: the marks before the text
+            // are not on them.
             let band = match (row.current, row.in_block) {
                 (true, true) => Some(look.bar_in_block),
                 (true, false) => Some(look.bar),
@@ -1621,12 +1623,11 @@ impl App {
             let cells: Vec<char> = row.text.chars().collect();
             let end = if band.is_some() { width } else { cells.len() };
             lines.push(line_of((0..end).map(|col| {
-                let band = band.filter(|_| col >= row.bar_from);
+                let band = band.filter(|_| col >= row.text_from);
                 let mark = row.marks.contains(&col);
                 let asked = row.asked.as_ref().is_some_and(|asked| asked.contains(&col));
                 let style = match (band, mark) {
                     _ if asked => look.asked,
-                    (Some(band), true) if look.mark_on_band => band.patch(look.mark),
                     (Some(band), _) => band,
                     (None, true) => look.mark,
                     (None, false) => Style::new(),
@@ -1642,13 +1643,12 @@ impl App {
                     (false, false) => style,
                 };
                 // A time tag has its own color, but not on a bar that is
-                // reverse video, where the marks have none either. In a
-                // filter's view it is green if it holds under the filter and
-                // red if it does not, on any bar.
+                // reverse video. In a filter's view it is green if it holds
+                // under the filter and red if it does not, on any bar.
                 let tagged = row.tags.iter().find(|(cols, _)| cols.contains(&col));
                 let style = match tagged.map(|(_, show)| show) {
                     Some(_) if asked => style,
-                    Some(tag::Show::Known) if band.is_none() || look.mark_on_band => {
+                    Some(tag::Show::Known) if band.is_none() || look.tag_on_band => {
                         style.patch(look.tag)
                     }
                     Some(tag::Show::Holds) => style.patch(look.holds),
@@ -1665,6 +1665,9 @@ impl App {
                 match cells.get(col).copied().unwrap_or(' ') {
                     MARK_CLOSED if mark => (CLOSED_AS_DRAWN, style),
                     MARK_NOTE if mark && row.link => (LINK_AS_DRAWN, style),
+                    // SKPlus's mark of the cursor's headline is not drawn:
+                    // the bar says which headline that is.
+                    _ if row.cursor_mark == Some(col) => (' ', style),
                     cell => (cell, style),
                 }
             })));
@@ -2045,7 +2048,7 @@ mod tests {
         let (mut app, _scratch) = app("band");
         keys(&mut app, "down kp-");
         let reversed = draw(&mut app, 40, 9).bar;
-        assert_eq!(reversed.len(), 36);
+        assert_eq!(reversed.len(), 35);
         for (colors, band) in [
             (DARK, Color::Rgb(0x27, 0x27, 0x27)),
             (LIGHT, Color::Rgb(0xdc, 0xdb, 0xce)),
@@ -2088,14 +2091,15 @@ mod tests {
             draw(&mut app, 40, 9).rows[2..5],
             ["     B mid", "      ≡C deep", "         D deepest"]
         );
-        let block = [cols(4, 2), cols(8, 4)].concat();
+        // Each band starts where its headline's text does.
+        let block = [cols(5, 2), cols(9, 4)].concat();
         assert_eq!(where_cells(&buffer, |cell| cell.bg == band), block);
         assert_eq!(
             where_cells(&buffer, |cell| cell.bg == bar_in_block),
-            cols(6, 3)
+            cols(7, 3)
         );
         assert!(where_cells(&buffer, |cell| cell.bg == bar).is_empty());
-        // The note's mark keeps its color on the band.
+        // The note's mark is before the text, and not on the band.
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             [(6, 3)]
@@ -2104,16 +2108,16 @@ mod tests {
         // With the cursor outside the block, its bar is as ever.
         keys(&mut app, "c-pgup");
         let (buffer, _) = cells(&mut app, 40, 9);
-        assert_eq!(where_cells(&buffer, |cell| cell.bg == bar), cols(2, 1));
+        assert_eq!(where_cells(&buffer, |cell| cell.bg == bar), cols(3, 1));
         assert_eq!(
             where_cells(&buffer, |cell| cell.bg == band),
-            [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
+            [cols(5, 2), cols(7, 3), cols(9, 4)].concat()
         );
         // Block Mark Hide/Display takes the band away, and brings it back.
         keys(&mut app, "c-k h");
         let (buffer, _) = cells(&mut app, 40, 9);
         let banded = |cell: &Cell| cell.bg != Color::Reset;
-        assert_eq!(where_cells(&buffer, banded), cols(2, 1));
+        assert_eq!(where_cells(&buffer, banded), cols(3, 1));
         keys(&mut app, "c-k h down down");
 
         // A terminal that has not told its colors: reverse video for both, the
@@ -2122,7 +2126,7 @@ mod tests {
         let (buffer, _) = cells(&mut app, 40, 9);
         assert_eq!(
             draw(&mut app, 40, 9).bar,
-            [cols(4, 2), cols(6, 3), cols(8, 4)].concat()
+            [cols(5, 2), cols(7, 3), cols(9, 4)].concat()
         );
         let dim = |cell: &Cell| cell.modifier.contains(Modifier::REVERSED | Modifier::DIM);
         assert_eq!(where_cells(&buffer, dim), block);
@@ -2140,7 +2144,7 @@ mod tests {
             rows[..3],
             [
                 "═ T.OTL ═ ● ═ Cannot demote here   ═════════════════════════════",
-                "  ▌A top",
+                "   A top",
                 "   ▶≡B mid",
             ]
         );
@@ -2300,7 +2304,7 @@ mod tests {
         // The key that takes the list away does nothing else; the next one does.
         keys(&mut app, "down");
         let Drawn { rows, .. } = draw(&mut app, 120, 40);
-        assert_eq!(rows[2], "    ▌B mid");
+        assert_eq!(rows[2], "     B mid");
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
         assert!(!rows[0].contains("Keys"));
         keys(&mut app, "down");
@@ -2390,13 +2394,51 @@ mod tests {
         // B mid closed, and code page 437's pointer typed into its text.
         keys(&mut app, "down kp- kp- ►");
         let Drawn { rows, .. } = draw(&mut app, 40, 6);
-        assert_eq!(rows[2], "   ▶▌►B mid");
+        assert_eq!(rows[2], "   ▶ ►B mid");
         // The library's row has SKPlus's character in both places.
         assert_eq!(app.ed.window()[1].text, "   ►▌►B mid");
     }
 
+    /// SKPlus has a half block before the text of the cursor's headline, as
+    /// its mark, and starts the bar there. otled draws none: its bar starts
+    /// at the text, and is all that says where the cursor is.
     #[test]
-    fn a_note_s_mark_keeps_its_color_on_the_band_and_in_the_status_line() {
+    fn the_cursor_s_headline_has_its_bar_and_no_mark_before_the_text() {
+        let (mut app, _scratch) = app("nomark");
+        // On B mid, and code page 437's half block typed into its text.
+        keys(&mut app, "down ▌");
+        let Drawn { rows, bar, .. } = draw(&mut app, 40, 6);
+        assert_eq!(rows[2], "     ▌B mid");
+        assert_eq!(bar, (5..40).map(|x| (x, 2)).collect::<Vec<_>>());
+        // The library's row has SKPlus's mark, and says where it is.
+        let row = &app.ed.window()[1];
+        assert_eq!(row.text, "    ▌▌B mid");
+        assert_eq!(row.cursor_mark, Some(4));
+        // A note's mark is in that column, on the cursor's headline too,
+        // and the bar starts behind it.
+        keys(&mut app, "kp* n esc");
+        let Drawn { rows, bar, .. } = draw(&mut app, 40, 6);
+        assert_eq!(rows[2], "    ≡▌B mid");
+        assert_eq!(bar[0], (5, 2));
+        assert_eq!(app.ed.window()[1].cursor_mark, None);
+    }
+
+    /// A window that a long headline has moved sideways has text in its first
+    /// column, and the bar starts there: a half block there is the text's.
+    #[test]
+    fn a_half_block_in_the_text_is_drawn_where_the_window_has_moved_sideways() {
+        let (mut app, _scratch) = app("nomark-wide");
+        keys(&mut app, &"▌ ".repeat(30));
+        let Drawn { rows, bar, .. } = draw(&mut app, 20, 6);
+        let row = &app.ed.window()[0];
+        assert_eq!(row.cursor_mark, None);
+        assert_eq!(rows[1], "▌".repeat(18) + "A");
+        assert_eq!(rows[1], row.text);
+        assert_eq!(bar, (0..20).map(|x| (x, 1)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_note_s_mark_has_its_color_before_the_bar_and_in_the_status_line() {
         let (mut app, _scratch) = app("mark");
         keys(&mut app, "down f9 x esc");
         app.look = Look::new(Some(DARK));
@@ -2406,11 +2448,17 @@ mod tests {
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             [(4, 2)]
         );
-        assert_eq!(buffer[(4, 2)].bg, Color::Rgb(0x27, 0x27, 0x27));
-        // On a bar in reverse video the mark is the bar's.
+        // The bar starts at the text, behind the mark.
+        assert_eq!(buffer[(4, 2)].bg, Color::Reset);
+        assert_eq!(buffer[(5, 2)].bg, Color::Rgb(0x27, 0x27, 0x27));
+        // So it does where the bar is reverse video.
         app.look = Look::new(None);
         let (buffer, _) = cells(&mut app, 50, 6);
-        assert!(where_cells(&buffer, |cell| cell.fg == Color::Cyan).is_empty());
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.fg == Color::Cyan),
+            [(4, 2)]
+        );
+        assert_eq!(draw(&mut app, 50, 6).bar[0], (5, 2));
         // With the note open, its mark is before the headline's text at the top.
         keys(&mut app, "f9");
         let (buffer, _) = cells(&mut app, 50, 6);
@@ -2448,7 +2496,7 @@ mod tests {
             [
                 "═ T.OTL ════════════════════════════════",
                 "   A top",
-                "    ▌B mid",
+                "     B mid",
                 "     ▶ C deep",
                 "     B2 mid leaf",
                 "   E closed leaf",
@@ -2458,8 +2506,8 @@ mod tests {
             ]
         );
         assert_eq!(cursor, (5, 2));
-        // The bar runs from the mark before the text to the edge of the screen.
-        assert_eq!(bar, (4..40).map(|x| (x, 2)).collect::<Vec<_>>());
+        // The bar runs from where the text starts to the edge of the screen.
+        assert_eq!(bar, (5..40).map(|x| (x, 2)).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2474,7 +2522,7 @@ mod tests {
                 "         D deepest",
                 "     B2 mid leaf",
                 "   E closed leaf",
-                "  ▌F open leaf",
+                "   F open leaf",
                 ""
             ]
         );
@@ -2567,24 +2615,24 @@ mod tests {
         // A new headline below the first, typed into, then put under it.
         keys(&mut app, "end a-enter n e w");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 8);
-        assert_eq!(rows[1..4], ["   A top", "    ▌new", "       B mid"]);
+        assert_eq!(rows[1..4], ["   A top", "     new", "       B mid"]);
         assert_eq!(cursor, (8, 2));
         assert!(rows[0].starts_with("═ T.OTL ═ ● ═══"), "{}", rows[0]);
         // enter in the middle of a text cuts the headline in two; bksp at the
         // start of the lower one joins them again.
         keys(&mut app, "left enter");
         let Drawn { rows, .. } = draw(&mut app, 40, 8);
-        assert_eq!(rows[1..4], ["   A top", "     ne", "    ▌w"]);
+        assert_eq!(rows[1..4], ["   A top", "     ne", "     w"]);
         keys(&mut app, "bksp");
         let Drawn { rows, cursor, .. } = draw(&mut app, 40, 8);
-        assert_eq!(rows[1..4], ["   A top", "    ▌new", "       B mid"]);
+        assert_eq!(rows[1..4], ["   A top", "     new", "       B mid"]);
         assert_eq!(cursor, (7, 2));
         // Without it, B mid is right under A top again. It goes below B2 mid
         // leaf with all that is under it; s-tab then takes B2 mid leaf a level
         // up, and B mid is under it.
         keys(&mut app, "c-y c-down up s-tab");
         let Drawn { rows, .. } = draw(&mut app, 40, 8);
-        assert_eq!(rows[1..4], ["   A top", "  ▌B2 mid leaf", "     B mid"]);
+        assert_eq!(rows[1..4], ["   A top", "   B2 mid leaf", "     B mid"]);
         assert_eq!(app.ed.line_and_level(), Some((2, 1)));
     }
 
@@ -2625,7 +2673,7 @@ mod tests {
         assert!(!app.ed.changed());
         keys(&mut app, "c-y y");
         let Drawn { rows, .. } = draw(&mut app, 80, 8);
-        assert_eq!(rows[1..3], ["   A top", "    ▌B2 mid leaf"]);
+        assert_eq!(rows[1..3], ["   A top", "     B2 mid leaf"]);
         assert_eq!(app.ed.headlines().len(), 4);
     }
 
@@ -2634,7 +2682,7 @@ mod tests {
         let (mut app, scratch) = app("type");
         keys(&mut app, "N o t e space");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
-        assert_eq!(rows[1], "  ▌Note A top");
+        assert_eq!(rows[1], "   Note A top");
         assert_eq!(cursor, (8, 1));
         // The dot says the outline has changed since it was saved.
         assert!(rows[0].starts_with("═ T.OTL ═ ● ═"), "{}", rows[0]);
@@ -3073,7 +3121,7 @@ mod tests {
         );
         assert_eq!(cursor, (16, 0));
         // The outline stays below it.
-        assert!(rows[1].ends_with("▌A top"), "{}", rows[1]);
+        assert!(rows[1].ends_with(" A top"), "{}", rows[1]);
         keys(&mut app, "m i x bksp");
         let Drawn { rows, cursor, .. } = draw(&mut app, 60, 6);
         assert_eq!(
@@ -3184,7 +3232,7 @@ mod tests {
         let said = "═ T.OTL ═ ● ═ Replaced in 1 place ═";
         assert!(rows[0].starts_with(said), "{}", rows[0]);
         assert!(!app.refused);
-        assert!(rows[1].ends_with("▌A x"), "{}", rows[1]);
+        assert!(rows[1].ends_with(" A x"), "{}", rows[1]);
         assert_eq!(cursor, (6, 1));
         assert!(where_cells(&cells(&mut app, 64, 6).0, bold).is_empty());
 
@@ -3255,7 +3303,7 @@ mod tests {
         app.paste("7");
         keys(&mut app, "5 f1 esc");
         let Drawn { rows, .. } = draw(&mut app, 70, 12);
-        assert!(rows[1].ends_with("▌A top"), "{}", rows[1]);
+        assert!(rows[1].ends_with(" A top"), "{}", rows[1]);
         assert!(!app.ed.changed() && !app.leaving);
         assert!(app.message.is_empty());
     }
@@ -3287,7 +3335,7 @@ mod tests {
         keys(&mut app, "c-l");
         let Drawn { rows, cursor, .. } = draw(&mut app, 64, 8);
         assert_eq!(app.ed.line_and_level(), Some((2, 2)));
-        assert!(rows[2].ends_with("▌B mid"), "{}", rows[2]);
+        assert!(rows[2].ends_with(" B mid"), "{}", rows[2]);
         assert_eq!(cursor, (7, 2));
         // After `esc` the search goes on behind the place in the note.
         keys(&mut app, "c-pgup c-l esc c-l");
@@ -3370,10 +3418,15 @@ mod tests {
         let (buffer, _) = cells(&mut app, 40, 9);
         let Drawn { rows, .. } = draw(&mut app, 40, 9);
         assert_eq!(rows[1..3], ["  ≡A top", "    ↗B mid"]);
-        // Both marks have the marks' color, also the one on the bar.
+        // Both marks have the marks' color, and the bar on B mid starts
+        // behind its mark.
         assert_eq!(
             where_cells(&buffer, |cell| cell.fg == Color::Cyan),
             [(2, 1), (4, 2)]
+        );
+        assert_eq!(
+            where_cells(&buffer, |cell| cell.bg != Color::Reset),
+            (5..40).map(|x| (x, 2)).collect::<Vec<_>>()
         );
         // The library's row has SKPlus's mark for both.
         assert_eq!(app.ed.window()[1].text, "    ≡B mid");
@@ -3845,7 +3898,7 @@ mod tests {
         assert_eq!(
             rows[1..5],
             [
-                format!("  ▌B mid @{today}"),
+                format!("   B mid @{today}"),
                 "     C deep".to_string(),
                 "       D deepest".to_string(),
                 String::new()
@@ -3903,7 +3956,7 @@ mod tests {
             "{}",
             rows[0]
         );
-        assert_eq!(rows[1..3], ["  ▌F open leaf @20200101", ""]);
+        assert_eq!(rows[1..3], ["   F open leaf @20200101", ""]);
         assert_eq!(colored(&mut app, Color::Green), cols(15, 24, 1));
         // One a-] leaves, to the whole outline.
         keys(&mut app, "a-]");
@@ -3959,7 +4012,7 @@ mod tests {
         keys(&mut app, "c-pgup f9 down c-y esc f2 down kp- c-y y f2");
         assert_eq!(scratch.kept().len(), 5);
         let outline = |app: &mut App| -> Vec<String> { draw(app, 100, 12).rows[1..].to_vec() };
-        let left = ["  ≡A top", "    ▌B2 mid leaf", "   F open leaf"];
+        let left = ["  ≡A top", "     B2 mid leaf", "   F open leaf"];
         assert_eq!(outline(&mut app)[..3], left);
         keys(&mut app, "a-h");
         let whens: Vec<String> = {
@@ -4059,7 +4112,7 @@ mod tests {
             drawn.rows[1..6],
             [
                 "  ≡A top",
-                "    ▌B mid",
+                "     B mid",
                 "       D deepest",
                 "     B2 mid leaf",
                 "   F open leaf",
@@ -4098,7 +4151,7 @@ mod tests {
         assert_eq!(app.message, "Brought back under B mid");
         assert_eq!(
             outline(&mut app)[1..4],
-            ["     B mid", "      ▌C deep", "       D deepest"]
+            ["     B mid", "       C deep", "       D deepest"]
         );
         // Nothing is saved until a save.
         assert_eq!(scratch.kept().len(), 5);
@@ -4127,7 +4180,7 @@ mod tests {
                 "     B2 mid leaf",
                 "   E closed leaf",
                 "   F open leaf",
-                "  ▌C deep"
+                "   C deep"
             ]
         );
     }
@@ -4657,7 +4710,7 @@ mod tests {
         assert!(rows[0].starts_with("═ T.OTL ═ ▲ B mid ═══"), "{}", rows[0]);
         assert_eq!(
             rows[1..5],
-            ["  ▌B mid", "     C deep", "       D deepest", ""]
+            ["   B mid", "     C deep", "       D deepest", ""]
         );
         // Nothing is outside it now that it could be hoisted out of.
         keys(&mut app, "a-[");
@@ -4694,7 +4747,7 @@ mod tests {
             rows[1..5],
             [
                 "   A top",
-                "    ▌xB mid",
+                "     xB mid",
                 "       C deep",
                 "         D deepest"
             ]
@@ -4721,7 +4774,7 @@ mod tests {
         );
         assert_eq!(
             rows[1..5],
-            ["   C deep", "     D deepest", "  ▌F open leaf", ""]
+            ["   C deep", "     D deepest", "   F open leaf", ""]
         );
         // The last part does not go above the first, nor under it.
         keys(&mut app, "c-up");
@@ -4753,7 +4806,7 @@ mod tests {
         let rows = draw(&mut app, 60, 12).rows;
         assert!(rows[0].starts_with("═ T.OTL ═══"), "{}", rows[0]);
         assert_eq!(rows[1..4], ["   A top", "     B mid", "       C deep"]);
-        assert_eq!(rows[7], "  ▌F open leafx");
+        assert_eq!(rows[7], "   F open leafx");
     }
 
     #[test]
@@ -4843,7 +4896,7 @@ mod tests {
         keys(&mut app, "home");
         let Drawn { rows, cursor, .. } = draw(&mut app, 30, 6);
         assert_eq!(cursor, (3, 1));
-        assert!(rows[1].starts_with("  ▌xxxx"), "{}", rows[1]);
+        assert!(rows[1].starts_with("   xxxx"), "{}", rows[1]);
         assert_eq!(rows[2], "     B mid");
     }
 

@@ -918,8 +918,8 @@ words themselves, so SKPlus reads and writes such a file as any other.
 
   | Part | Drawn |
   |------|-------|
-  | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, the text on it unchanged |
-  | a headline of the marked block | a cyan band: the terminal's background taken 35% of the way to cyan (`#00aaaa`, the cyan of SKPlus's bar), from the column before its text to the window's edge, as the bar; the text on it unchanged |
+  | the bar on the cursor's headline | a soft band: the terminal's background taken 22% of the way to its text color, from where the headline's text starts to the window's edge; the text on it unchanged |
+  | a headline of the marked block | a cyan band: the terminal's background taken 35% of the way to cyan (`#00aaaa`, the cyan of SKPlus's bar), from where its text starts to the window's edge, as the bar; the text on it unchanged |
   | the bar on a headline of the marked block | that band, taken 30% of the way to the text color |
   | the marks `≡` and `►` | cyan |
   | the dot for a changed outline | amber (`#e0a030`), on the terminal's background; on a light background the dot is darker |
@@ -931,7 +931,7 @@ words themselves, so SKPlus reads and writes such a file as any other.
   (a gray band, paler than the bar, could not be told from the background
   on every screen). otled asks the terminal for its two
   colors when it starts. A terminal that does not tell them gets the bar in
-  reverse video, with a note's mark on it uncolored, the marked block in
+  reverse video, the marked block in
   reverse video with the dim attribute, the rules with the dim attribute,
   and the dot in its yellow (its color 3).
 - SKPlus draws a headline of the marked block gray over the whole row, and
@@ -942,6 +942,15 @@ words themselves, so SKPlus reads and writes such a file as any other.
   (U+25BA, a "pointer"). SKPlus's font draws that as a triangle about as
   wide as it is tall; today's fonts draw `►` as a flat arrowhead, and `▶`
   as the triangle. The same character in a headline's text stays `►`.
+- The bar on the cursor's headline starts where the headline's text starts,
+  and so does the band on a headline of the marked block. SKPlus's bar
+  starts one column before the text, where the mark of a note is, so the
+  note's mark is on the bar. In otled the marks are before the bar and
+  look the same on every headline.
+- The cursor's headline has no mark before its text. SKPlus draws a half
+  block (`▌`) there, in the column where a note's mark is, unless the
+  headline has a note. In otled the bar alone says which headline the
+  cursor is on. The same character in a headline's text stays.
 - *Headline Indentation* is the option `--indent N`, not a menu entry.
 - `f1` shows a list of otled's keys in the outline's place, each under the
   handbook's name for its command: the outline's keys, or a note's while a
