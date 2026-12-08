@@ -1,8 +1,10 @@
 //! Time tags, which SKPlus knows nothing of: a word in a headline's text that
 //! begins with `@` and says when the headline matters. `@20261209` is a day,
-//! `@20261209_1500` that day from 3 pm on, `@bh` business hours, `@spring` a
-//! season, and `@!` marks the headline done, with the day if it says one
-//! (`@!20261209`). Nothing of it is in the file but the words themselves.
+//! `@20261209_1500` that day from 3 pm on, `@<20261209` a deadline (all the
+//! time before that day), `@>20261209` the time from that day on, `@bh`
+//! business hours, `@spring` a season, and `@!` marks the headline done, with
+//! the day if it says one (`@!20261209`). Nothing of it is in the file but the
+//! words themselves.
 //!
 //! A filter (`Filter`) asks the tags which headlines matter: now, today,
 //! this week, which are overdue and which were done this week.
@@ -185,6 +187,12 @@ pub enum Kind {
     /// `@20261209`: a day. With a time of day, `@20261209_1500`, it has the
     /// minute of the day that the time is.
     Date(Day, Option<u32>),
+    /// `@<20261209`: a deadline, all the time before that day, or before its
+    /// time of day if it has one (`@<20261209_1500`).
+    Before(Day, Option<u32>),
+    /// `@>20261209`: not before that day, or its time of day: all the time
+    /// from there on.
+    From(Day, Option<u32>),
     /// `@bh`, `@bhw`, `@bhm`, `@bhc`, `@bhe`: business hours in a zone.
     Hours(Zone),
     /// `@spring`, `@summer`, `@fall`, `@winter`.
@@ -203,6 +211,13 @@ pub struct Tag {
 /// Whether a character can be in a tag behind its `@`.
 fn in_tag(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'!'
+}
+
+/// Whether a character is one of the two signs that can stand right behind
+/// the `@` of a date and say how the date is meant: `<` for the time before
+/// it, a deadline, and `>` for the time from it on.
+pub fn qualifies(c: char) -> bool {
+    matches!(c, '<' | '>')
 }
 
 /// Whether a word can begin behind a character: behind a space, or behind
@@ -256,11 +271,30 @@ pub fn kind(word: &[u8]) -> Option<Kind> {
         b"winter" => Kind::Season(Season::Winter),
         b"!" => Kind::Done(None),
         [b'!', day @ ..] => Kind::Done(Some(day_of(day)?)),
-        [day @ .., b'_', _, _, _, _] => {
-            Kind::Date(day_of(day)?, Some(minute_of(&lower[day.len() + 1..])?))
+        [b'<', date @ ..] => {
+            let (day, minute) = date_of(date)?;
+            Kind::Before(day, minute)
         }
-        day => Kind::Date(day_of(day)?, None),
+        [b'>', date @ ..] => {
+            let (day, minute) = date_of(date)?;
+            Kind::From(day, minute)
+        }
+        date => {
+            let (day, minute) = date_of(date)?;
+            Kind::Date(day, minute)
+        }
     })
+}
+
+/// The day that a date's digits are, and the minute of the day if a time
+/// follows them: `20261209`, `20261209_1500`.
+fn date_of(date: &[u8]) -> Option<(Day, Option<u32>)> {
+    match date {
+        [day @ .., b'_', _, _, _, _] => {
+            Some((day_of(day)?, Some(minute_of(&date[day.len() + 1..])?)))
+        }
+        day => Some((day_of(day)?, None)),
+    }
 }
 
 /// The tags in a headline's text. A word that begins with `@` and is none of
@@ -275,7 +309,9 @@ pub fn tags(text: &[u8]) -> Vec<Tag> {
             at += 1;
             continue;
         }
-        let end = (at + 1..text.len())
+        // One of the two signs can stand right behind the `@`.
+        let signed = text.get(at + 1).is_some_and(|&b| qualifies(b as char));
+        let end = (at + 1 + usize::from(signed)..text.len())
             .find(|&i| !in_tag(text[i]))
             .unwrap_or(text.len());
         let whole = end == text.len() || closes(text[end]);
@@ -295,6 +331,21 @@ pub fn dated(day: Day) -> String {
 /// The tag that marks a headline done on a day: `@!20261209`.
 pub fn done(day: Day) -> String {
     format!("@!{:04}{:02}{:02}", day.year, day.month, day.day)
+}
+
+/// The tag that a word typed behind `@` becomes on `today`, if it stands
+/// for a day (`typed_day`): `wed` the dated tag `@20261209`, and behind one of
+/// the two signs the same with that sign, `<wed` the deadline `@<20261209`.
+pub fn typed_tag(word: &[u8], today: Day) -> Option<String> {
+    let (sign, word) = match word.split_first() {
+        Some((&sign, rest)) if qualifies(sign as char) => (Some(sign as char), rest),
+        _ => (None, word),
+    };
+    let mut tag = dated(typed_day(word, today)?);
+    if let Some(sign) = sign {
+        tag.insert(1, sign);
+    }
+    Some(tag)
 }
 
 /// Whether a typed character goes on with a word that is being typed behind
@@ -323,7 +374,8 @@ pub enum Filter {
     Today,
     /// What matters this week, Monday to Sunday.
     Week,
-    /// What has a date before today and is not done.
+    /// What has a date before today, or a deadline that has passed, and is
+    /// not done.
     Overdue,
     /// What was marked done on a day of this week.
     DoneThisWeek,
@@ -400,10 +452,14 @@ impl Filter {
 
     /// What the filter makes of a tag. Under Now, Today and This week a tag
     /// holds if its time and the filter's period share a moment: a day
-    /// while it is that day, and from its time of day on if it has one;
-    /// business hours from 9:00 to 17:00, Monday to Friday, in their zone; a
-    /// season on its days. The mark of a done headline never holds there.
-    /// Overdue asks the dates alone, and Done this week the done marks.
+    /// while it is that day, and from its time of day on if it has one; a
+    /// deadline at any time before its day, or before its time of day (a date
+    /// without one names the day's first minute); a date that says "not
+    /// before" from there on; business hours from 9:00 to 17:00, Monday to
+    /// Friday, in their zone; a season on its days. The mark of a done
+    /// headline never holds there. Overdue asks the dates and the deadlines
+    /// (a deadline from the minute it has passed), and Done this week the
+    /// done marks.
     pub fn judges(self, kind: Kind, clock: Clock) -> Verdict {
         let verdict = |holds: bool| match holds {
             true => Verdict::Holds,
@@ -412,9 +468,17 @@ impl Filter {
         let today = clock.today();
         let monday = today.plus(-i64::from(today.weekday()));
         let this_week = |day: Day| monday <= day && day <= monday.plus(6);
+        // The moment that a date names, by the world's clock: its day's
+        // first minute here, or its time of day.
+        let moment = |day: Day, minute: Option<u32>| {
+            day.count() * DAY_SECONDS - clock.ahead + 60 * i64::from(minute.unwrap_or(0))
+        };
         let Some((from, to)) = self.period(clock) else {
             return match (self, kind) {
                 (Filter::Overdue, Kind::Date(day, _)) => verdict(day < today),
+                (Filter::Overdue, Kind::Before(day, minute)) => {
+                    verdict(moment(day, minute) <= clock.utc)
+                }
                 (Filter::Overdue, Kind::Done(_)) => Verdict::Fails,
                 (Filter::DoneThisWeek, Kind::Done(day)) => verdict(day.is_some_and(this_week)),
                 _ => Verdict::NotAsked,
@@ -423,11 +487,9 @@ impl Filter {
         let shares = |start: i64, end: i64| start < to && from < end;
         verdict(match kind {
             Kind::Done(_) => false,
-            Kind::Date(day, minute) => {
-                let midnight = day.count() * DAY_SECONDS - clock.ahead;
-                let start = midnight + 60 * i64::from(minute.unwrap_or(0));
-                shares(start, midnight + DAY_SECONDS)
-            }
+            Kind::Date(day, minute) => shares(moment(day, minute), moment(day, None) + DAY_SECONDS),
+            Kind::Before(day, minute) => from < moment(day, minute),
+            Kind::From(day, minute) => moment(day, minute) < to,
             Kind::Season(season) => {
                 // The days of the period, by this machine's calendar.
                 let (first, days) = match self {
@@ -456,8 +518,8 @@ impl Filter {
     /// Whether the filter finds a headline with this text. Now, Today and
     /// This week find one that has a tag, with every tag holding, which a
     /// done mark never does. Overdue finds one that has a date before today
-    /// and no done mark, whatever else it has. Done this week finds one that
-    /// has a done mark with a day of this week.
+    /// or a deadline that has passed, and no done mark, whatever else it has.
+    /// Done this week finds one that has a done mark with a day of this week.
     pub fn finds(self, text: &[u8], clock: Clock) -> bool {
         let tags = tags(text);
         let holds = |tag: &Tag| self.judges(tag.kind, clock) == Verdict::Holds;
@@ -686,6 +748,122 @@ mod tests {
         assert_eq!(Today.nothing(), "Nothing for Today");
     }
 
+    /// A deadline is all the time before its date, and a date that says
+    /// "not before" all the time from it on: where they are in a text, and
+    /// what is neither.
+    #[test]
+    fn a_deadline_and_a_date_that_says_not_before() {
+        let wednesday = day(2026, 12, 9);
+        assert_eq!(
+            found("pay @<20261209 (@<20261209_1500) start @>20261209, @>20261209_0900"),
+            [
+                ("@<20261209", Kind::Before(wednesday, None)),
+                ("@<20261209_1500", Kind::Before(wednesday, Some(900))),
+                ("@>20261209", Kind::From(wednesday, None)),
+                ("@>20261209_0900", Kind::From(wednesday, Some(540))),
+            ]
+        );
+        // The sign stands right behind the `@`, once, and before a date.
+        for text in [
+            "@< @> @<wed @>12/9 @<bh @>spring @<! @<!20261209",
+            "@<<20261209 @><20261209 @>>20261209 @<2026129 @<20261309",
+            "@<20261209_2500 @>20261209_150 pay@<20261209 @<20261209-11",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+        // Behind a date the sign ends the tag, as a bracket would.
+        assert_eq!(
+            found("@20261209< @20261209>"),
+            [
+                ("@20261209", Kind::Date(wednesday, None)),
+                ("@20261209", Kind::Date(wednesday, None)),
+            ]
+        );
+        assert!(qualifies('<') && qualifies('>') && !qualifies('!') && !qualifies('@'));
+    }
+
+    /// Under Now, Today and This week a deadline holds while the filter's
+    /// period has a moment before it, and a date that says "not before"
+    /// once the period has a moment from it on. A date without a time of day
+    /// names its day's first minute.
+    #[test]
+    fn what_a_deadline_holds_under() {
+        use Filter::{DoneThisWeek, Now, Overdue, Today, Week};
+        use Verdict::{Fails, Holds, NotAsked};
+        // Wednesday, December 9, 2026, on a machine seven hours behind the
+        // world's time.
+        let on = |date: u32, hour, minute| local(day(2026, 12, date), hour, minute, -7);
+        let verdicts =
+            |word: &str, clock: Clock| [Now, Today, Week].map(|f| judged(f, word, clock));
+        // A deadline: its own day is late, but its week still has days
+        // before it.
+        assert_eq!(verdicts("@<20261210", on(9, 10, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@<20261209", on(8, 23, 59)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@<20261209", on(9, 0, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@<20261208", on(9, 10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@<20261207", on(9, 10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(verdicts("@<20270601", on(9, 10, 0)), [Holds, Holds, Holds]);
+        // With a time of day: until that minute, and that day has its
+        // morning.
+        assert_eq!(
+            verdicts("@<20261209_1500", on(9, 14, 59)),
+            [Holds, Holds, Holds]
+        );
+        assert_eq!(
+            verdicts("@<20261209_1500", on(9, 15, 0)),
+            [Fails, Holds, Holds]
+        );
+        assert_eq!(
+            verdicts("@<20261209_1500", on(10, 0, 0)),
+            [Fails, Fails, Holds]
+        );
+        // Not before a date: from its first minute on, with no end.
+        assert_eq!(verdicts("@>20261209", on(8, 23, 59)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@>20261209", on(9, 0, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@>20200101", on(9, 10, 0)), [Holds, Holds, Holds]);
+        assert_eq!(verdicts("@>20261213", on(9, 10, 0)), [Fails, Fails, Holds]);
+        assert_eq!(verdicts("@>20261214", on(9, 10, 0)), [Fails, Fails, Fails]);
+        assert_eq!(
+            verdicts("@>20261209_1500", on(9, 14, 59)),
+            [Fails, Holds, Holds]
+        );
+        assert_eq!(
+            verdicts("@>20261209_1500", on(9, 15, 0)),
+            [Holds, Holds, Holds]
+        );
+        // A deadline is overdue from the minute it has passed; Overdue does
+        // not ask the other, and Done this week asks neither.
+        let now = on(9, 10, 0);
+        assert_eq!(judged(Overdue, "@<20261208", now), Holds);
+        assert_eq!(judged(Overdue, "@<20261209", now), Holds);
+        assert_eq!(judged(Overdue, "@<20261209", on(8, 23, 59)), Fails);
+        assert_eq!(judged(Overdue, "@<20261209_1000", now), Holds);
+        assert_eq!(judged(Overdue, "@<20261209_1001", now), Fails);
+        assert_eq!(judged(Overdue, "@<20261210", now), Fails);
+        assert_eq!(judged(Overdue, "@>20261201", now), NotAsked);
+        assert_eq!(judged(DoneThisWeek, "@<20261209", now), NotAsked);
+        assert_eq!(judged(DoneThisWeek, "@>20261209", now), NotAsked);
+
+        // The headlines that the filters find by them.
+        let found = |text: &str, clock: Clock| -> Vec<Filter> {
+            let finds = |f: &Filter| f.finds(text.as_bytes(), clock);
+            Filter::ALL.into_iter().filter(finds).collect()
+        };
+        assert_eq!(found("pay @<20261210", now), [Now, Today, Week]);
+        assert_eq!(found("pay @<20261209", now), [Week, Overdue]);
+        assert_eq!(found("pay @<20261201", now), [Overdue]);
+        assert_eq!(found("pay @<20261201 @!20261208", now), [DoneThisWeek]);
+        assert_eq!(found("call @<20261211 @bh", now), [Now, Today, Week]);
+        assert_eq!(found("call @<20261211 @bh", on(9, 18, 0)), [Today, Week]);
+        // The two make a span, since every tag has to hold. Alone, a date
+        // that says "not before" is never overdue.
+        assert_eq!(found("plan @>20261201 @<20261210", now), [Now, Today, Week]);
+        assert_eq!(found("plan @>20261210 @<20261220", now), [Week]);
+        assert_eq!(found("plan @>20261201 @<20261209", now), [Week, Overdue]);
+        assert_eq!(found("plan @>20261201", now), [Now, Today, Week]);
+        assert_eq!(found("plan @>20270101", now), []);
+    }
+
     /// Days are counted from 1970, and a day that the calendar does not have
     /// is none.
     #[test]
@@ -884,6 +1062,24 @@ mod tests {
             Some(Kind::Done(Some(today)))
         );
         assert!(goes_on('w') && goes_on('9') && goes_on('/') && !goes_on(' ') && !goes_on('@'));
+        // The tag that a typed word becomes, with the sign that it has.
+        let tag = |word: &str| typed_tag(word.as_bytes(), today);
+        assert_eq!(tag("wed").as_deref(), Some("@20261209"));
+        assert_eq!(tag("<wed").as_deref(), Some("@<20261209"));
+        assert_eq!(tag(">12/9").as_deref(), Some("@>20261209"));
+        assert_eq!(tag("<tomorrow").as_deref(), Some("@<20261208"));
+        for word in [
+            "<",
+            ">",
+            "<<wed",
+            "><wed",
+            "!wed",
+            "<spring",
+            "<20261209",
+            "w<ed",
+        ] {
+            assert_eq!(tag(word), None, "{word}");
+        }
     }
 
     /// The machine's own clock gives a moment that is this year or later.

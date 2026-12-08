@@ -769,82 +769,96 @@ SKPlus knows nothing of dates in a headline. In otled a word in a headline's
 text that begins with `@` can say when the headline matters, and a filter
 shows the headlines that matter now. Nothing of it is in the file but the
 words themselves, so SKPlus reads and writes such a file as any other.
-
-- The tags: a day, `@20261209`, which can have a time of day,
-  `@20261209_1500` (that day from 3 pm on); business hours, `@bh`, Monday to
-  Friday from 9:00 to 17:00 by this machine's clock, or by the clock of one
-  of four zones of the United States, `@bhw`, `@bhm`, `@bhc`, `@bhe`
-  (Pacific, Mountain, Central, Eastern, each with daylight time from the
-  second Sunday of March to the first Sunday of November; no holidays); a
-  season, `@spring`, `@summer`, `@fall`, `@winter`, by the month (spring is
-  March to May); and the mark of a done headline, `@!`, with the day it was
-  done if it says one, `@!20261209`. Capitals count for nothing.
-- A word is a tag only where a word can begin (at the text's start, behind
-  a space, behind an opening bracket or quote), and only if it is one of
-  these: `@walmart`, `@bhx` and the `@` of an email address are text. In a
-  note nothing is a tag.
+- The tags: a day, `@20261209`, which can have a time of day, `@20261209_1500`
+  (that day from 3 pm on); a deadline, `@<20261209`, which is all the time
+  before that day, or before its time of day (`@<20261209_1500`); its
+  opposite, `@>20261209`, not before that day, which is all the time from it
+  on; business hours, `@bh`, Monday to Friday from 9:00 to 17:00 by this
+  machine's clock, or by the clock of one of four zones of the United States,
+  `@bhw`, `@bhm`, `@bhc`, `@bhe` (Pacific, Mountain, Central, Eastern, each
+  with daylight time from the second Sunday of March to the first Sunday of
+  November; no holidays); a season, `@spring`, `@summer`, `@fall`, `@winter`,
+  by the month (spring is March to May); and the mark of a done headline,
+  `@!`, with the day it was done if it says one, `@!20261209`. Capitals count
+  for nothing.
+- A word is a tag only where a word can begin (at the text's start, behind a
+  space, behind an opening bracket or quote), and only if it is one of these:
+  `@walmart`, `@bhx` and the `@` of an email address are text. The signs `<`
+  and `>` stand right behind the `@` and before a date: `@<`, `@<bh` and
+  `@<<20261209` are text. In a note nothing is a tag.
 - A tag is drawn in cyan, as the marks are, so that a typo shows by staying
   plain. A WikiWord inside a tag (`@BH`) is the tag's.
 - A word typed behind `@` becomes the date it stands for: `@today`,
-  `@tomorrow`, a day of the week (`@wed`, `@wednesday`: its next
-  occurrence, and today if today is that day), a month and day (`@12/9`:
-  in the year that puts it today or ahead), also with a year (`@12/9/27`,
-  `@12/9/2027`). It becomes the date at the first key that does not go on
-  with the word: a space, a period, a comma, a closing bracket, `enter`, a
-  key that moves the cursor or is a command, a save. `a-bksp` takes the
-  date back, and the word then stays as it was typed. Only a typed word
-  changes: one that is pasted or is in the file already stays, and so does
-  one that the cursor left before it was whole. A headline without room
-  for the date keeps the word, and the status line says "No room for the
-  date: a headline holds 254 characters".
-- `a-x` marks the cursor's headline done: `@!` with today's date, at the
-  end of its text. On a headline that has a done mark it takes the mark
-  away, each one if there are several.
+  `@tomorrow`, a day of the week (`@wed`, `@wednesday`: its next occurrence,
+  and today if today is that day), a month and day (`@12/9`: in the year that
+  puts it today or ahead), also with a year (`@12/9/27`, `@12/9/2027`). Behind
+  `@<` or `@>` such a word becomes its date too, and keeps the sign: `@<wed`
+  becomes `@<20261209`. It becomes the date at the first key that does not go
+  on with the word: a space, a period, a comma, a closing bracket, `enter`, a
+  key that moves the cursor or is a command, a save. `a-bksp` takes the date
+  back, and the word then stays as it was typed. Only a typed word changes:
+  one that is pasted or is in the file already stays, and so does one that the
+  cursor left before it was whole. A headline without room for the date keeps
+  the word, and the status line says "No room for the date: a headline holds
+  254 characters".
+- `a-x` marks the cursor's headline done: `@!` with today's date, at the end
+  of its text. On a headline that has a done mark it takes the mark away, each
+  one if there are several.
 - `a-f` puts the list of filters in the outline's place: Now, Today, This
   week, Overdue, Done this week. A letter runs its filter (N, T, W, O, D),
   `enter` runs the one under the bar, and `esc` leaves.
 - Now, Today and This week each have a period: this minute; today, from
-  midnight to midnight; this week, from Monday to Sunday. A tag holds if
-  its time and that period share a moment, and the filter finds a headline
-  that has a tag, with every tag holding, and no done mark. So `@20261209`
-  holds now and today on December 9, and all of its week; with `_1500` it
-  holds now from 3 pm on; `@bh` holds now during business hours, today on
-  a working day, and in any week; `@spring` holds on a day of spring, and
-  in a week that has one.
-- Overdue finds a headline with a date before today and no done mark,
-  whatever other tags it has. Done this week finds one with a done mark
-  whose day is in this week. A headline with a done mark is found by no
-  other filter.
-- What a filter finds shows as the hoisted block does ("The hoisted
-  block"): each headline that it finds is a part, on the top level with all
-  that is under it, and one that is found under another is in that one's
-  part. Nothing is marked for it. All of that section holds for the view:
-  the commands, what is refused, `a-[` inside it, `a-]`, `a-left`. A
-  filter looks at all that is in sight (the whole outline, or what is
-  hoisted), inside closed headlines too. A headline that it found inside a
-  closed one is hidden again when the view is left, unless the cursor is on
-  it: then what hides it is opened.
-- The status line names the filter behind the `▲`, counts the parts, and
-  says what the cursor's part is under in the outline: "Today: 2 parts,
-  under Bank".
-- In a filter's view a tag is green if it holds under that filter and red
-  if it does not (the terminal's green and its red), as it is at that
-  moment: a tag that is changed shows it at once. Overdue colors the dates
-  (green for one that has passed) and the done marks (red). Done this week
-  colors the done marks alone (green for one of this week). A tag that the
-  filter does not ask about is drawn as text. A headline hoisted inside the
-  view keeps the view's colors.
-- The view has what the filter found when it ran. `a-r` runs the filter
-  again, and the new view takes the old one's place; so does another
-  filter that is run from inside a view. The cursor stays on its headline
-  if the new view has it, and goes to the next part after its place if not.
-  Outside a view `a-r` runs the filter that ran last, and says "No filter
-  has run yet" if none has.
+  midnight to midnight; this week, from Monday to Sunday. A tag holds if its
+  time and that period share a moment, and the filter finds a headline that
+  has a tag, with every tag holding, and no done mark. So `@20261209` holds
+  now and today on December 9, and all of its week; with `_1500` it holds now
+  from 3 pm on; `@bh` holds now during business hours, today on a working day,
+  and in any week; `@spring` holds on a day of spring, and in a week that has
+  one.
+- A deadline falls under the same rule, and so does its opposite. A date
+  without a time of day names its day's first minute, so the day of a deadline
+  is itself late: `@<20261209` holds now and today through December 8, and no
+  more on December 9. `@>20261209` holds from December 9 on, with no end. Both
+  on one headline make a span, since every tag has to hold: with `@>20261201`
+  and `@<20261209` it holds from December 1 through December 8. Under This
+  week each holds as long as the week has a moment of its time: a deadline
+  through the week that its day is in (not if that day is the week's Monday),
+  its opposite from the week of its day on. A deadline that is not done shows
+  from the day it is written, however far off its day is; `@>` is what keeps a
+  headline out until a day.
+- Overdue finds a headline with a date before today, or with a deadline that
+  has passed (at its day's first minute, or at its time of day), and no done
+  mark, whatever other tags it has. `@>` is nothing that Overdue asks about.
+  Done this week finds one with a done mark whose day is in this week. A
+  headline with a done mark is found by no other filter.
+- What a filter finds shows as the hoisted block does ("The hoisted block"):
+  each headline that it finds is a part, on the top level with all that is
+  under it, and one that is found under another is in that one's part. Nothing
+  is marked for it. All of that section holds for the view: the commands, what
+  is refused, `a-[` inside it, `a-]`, `a-left`. A filter looks at all that is
+  in sight (the whole outline, or what is hoisted), inside closed headlines
+  too. A headline that it found inside a closed one is hidden again when the
+  view is left, unless the cursor is on it: then what hides it is opened.
+- The status line names the filter behind the `▲`, counts the parts, and says
+  what the cursor's part is under in the outline: "Today: 2 parts, under
+  Bank".
+- In a filter's view a tag is green if it holds under that filter and red if
+  it does not (the terminal's green and its red), as it is at that moment: a
+  tag that is changed shows it at once. Overdue colors the dates and the
+  deadlines (green for one that has passed) and the done marks (red). Done
+  this week colors the done marks alone (green for one of this week). A tag
+  that the filter does not ask about is drawn as text. A headline hoisted
+  inside the view keeps the view's colors.
+- The view has what the filter found when it ran. `a-r` runs the filter again,
+  and the new view takes the old one's place; so does another filter that is
+  run from inside a view. The cursor stays on its headline if the new view has
+  it, and goes to the next part after its place if not. Outside a view `a-r`
+  runs the filter that ran last, and says "No filter has run yet" if none has.
 - A filter that finds nothing makes no view, and the status line says so
   ("Nothing for Today", "Nothing is overdue"). If it was run from inside a
   view, that view is left.
-- A view is no change: the dot does not come on for it, and nothing of it
-  is in the file.
+- A view is no change: the dot does not come on for it, and nothing of it is
+  in the file.
 
 ## The screen
 

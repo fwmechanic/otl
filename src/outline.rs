@@ -2019,6 +2019,8 @@ impl Editor {
         let (mut on, mut after) = (None, None);
         match (word, typed) {
             (Some(word), Some(c)) if tag::goes_on(c) => on = Some(word),
+            // The sign of a deadline, or of its opposite, right behind the `@`.
+            (Some(word), Some(c)) if word.at.len() == 1 && tag::qualifies(c) => on = Some(word),
             (Some(word), Some(c)) if c.is_ascii() && tag::closes(c as u8) => after = Some(word),
             (Some(word), None) if back => on = Some(word),
             (Some(word), None) if !undo => self.date_step(word),
@@ -2125,7 +2127,7 @@ impl Editor {
         });
     }
 
-    /// The dated tag that a typed word is to become (`tag::typed_day`), if
+    /// The dated tag that a typed word is to become (`tag::typed_tag`), if
     /// it is such a word and whole: in the cursor's headline, with nothing
     /// behind it that would go on with it.
     fn date_of(&self, word: &TypedWord) -> Option<Vec<u8>> {
@@ -2141,8 +2143,7 @@ impl Editor {
         {
             return None;
         }
-        let day = tag::typed_day(typed, clock.today())?;
-        Some(tag::dated(day).into_bytes())
+        Some(tag::typed_tag(typed, clock.today())?.into_bytes())
     }
 
     /// `a-x`: mark the cursor's headline done, with the tag `@!` and today's
@@ -6978,17 +6979,21 @@ mod tests {
                 // or a tag that is one as it is typed.
                 if (seed >> 13) % 31 == 0 {
                     typed.push("(a word)");
-                    const WORDS: [&str; 6] = [
+                    const WORDS: [&str; 10] = [
                         "@wed",
                         "@12/9",
                         "@tomorrow",
                         "@today",
+                        "@<fri",
+                        "@>12/31",
                         "@nothing",
                         "@20261201",
+                        "@<20261203",
+                        "@>20261205",
                     ];
                     let word = (seed >> 19) as usize % WORDS.len();
                     type_text(&mut ed, WORDS[word]);
-                    dated += usize::from(ed.word.is_some() && word < 4);
+                    dated += usize::from(ed.word.is_some() && word < 6);
                 }
                 // And a filter, as the list of `a-f` runs one.
                 if (seed >> 14) % 19 == 0 {
@@ -7503,7 +7508,13 @@ mod tests {
             ".buy milk",
             ".call the bank @20261215",
         ];
-        let heads = LINES.iter().map(|line| {
+        dotted(&LINES)
+    }
+
+    /// An outline of these headlines, a dot for each level, on Monday,
+    /// December 7, 2026, at noon.
+    fn dotted(lines: &[&str]) -> Editor {
+        let heads = lines.iter().map(|line| {
             let level = line.bytes().take_while(|&b| b == b'.').count();
             let mut h = Headline::empty(level, false);
             h.text = line.as_bytes()[level..].to_vec();
@@ -7526,6 +7537,118 @@ mod tests {
 
     fn text_of_h(h: &Headline) -> String {
         String::from_utf8_lossy(&h.text).into_owned()
+    }
+
+    /// A deadline (`@<`) and the date that says "not before" (`@>`): the
+    /// word typed behind the sign becomes its date and keeps the sign.
+    #[test]
+    fn a_typed_word_behind_a_sign_becomes_its_date() {
+        let ed = typed_on_monday("pay @<wed, start @>12/9 ");
+        assert_eq!(text_of(&ed, 0), "pay @<20261209, start @>20261209");
+        let mut ed = typed_on_monday("(@<tomorrow");
+        keys(&mut ed, "enter");
+        assert_eq!(text_of(&ed, 0), "(@<20261208");
+        // `bksp` is still at work on the word, the sign too.
+        let mut ed = typed_on_monday("@>");
+        keys(&mut ed, "bksp");
+        type_text(&mut ed, "<fri ");
+        assert_eq!(text_of(&ed, 0), "@<20261211");
+        // `a-bksp` takes the date back, and the word stays as it was typed.
+        let mut ed = typed_on_monday("pay @<fri ");
+        assert_eq!(text_of(&ed, 0), "pay @<20261211");
+        keys(&mut ed, "a-bksp");
+        assert_eq!(text_of(&ed, 0), "pay @<fri");
+        // The sign is one, right behind the `@`; elsewhere it ends the word.
+        for (typed, is) in [
+            ("@<<wed ", "@<<wed"),
+            ("@><wed ", "@><wed"),
+            ("@< wed ", "@< wed"),
+            ("@w<ed ", "@w<ed"),
+            ("@<spring ", "@<spring"),
+            ("@<walmart ", "@<walmart"),
+            ("@<20261209 ", "@<20261209"),
+            ("@wed<", "@20261209<"),
+            ("a@<wed ", "a@<wed"),
+        ] {
+            assert_eq!(text_of(&typed_on_monday(typed), 0), is, "{typed}");
+        }
+    }
+
+    /// The headlines that the filters find by a deadline and by a date that
+    /// says "not before", and how those tags show in a view.
+    #[test]
+    fn the_filters_find_a_deadline_s_headline() {
+        use tag::Show::{Holds, Known};
+        let lines = [
+            "Taxes",
+            ".file the return @<20261209",
+            ".pay the bill @<20261207",
+            ".gather the papers @>20261208 @<20261215",
+            ".send the form @<20261207_1500",
+            "Garden",
+            ".order seeds @>20261201",
+            ".plant them @>20270301",
+            ".mow @<20261201 @!20261207",
+        ];
+        let found = |filter: Filter, clock: Clock| -> Vec<String> {
+            let mut ed = dotted(&lines);
+            ed.set_clock(clock);
+            if ed.filter(filter) != Outcome::Done {
+                return Vec::new();
+            }
+            let top = ed.lines.iter().filter(|h| h.level == 0);
+            top.map(|h| text_of_h(h).split(" @").next().unwrap().to_string())
+                .collect()
+        };
+        let noon = monday_noon();
+        let open = ["file the return", "send the form", "order seeds"];
+        assert_eq!(found(Filter::Now, noon), open);
+        assert_eq!(found(Filter::Today, noon), open);
+        assert_eq!(
+            found(Filter::Week, noon),
+            [
+                "file the return",
+                "gather the papers",
+                "send the form",
+                "order seeds"
+            ]
+        );
+        assert_eq!(found(Filter::Overdue, noon), ["pay the bill"]);
+        assert_eq!(found(Filter::DoneThisWeek, noon), ["mow"]);
+        // At 3 pm the deadline of that time has passed.
+        let three = Clock {
+            utc: noon.utc + 3 * 3600,
+            ahead: 0,
+        };
+        assert_eq!(
+            found(Filter::Now, three),
+            ["file the return", "order seeds"]
+        );
+        assert_eq!(found(Filter::Today, three), open);
+        assert_eq!(
+            found(Filter::Overdue, three),
+            ["pay the bill", "send the form"]
+        );
+        // Outside a view the tags are ones that otled knows, and in a view
+        // they show what the filter makes of them.
+        let mut ed = dotted(&lines);
+        ed.set_clock(noon);
+        assert_eq!(shown_tags(&ed)[1], [Known]);
+        assert_eq!(shown_tags(&ed)[3], [Known, Known]);
+        assert_eq!(ed.filter(Filter::Week), Outcome::Done);
+        assert_eq!(
+            shown_tags(&ed),
+            [vec![Holds], vec![Holds, Holds], vec![Holds], vec![Holds]]
+        );
+        // The deadline of 3 pm turns as the clock does, the filter not run
+        // again.
+        ed.set_clock(three);
+        assert_eq!(ed.filter(Filter::Now), Outcome::Done);
+        ed.set_clock(noon);
+        assert_eq!(in_sight(&ed).len(), 2);
+        keys(&mut ed, "a-]");
+        assert_eq!(ed.filter(Filter::Overdue), Outcome::Done);
+        assert_eq!(shown_tags(&ed), [vec![Holds]]);
     }
 
     /// A filter hoists the headlines that it finds, each with all that is

@@ -3613,6 +3613,52 @@ mod tests {
         assert_eq!(app.message, "");
     }
 
+    /// A deadline and a date that says "not before": the word typed behind
+    /// the sign becomes its date by this machine's clock, the tag is cyan,
+    /// and a sign with no date behind it is plain.
+    #[test]
+    fn a_deadline_is_typed_and_drawn_as_the_other_tags() {
+        let (mut app, _scratch) = app("tag-deadline");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_secs(1_784_517_945);
+        let (today, tomorrow) = (day_after(0), day_after(86_400));
+        let text =
+            |app: &App, n: usize| String::from_utf8(app.ed.headlines()[n].text.clone()).unwrap();
+        keys(
+            &mut app,
+            "end space @ < t o m o r r o w space @ > t o d a y",
+        );
+        assert_eq!(text(&app, 0), format!("A top @<{tomorrow} @>today"));
+        keys(&mut app, "space @ < b h down");
+        let whole = format!("A top @<{tomorrow} @>{today} @<bh");
+        assert_eq!(text(&app, 0), whole);
+        assert_eq!(app.message, "");
+        // The cyan cells of the headline's text are the two tags', and the
+        // sign with a word that is no date behind it has none.
+        app.look = Look::new(Some(DARK));
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let cyan = where_cells(&buffer, |cell| cell.fg == Color::Cyan);
+        let in_text: Vec<u16> = cyan
+            .iter()
+            .filter(|&&(x, y)| y == 1 && x >= 5)
+            .map(|&(x, _)| x)
+            .collect();
+        let row = &draw(&mut app, 60, 12).rows[1];
+        let at = row.find('@').expect("the row has the tags") as u16;
+        let tags: Vec<u16> = (at..at + 10).chain(at + 11..at + 21).collect();
+        assert_eq!(in_text, tags, "{row}");
+        // The deadline is still ahead, so Today finds the headline, and its
+        // tags are green there.
+        keys(&mut app, "a-f t");
+        let status = draw(&mut app, 60, 12).rows[0].clone();
+        assert!(status.contains("Today: 1 part"), "{status}");
+        let (buffer, _) = cells(&mut app, 60, 12);
+        let green = where_cells(&buffer, |cell| cell.fg == Color::Green);
+        assert_eq!(green.len(), 20);
+        // Overdue finds nothing: the deadline has not passed.
+        keys(&mut app, "a-f o");
+        assert_eq!(app.message, "Nothing is overdue");
+    }
+
     /// A time tag that otled knows is cyan, as the marks are, and a word
     /// that is none is plain. On a bar that is reverse video it has no color,
     /// as a mark has none there.
