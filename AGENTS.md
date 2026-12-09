@@ -40,7 +40,7 @@
 - `watch-otl.sh`: Dev helper to watch `.OTL` files, show zero-context diffs with `--canon-no-notes`, and archive the full bytes and canonical text on a change to `.otl-archive/`.
 - `target/`: Build artifacts (ignored by Git). Temporary `.otl-watch/` and `.otl-archive/` may appear next to watched files.
 - `.github/workflows/check.yml`: GitHub's build, at every push to master and on every pull request: on Ubuntu, with the newest stable Rust, what `make check` runs, but with `cargo fmt --all -- --check`, which changes no file and fails on one that is not formatted. It reads the repository and nothing more, and uses no step but GitHub's own `actions/checkout`. The tests need `prlimit`, `date`, `iconv`, `bash`, `diff` and `flock`, which that machine has; nothing in them depends on a home folder, a locale or a time zone. The tools under `tools/` are not run there: they need SideKick Plus itself.
-- `README.md`: Background and roadmap. The badge under its title shows that build's latest run on master.
+- `README.adoc`: Build commands, editor guide, background and roadmap. The badge under its title shows that build's latest run on master.
 
 ## Build, Test, and Development Commands
 - Makefile (preferred):

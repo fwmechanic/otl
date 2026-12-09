@@ -1,0 +1,243 @@
+= OTL - "Sidekick Plus" Outliner file decoder
+:toc: preamble
+:toclevels: 2
+
+image::https://github.com/fwmechanic/otl/actions/workflows/check.yml/badge.svg?branch=master[check,link=https://github.com/fwmechanic/otl/actions/workflows/check.yml]
+
+`otl` decodes the `.OTL` files used by Outlook, the outliner in Borland's
+Sidekick Plus for MS-DOS (circa 1988). `otled` edits those files in a terminal.
+
+[#build--dev]
+== Build & Dev
+
+[source,sh]
+----
+make build                            # Build target/release/otl and otled
+make build RELEASE=0                  # Build both under target/debug/
+make check                            # Format, lint all targets, and run tests
+make help                             # List all Makefile targets
+----
+
+=== Inspect outline files
+
+* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
+  `make json FILE=path/to/file.OTL` prints JSON.
+* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
+  two versions as one outline. The marks are `<` moved away, `>` moved here,
+  `~` changed text, level or note, `-` gone, and `+` new. For repeated
+  titles, notes and levels break ties. The comparison ignores the cursor,
+  folding and block marks.
+* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
+  from `.kbackup`, newest first. Each entry gives the time, counts of added
+  (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
+  headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
+  matching headline came, went or changed. To compare files you supply,
+  pass them oldest first to `otl --history a.OTL b.OTL`.
+* `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` watches `~/SKPLUS`
+  by default and needs `inotifywait`, `diff` and `flock`. A new file or
+  changed bytes create a binary snapshot and a full canonical dump. The
+  displayed diff omits note bodies.
+* `make roundtrip` reads, rewrites and compares every `.OTL` under
+  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
+
+== Editor
+
+[source,sh]
+----
+cargo run --release --bin otled -- FILE.OTL
+----
+
+Use a terminal with the kitty keyboard protocol. In WezTerm, set
+`enable_kitty_keyboard = true`. Press `f1` in the editor for the key list.
+To see how your terminal sends SKPlus's keys, run `otled --keytest`.
+
+=== Headlines and notes
+
+`otled` uses SKPlus's keys to move through the outline, edit headline text,
+and make, cut, join, delete, promote, demote or move headlines.
+
+[cols="1,1,1",options="header"]
+|===
+|Action |Keypad |Without a keypad
+|Open one level |`kp+` |`a-=`
+|Close one level |`kp-` |`a--`
+|Open all levels |`c-kp+` |`ca-=`
+|Close all levels |`c-kp-` |`ca--`
+|===
+
+* `f9` or `kp*` opens the current headline's note. `esc` closes the note.
+* `c-c` copies the headline text or the open note. `c-v` or the terminal's
+  paste inserts one line into the headline or several lines into its note.
+  For characters outside code page 437, `otled` uses `iconv` and its own
+  substitutions to find a plain equivalent, such as `"` for a curly quote
+  or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
+* `a-c` runs SKPlus's _Go to Next Screen_. Typing always inserts. SKPlus's
+  _Options Insert Mode_ command has no key in `otled`.
+* `a-bksp` undoes the last change, including deleting a headline and its
+  descendants, joining, moving, pasting or replacing text. Press it again
+  to undo an earlier change. `as-bksp` redoes it. Inside a note these keys
+  act on the note. They replace SKPlus's single-headline undo (`c-q l`).
+
+=== Saving and recovery
+
+* `f2` saves the whole outline. `esc` leaves the editor from the outline.
+  Each save keeps the version it replaces beside the file as
+  `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
+* `a-h` lists what saves removed, newest first. `enter` brings the selected
+  headline back where it was, with its descendants and their notes.
+
+*Opening the same outline twice.* The first `otled` session can edit.
+A second opens the last saved outline with *Read-only* on the status line.
+You can browse, search, copy text, and export to a new file. To edit the
+latest version, close the writer and reopen the outline. An empty file such
+as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The system
+releases the lock when the writer exits, even after a crash.
+
+=== Blocks and hoisting
+
+* `f7` and `f8` mark the start and end of a block. `c-k l` marks a single
+  headline. `c-k c` copies the block after the cursor's headline, `c-k v`
+  moves it there, and `c-k y` deletes it.
+* `a-[` hoists the cursor's headline. Only that headline and its descendants
+  are in view, and commands and searches act within that view. `a-]` leaves
+  the hoist.
+* `c-k [` hoists a marked block. Each part shows its headline and
+  descendants. The editor refuses changes that cross between parts.
+* `c-k w` exports the marked block, the hoisted headlines, or the whole
+  outline to a new `.OTL` file. The destination name must be free.
+
+=== Find and replace
+
+* `c-q f` searches headlines and notes from the cursor. `c-l` finds the
+  next match. A match in a note opens its window. Press `esc` to close it
+  and `c-l` to continue. The same search keys work inside a note.
+* `c-q a` asks about each replacement through the end of the outline.
+  At the prompt, `a` replaces this match and all remaining matches. `q` ends
+  the operation.
+* `c-q o` sets the search options, including case, whole words, where to
+  start, and whether to search notes, hidden headlines or only the marked
+  block. Block sorting and sound-alike search are still unimplemented.
+
+=== URLs and WikiWords
+
+A headline shows `↗` when its note contains a web address (`http://` or
+`https://`), a `file://` address, or a local path beginning with `/` or `~/`.
+Press `a-u` to open it through `xdg-open`. When you paste a web address on a
+headline, you can put it straight into the note and omit the query string.
+
+A WikiWord has two or more capitals, as in `WikiWord` or `OTL`. It appears
+in amber when a headline begins with that word. Until then it has an amber
+underline. `OTLED_WIKI_COLOR` sets the color. With the cursor on a WikiWord,
+`a-u` goes to its headline or offers to create one when there is no URL to
+open. `a-left` goes back and `a-right` goes forward again.
+
+=== Dates and filters
+
+* `c-d` inserts the date, time and weekday (`20261205_1254 Sat`). `c-q u`
+  starts a new headline with them at the end of the outline.
+* Recognized time tags appear in cyan in a headline. `@261209` means December 9, 2026.
+  `@20261209` also works, and `@261209_1500` adds a time. `@<261209`
+  means before that day and `@>261209` means from then on. With the cursor
+  on a tag, the status line describes it, for example `deadline Fri Dec 11: 4d away`.
+* `@wed`, `@tomorrow` and `@12/9` turn into dates when the cursor leaves
+  the word. `@<wed` becomes a deadline. Other tags include `@bh` for local
+  business hours, `@bhe` for Eastern business hours, and `@spring` for the
+  season. `a-x` adds or removes the done mark (`@!261209`).
+* `a-f` offers _Now_, _Today_, _This week_, _Overdue_ and _Done this week_.
+  The chosen filter shows matching headlines with their descendants. In
+  that view tags are green when they hold under the filter and red when they
+  do not. `a-r` runs the filter again.
+
+== File format
+
+link:about_skplus/otl_file_format.md[about_skplus/otl_file_format.md] describes the format in full, with the
+evidence for each part: SideKick Plus's own load and save code, the files
+under `~/SKPLUS`, and test files run through the real program.
+link:testdata/skplus_features.OTL[testdata/skplus_features.OTL] is one of those test files.
+
+link:about_skplus/outliner_behavior.md[about_skplus/outliner_behavior.md] says what the outliner does where the
+handbook does not, and link:about_skplus/otled_differences.md[about_skplus/otled_differences.md] where `otled`
+departs from it on purpose.
+
+Run `tools/skplus-setup.sh` once to use these SideKick Plus tools.
+
+* `+tools/skplus-run.sh NAME INPUT.OTL [KEY...]+` runs the real outliner off
+  screen on a copy of a file, sends it the keys, and keeps what it saves and
+  shows under `target/skplus/out/`.
+* `+tools/skplus-record.sh CASE INPUT.OTL KEY...+` records such a run under
+  `testdata/cases/` as a test case the editor must replay: the saved file,
+  and the screen as text.
+* `tools/skplus-cases.py` lists the runs the format document and the recorded
+  cases rest on.
+* `tools/skdis.py` disassembles the outliner's code.
+
+== Storytime
+
+As someone who _actually used_ DOS-era outliners (and found them VERY
+useful, and lamented their passing from the scene), I have periodically pined
+for them over the ensuing decades, and have even taken stabs over the past
+4-5 yearrs at running Grandview 2.0 in DOSbox, and found it partially
+satisfying, but not compelling, in light of the integration challenges any
+DOSbox-hosted app presents (primarily, lack of host-OS-clipboard
+integration).
+
+Aside: in the past month (25.07), I tried using `Logseq` which was touted as
+one of the mainstream OSS "desktop" apps maintaining the legacy of DOS-era
+outliners (or perhaps more accurately as a inheritor of the later
+extrapolations of the direction taken by GV2: PIM = outliner w/spreadsheet?).
+The experience (running a 5yo app that appears to be somewhat popular) was
+poor.  And as a recovering C/C++ dev & firmware engineer, I took a dim view
+of the code bloat associated (to provide minimal functionality), which took
+contributing to that project off the table as a possible direction for me.
+
+In some respects I found the Sidekick Plus outliner (I'll call it SKPOTL)
+superior: simplicity (vs GV2 which added a bunch of PIM features which I
+never used) and (of all things) outline expand/collapse commands which work
+incrementally (vs GV2's which are "all levels at once"), plus a different
+"note editing" mode which might be more intuitive.  But it had been so very
+long since I had used SKPOTL, that most of my memories of actual capabilities
+beyond that had faded almost into oblivion.
+
+Days ago I ran SKPOTL for the first time in DOSbox (on Linux).  While I'm
+still toying with whether to actually use SKPOTL in anger, the answer depends
+in part on whether an ability to import and export data in .OTL files to the
+2025 world can be devised.  The creation of this simple utility, written with
+gpt-5's help, which (fully?) comprehends the .OTL file format, solves (albeit
+clumsily) the export problem.
+
+However, the more I use SKPOTL in DOSbox, and with this repo's capability
+established, I think the path of less resistance might be to recreate the
+SKPOTL app as a Rust TUI app (using https://github.com/ratatui/ratatui[Ratatui]?):
+
+.Cons
+* WTF???  Recreating org-mode/logseq/Workflowy (with far far fewer features)?
+
+.Pros
+* it appears to be a feasible 1-person part-time, AI-assisted project.
+* low bar: SKPOTL file format is fairly simple but seems capable of supporting most needs "as is", and "support" for it is already almost done.
+* ratatui is likely to be a complete solution to the TUI dev challenge.
+* Another rust crate is sure to offer host-OS-clipboard integration.
+
+.Base Feature-list
+* OTL file read/write
+* import/export foreign structured content types, e.g. markdown (JSON?).
+* TUI rendering of OTL file.
+* Headline-text editing
+* Headline (OTL structure) modify-in-place commands (eg collapse/expand)
+* Headline (OTL structure) reorganization commands (eg move tree)
+* Note-text editing
+* host-OS-clipboard integration.
+
+.Extra Feature-list
+* URL recognition (hiding) and "execution" (`xdg_open`/`start`?)
+
+
+----
+                                                      ch8 Outlook                         ch7 Notepad
+                                                      |       Outlook Cmd Diagram          |
+                                                      |       |   ch13 Installing          |
+                                                      |       |   |       ch14 Changing    |
+                                                      |       |   |       |       ch15 DYO |
+                                                      |       |   |       |       |        |
+cutpdf Borland.Sidekick.Plus.Owners.Handbook.1988.pdf 145-172,444,317-354,359-360,411-414,125-144
+----
