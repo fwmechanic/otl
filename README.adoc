@@ -80,7 +80,8 @@ and make, cut, join, delete, promote, demote or move headlines.
 
 === Saving and recovery
 
-* `f2` saves the whole outline. `esc` leaves the editor from the outline.
+* `f2` saves the whole outline. In the headline view, `esc` saves any
+  unsaved changes and exits. In an open note, `esc` closes the note.
   Each save keeps the version it replaces beside the file as
   `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
 * `a-h` lists what saves removed, newest first. `enter` brings the selected
@@ -122,14 +123,24 @@ releases the lock when the writer exits, even after a crash.
 
 A headline shows `↗` when its note contains a web address (`http://` or
 `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
-Press `a-u` to open it through `xdg-open`. When you paste a web address on a
-headline, you can put it straight into the note and omit the query string.
+The address can appear anywhere in the note. Press `a-u` to open it through
+`xdg-open`.
 
-A WikiWord has two or more capitals, as in `WikiWord` or `OTL`. It appears
-in amber when a headline begins with that word. Until then it has an amber
-underline. `OTLED_WIKI_COLOR` sets the color. With the cursor on a WikiWord,
-`a-u` goes to its headline or offers to create one when there is no URL to
-open. `a-left` goes back and `a-right` goes forward again.
+When a paste into a headline or note includes a web URL with a query,
+`S` strips the query and `K` or `enter` keeps it. With several queries,
+`A` strips all remaining queries and `N` keeps them. Stripping preserves
+any `#fragment`.
+
+A WikiWord has two or more capitals, as in `WikiWord` or `OTL`. A headline
+defines a WikiWord when it begins with that word. A reference to a defined
+WikiWord appears in amber. An undefined WikiWord gets an amber underline.
+`OTLED_WIKI_COLOR` sets the color. When the cursor is on or just after a reference in headline text, the first
+word of each visible defining headline appears in reverse video in the
+WikiWord color.
+
+With the cursor on a WikiWord reference, `a-u` goes to its headline or
+offers to create one when there is no URL to open. `a-left` goes back and
+`a-right` goes forward again.
 
 === Dates and filters
 
