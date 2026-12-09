@@ -677,15 +677,19 @@ is an ordinary note.
 - A paste on a headline that is one URL and nothing else asks "URL: into the
   note? (Y/N)", or "Path: into the note? (Y/N)" for a local path. `Y` puts
   it at the end of the headline's note, on a line of its own; `N` or `esc`
-  puts it into the headline's text at the cursor, as any pasted line. With
-  a note's window open nothing is asked.
-- A pasted web address with a `?` in it has a third answer. What follows the
-  first `?` is its query string: in a shop's link mostly tracking, in many
-  others the address itself, so otled offers and does not decide. The
-  question shows how it starts, its first eight characters: "URL: into the
-  note? (Y/N, S strips ?tag=abc...)". `S` puts the URL up to the `?` where
-  `Y` would put the whole, and the status line says how many characters were
-  left out. A `file://` address and a path have no such answer.
+  puts it into the headline's text at the cursor, as any pasted line. An
+  open note takes the paste at the cursor.
+- A paste into the outline or a note offers to strip the query from each
+  `http://` or `https://` address, including addresses in prose. The preview
+  shows the address and query, shortened to fit. `S` strips the current
+  query, and `K` or `enter` keeps it. With several queries, `A` strips
+  all remaining queries and `N` keeps all remaining queries. `esc` cancels
+  the paste while reviewing queries.
+- Stripping removes the `?` and query text and preserves any `#fragment`.
+  A `?` inside a fragment, a file URL, or a local path is left alone.
+  Once the queries have been reviewed, a single URL pasted on a headline
+  still gets the destination question. All choices are applied in one
+  paste, so one undo takes them back together.
 - A URL longer than a line of a note, 248 characters, is pasted all the
   same, where any other word that long is refused: it goes on lines of its
   own, cut after each 248 characters. otled reads it as one again, because

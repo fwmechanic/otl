@@ -111,25 +111,17 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
             text.extend_from_slice(&lines[*row].as_ref()[on.clone()]);
         }
         // What is right behind it and not part of it.
-        while let Some(&end) = text.last() {
-            let open = match end {
-                b'.' | b',' => None,
-                b')' => Some(b'('),
-                b']' => Some(b'['),
-                b'}' => Some(b'{'),
-                b'>' => Some(b'<'),
-                _ => break,
-            };
-            let count = |byte: u8| text.iter().filter(|&&b| b == byte).count();
-            if open.is_some_and(|open| count(open) >= count(end)) {
+        let end = address_end(&text);
+        let mut extra = text.len() - end;
+        text.truncate(end);
+        while extra > 0 {
+            let (_, on) = parts.last_mut().expect("it has a part");
+            if extra < on.len() {
+                on.end -= extra;
                 break;
             }
-            text.pop();
-            let (_, on) = parts.last_mut().expect("it has a part");
-            on.end -= 1;
-            if on.start == on.end {
-                parts.pop();
-            }
+            extra -= on.len();
+            parts.pop();
         }
         // Go on behind it. (Its start ends in a `/`, which is never taken
         // away, so it has a part.)
@@ -143,6 +135,26 @@ pub fn urls<L: AsRef<[u8]>>(lines: &[L]) -> Vec<Url> {
         }
     }
     found
+}
+
+/// The end of an address before adjacent prose punctuation.
+fn address_end(mut text: &[u8]) -> usize {
+    while let Some(&end) = text.last() {
+        let open = match end {
+            b'.' | b',' => None,
+            b')' => Some(b'('),
+            b']' => Some(b'['),
+            b'}' => Some(b'{'),
+            b'>' => Some(b'<'),
+            _ => break,
+        };
+        let count = |byte: u8| text.iter().filter(|&&b| b == byte).count();
+        if open.is_some_and(|open| count(open) >= count(end)) {
+            break;
+        }
+        text = &text[..text.len() - 1];
+    }
+    text.len()
 }
 
 /// The URLs in a note as the file holds it, its lines ending in CR LF.
@@ -163,16 +175,43 @@ pub fn addresses(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        match scheme_at(bytes, at) {
-            Some(_) => {
-                let end = word_end(bytes, at);
-                found.push(at..end);
-                at = end;
+        let has_scheme = scheme_at(bytes, at).is_some();
+        let local_path = || {
+            path_at(bytes, at).is_some()
+                || (at > 0
+                    && !bytes[at - 1].is_ascii()
+                    && path_at(&bytes[at..], 0).is_some()
+                    && text[..at].ends_with(char::is_whitespace))
+        };
+        if has_scheme || local_path() {
+            let end = text[at..]
+                .find(|ch: char| ch.is_whitespace() || ch.is_control())
+                .map_or(text.len(), |end| at + end);
+            if has_scheme {
+                let mut end_of_address = end;
+                if let Some(quote) = closing_quote(&text[..at]) {
+                    let bare = &text[at..at + address_end(&bytes[at..end])];
+                    if let Some(unquoted) = bare.strip_suffix(quote) {
+                        end_of_address = at + unquoted.len();
+                    }
+                }
+                found.push(at..end_of_address);
             }
-            None => at += 1,
+            at = end;
+        } else {
+            at += 1;
         }
     }
     found
+}
+
+fn closing_quote(before: &str) -> Option<char> {
+    match before.chars().next_back()? {
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        quote @ ('"' | '\'') => Some(quote),
+        _ => None,
+    }
 }
 
 /// Whether a text is one URL and nothing else: a pasted one, or one that is
@@ -232,11 +271,31 @@ pub fn local_path(url: &str, home: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Where the query string of a web address starts: at its first `?`. It is
-/// what a shop's link is long by, and in other links it is the address
-/// itself, so otled only offers to leave it out.
-pub fn query_start(url: &str) -> Option<usize> {
-    url.find('?').filter(|_| is_web(url))
+/// Where each pasted web address and its query are in the original text.
+/// The query includes its question mark and ends before any fragment.
+pub fn pasted_queries(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
+    let trimmed = text.trim();
+    let offset = text.len() - text.trim_start().len();
+    let standalone = is_url(trimmed);
+    addresses(trimmed)
+        .into_iter()
+        .filter_map(move |mut address| {
+            let quoted = closing_quote(&trimmed[..address.start])
+                .is_some_and(|quote| trimmed[address.end..].starts_with(quote));
+            if !standalone && !quoted {
+                address.end = address.start + address_end(trimmed[address.clone()].as_bytes());
+            }
+            let url = &trimmed[address.clone()];
+            if !is_web(url) {
+                return None;
+            }
+            let end = address.start + url.find('#').unwrap_or(url.len());
+            let start = address.start + trimmed[address.start..end].find('?')?;
+            Some((
+                address.start + offset..address.end + offset,
+                start + offset..end + offset,
+            ))
+        })
 }
 
 /// A URL as the lines a note can hold: cut after each `MAX_LINE_CHARS`
@@ -339,13 +398,33 @@ mod tests {
 
     #[test]
     fn only_a_web_address_has_a_query_string() {
-        assert_eq!(query_start("https://a.example/x?tag=1&y=2#top"), Some(19));
-        assert_eq!(query_start("HTTP://a.example/?"), Some(17));
-        assert_eq!(query_start("https://a.example/x"), None);
-        assert_eq!(query_start("file:///tmp/what?.txt"), None);
-        assert_eq!(query_start("/tmp/what?.txt"), None);
+        let text = " \u{a0} (HTTPS://a.example/x?a=1#top?tab), https://b.example/?, https://c.example/#top?tab file:///tmp/what?.txt /tmp/what?.txt ";
+        let matches: Vec<_> = pasted_queries(text)
+            .map(|(url, query)| (&text[url], &text[query]))
+            .collect();
+        assert_eq!(
+            matches,
+            [
+                ("HTTPS://a.example/x?a=1#top?tab", "?a=1"),
+                ("https://b.example/?", "?")
+            ]
+        );
+        let standalone = "  https://a.example/x?q=. ";
+        assert_eq!(
+            pasted_queries(standalone)
+                .map(|(_, q)| &standalone[q])
+                .next(),
+            Some("?q=.")
+        );
         assert!(is_web("https://a.example") && is_web("HTTP://a.example"));
         assert!(!is_web("file:///x") && !is_web("/x") && !is_web("http"));
+    }
+
+    #[test]
+    fn pasted_query_ranges_leave_prose_quotes_and_spacing() {
+        let text = "See \"https://a.example/?x=1\", ‘https://b.example/?y=2.’ and https://c.example/?z=3\u{a0}https://d.example/?v=4.\u{a0}/tmp/https://e.example/?u=5";
+        let queries: Vec<_> = pasted_queries(text).map(|(_, q)| &text[q]).collect();
+        assert_eq!(queries, ["?x=1", "?y=2.", "?z=3", "?v=4"]);
     }
 
     #[test]

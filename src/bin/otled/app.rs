@@ -22,6 +22,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -35,10 +36,7 @@ enum Asking {
     Abandon,
     /// A save when the file is no longer what otled read or wrote; then leave or not.
     Overwrite { leave: bool },
-    /// A URL was pasted on a headline (`App::pasted_url`): Y puts it into the
-    /// headline's note, N into its text like any other pasted line. A web
-    /// address with a query string has a third answer: S puts it into the note
-    /// without that.
+    /// Y puts a standalone URL into the headline's note. N pastes it as text.
     UrlIntoNote,
     /// `a-u` on a WikiWord that no headline begins with (`App::wiki_word`):
     /// Y makes the headline, at the outline's end.
@@ -61,9 +59,52 @@ impl Listed {
     }
 }
 
-/// How much of a pasted URL's query string the question shows, so that one
-/// can tell tracking (`?tag=`, `?utm_source=`) from an address (`?v=`, `?q=`).
-const QUERY_SHOWN: usize = 8;
+/// A paste awaiting choices. All ranges refer to the original pasted text.
+struct QueryReview {
+    text: String,
+    queries: Vec<(Range<usize>, Range<usize>)>,
+    next: usize,
+    strip: Vec<Range<usize>>,
+}
+
+impl QueryReview {
+    fn preview(&self, width: usize) -> String {
+        let (url, query) = &self.queries[self.next];
+        let count = format!("{}/{} ", self.next + 1, self.queries.len());
+        let room = width.saturating_sub(count.len() + 1);
+        let address = &self.text[url.start..query.start];
+        let address = address.split_once("://").map_or(address, |(_, host)| host);
+        let short = |text: &str, width| {
+            let mut chars = text
+                .chars()
+                .map(|c| if c.is_ascii_graphic() { c } else { '?' });
+            let mut shown: String = chars.by_ref().take(width).collect();
+            if chars.next().is_some() && shown.pop().is_some() {
+                shown.push('…');
+            }
+            shown
+        };
+        let address = short(address, room * 3 / 5);
+        let query = short(&self.text[query.clone()], room - address.chars().count());
+        format!("{count}{address} {query}")
+    }
+
+    fn finish(self) -> (String, usize) {
+        if self.strip.is_empty() {
+            return (self.text, 0);
+        }
+        let mut kept = String::with_capacity(self.text.len());
+        let mut start = 0;
+        let mut removed = 0;
+        for query in self.strip {
+            kept.push_str(&self.text[start..query.start]);
+            removed += self.text[query.clone()].chars().count();
+            start = query.end;
+        }
+        kept.push_str(&self.text[start..]);
+        (kept, removed)
+    }
+}
 
 /// What a pasted URL is called: a local path is a path.
 fn kind(url: &str) -> &'static str {
@@ -778,7 +819,8 @@ pub struct App {
     lost: Option<LostList>,
     lost_page: usize,
     /// A URL pasted on a headline, while `Asking::UrlIntoNote` is open.
-    pasted_url: Option<String>,
+    pasted_url: Option<(String, usize)>,
+    query_review: Option<QueryReview>,
     /// The WikiWord that has no headline, while `Asking::MakeHeadline` is open.
     wiki_word: Option<String>,
     /// What opens a URL: the desktop, through xdg-open.
@@ -856,6 +898,7 @@ impl App {
             lost: None,
             lost_page: 1,
             pasted_url: None,
+            query_review: None,
             wiki_word: None,
             // No test ever reaches the desktop: each gives its own opener and
             // its own clipboard.
@@ -929,25 +972,107 @@ impl App {
             || self.urls.is_some()
             || self.lost.is_some()
             || self.filters.is_some();
-        if list || self.asking.is_some() || self.ed.notice().is_some() {
+        if list
+            || self.asking.is_some()
+            || self.query_review.is_some()
+            || self.ed.notice().is_some()
+        {
             return;
         }
         if self.file.read_only_reason().is_some() && self.ed.prompt().is_none() {
             return self.refuse_read_only();
         }
         self.message.clear();
+        if self.ed.prompt().is_none() {
+            let queries: Vec<_> = url::pasted_queries(text).collect();
+            if !queries.is_empty() {
+                self.query_review = Some(QueryReview {
+                    text: text.to_owned(),
+                    queries,
+                    next: 0,
+                    strip: Vec::new(),
+                });
+                return;
+            }
+        }
+        self.place_paste(text, 0);
+    }
+
+    fn place_paste(&mut self, text: &str, stripped: usize) {
         let (text, plain) = self.plain(text);
-        let text = &text[..];
         self.made_plain = plain;
         let on_headline = self.ed.note().is_none() && self.ed.current().is_some();
         if on_headline && self.ed.prompt().is_none() && is_url(text.trim()) {
-            self.pasted_url = Some(text.trim().to_string());
+            self.pasted_url = Some((text.trim().to_owned(), stripped));
             self.asking = Some(Asking::UrlIntoNote);
             return;
         }
+        self.apply_paste(&text, false, stripped);
+    }
+
+    fn query_review_key(&mut self, key: Key) {
+        if key.ctrl || key.alt {
+            return;
+        }
+        let Some(review) = self.query_review.as_mut() else {
+            return;
+        };
+        let multiple = review.queries.len() > 1;
+        let (strip, rest) = match key.base {
+            Base::Char('s' | 'S') => (true, false),
+            Base::Char('k' | 'K') | Base::Enter => (false, false),
+            Base::Char('a' | 'A') if multiple => (true, true),
+            Base::Char('n' | 'N') if multiple => (false, true),
+            Base::Esc => {
+                self.query_review = None;
+                return self.say("Paste canceled");
+            }
+            _ => return,
+        };
+        let end = if rest {
+            review.queries.len()
+        } else {
+            review.next + 1
+        };
+        if strip {
+            review.strip.extend(
+                review.queries[review.next..end]
+                    .iter()
+                    .map(|(_, query)| query.clone()),
+            );
+        }
+        review.next = end;
+        if end == review.queries.len() {
+            let (text, stripped) = self
+                .query_review
+                .take()
+                .expect("paste under review")
+                .finish();
+            self.place_paste(&text, stripped);
+        }
+    }
+
+    fn apply_paste(&mut self, text: &str, into_note: bool, stripped: usize) {
         self.ed.set_clock(Clock::of((self.now)()));
-        let pasted = self.ed.paste(text);
-        self.say_pasted(pasted, None);
+        let pasted = if into_note {
+            self.ed.paste_url(text)
+        } else {
+            self.ed.paste(text)
+        };
+        let went_in = matches!(pasted, Ok(Pasted::AtCursor { .. } | Pasted::InNote { .. }));
+        self.say_pasted(pasted, into_note.then(|| kind(text)));
+        if stripped > 0 && went_in {
+            let removed = if stripped == 1 {
+                "1 character".to_owned()
+            } else {
+                format!("{stripped} characters")
+            };
+            if self.message.is_empty() {
+                self.say(format!("Pasted with {removed} removed from URLs"));
+            } else {
+                self.message += &format!(". Removed {removed} from URLs");
+            }
+        }
     }
 
     /// A text to paste, with each character that an .OTL file cannot hold in
@@ -1022,19 +1147,10 @@ impl App {
                 format!("No headline begins with {word}. Make one? (Y/N)")
             }
             Asking::UrlIntoNote => {
-                let url = self.pasted_url.as_deref().unwrap_or_default();
-                let answers = match url::query_start(url) {
-                    Some(at) => {
-                        let query = &url[at..];
-                        let shown: String = query.chars().take(QUERY_SHOWN).collect();
-                        let more = if shown.len() < query.len() { "..." } else { "" };
-                        format!("Y/N, S strips {shown}{more}")
-                    }
-                    None => "Y/N".to_string(),
-                };
+                let url = self.pasted_url.as_ref().map_or("", |(url, _)| url);
                 let kind = kind(url);
                 let kind = kind[..1].to_uppercase() + &kind[1..];
-                format!("{kind}: into the note? ({answers})")
+                format!("{kind}: into the note? (Y/N)")
             }
         }
     }
@@ -1127,6 +1243,9 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        if self.query_review.is_some() {
+            return self.query_review_key(key);
+        }
         // While the list of keys is up, a key turns its pages, if it has more
         // than one, or takes it away, and does nothing else.
         if let Some(page) = self.help {
@@ -1204,16 +1323,9 @@ impl App {
             return self.lost_key(key);
         }
         if let Some(asking) = self.asking {
-            // S, where the question offers it: as Y, without the query string.
-            let query = match asking {
-                Asking::UrlIntoNote => self.pasted_url.as_deref().and_then(url::query_start),
-                _ => None,
-            };
-            let strip = query.filter(|_| matches!(key.base, Base::Char('s' | 'S')));
             let yes = match key.base {
                 Base::Char('y' | 'Y') => true,
                 Base::Char('n' | 'N') | Base::Esc => false,
-                _ if strip.is_some() => true,
                 _ => return,
             };
             self.asking = None;
@@ -1226,20 +1338,8 @@ impl App {
                     self.say(format!("Made the headline {word}, at the outline's end"));
                 }
                 (Asking::UrlIntoNote, _) => {
-                    let mut url = self.pasted_url.take().unwrap_or_default();
-                    let left_out = strip.map_or(0, |at| url[at..].chars().count());
-                    url.truncate(strip.unwrap_or(url.len()));
-                    let pasted = match yes {
-                        true => self.ed.paste_url(&url),
-                        false => self.ed.paste(&url),
-                    };
-                    self.say_pasted(pasted, yes.then(|| kind(&url)));
-                    if strip.is_some() && !self.refused {
-                        let left_out = match left_out {
-                            1 => "1 character".to_string(),
-                            n => format!("{n} characters"),
-                        };
-                        self.message += &format!("; left out {left_out}");
+                    if let Some((url, stripped)) = self.pasted_url.take() {
+                        self.apply_paste(&url, yes, stripped);
                     }
                 }
                 (_, false) => {}
@@ -1589,6 +1689,25 @@ impl App {
         let (width, height) = (usize::from(area.width), usize::from(area.height));
         if height < 3 || width < 20 {
             return; // too small to show an outline in
+        }
+        if let Some(review) = &self.query_review {
+            let actions = if width >= 36 {
+                "S strip  K/Enter keep  Esc cancel"
+            } else {
+                "S strip  K keep"
+            };
+            let mut lines = vec![Line::styled(actions, self.look.title)];
+            if review.queries.len() > 1 {
+                let bulk = if width >= 29 {
+                    "A strip rest  N keep rest"
+                } else {
+                    "A all  N none"
+                };
+                lines.push(Line::styled(bulk, self.look.title));
+            }
+            lines.push(Line::raw(review.preview(width)));
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
         }
         self.ed.set_size(height - 1, width);
 
@@ -3206,6 +3325,7 @@ mod tests {
         // In an address a character is written as the address has it, and
         // the tool is not asked: any other character would lead elsewhere.
         app.paste("at https://ex.org/\u{160}koda?q=5\u{20ac} \u{2022}\nmore");
+        keys(&mut app, "k");
         assert_eq!(*asked.borrow(), [vec!['\u{2022}']]);
         assert_eq!(
             app.message,
@@ -3237,7 +3357,10 @@ mod tests {
         // An address needs no tool: pasted alone on a headline, it asks where
         // it is to go, as any address.
         app.paste("https://ex.org/\u{160}");
-        assert_eq!(app.pasted_url.as_deref(), Some("https://ex.org/%C5%A0"));
+        assert_eq!(
+            app.pasted_url.as_ref().map(|(url, _)| url.as_str()),
+            Some("https://ex.org/%C5%A0")
+        );
         assert_eq!(app.asking, Some(Asking::UrlIntoNote));
     }
 
@@ -4646,77 +4769,109 @@ mod tests {
         app.paste("http://g.example");
         assert!(app.asking.is_none());
         assert_eq!(app.ed.urls(), ["http://g.example"]);
-        app.paste(" http://h.example/x?tag=1");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls()[1], "http://h.example/x?tag=1");
     }
 
-    /// A pasted web address with a query string, the part from its first `?`
-    /// on: the question offers to leave that out, and shows how it starts.
     #[test]
     fn a_pasted_url_can_go_in_without_its_query_string() {
         let (mut app, _scratch) = app("url-query");
-        let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3";
+        let shop = "https://shop.example/item/123?tag=abc-20&ref=sr_1_3#details";
         app.paste(shop);
-        let row = draw(&mut app, 90, 6).rows[0].clone();
-        assert!(
-            row.contains("═ URL: into the note? (Y/N, S strips ?tag=abc...)   ═"),
-            "{row}"
-        );
-        // S: the URL up to the ? goes where Y would put the whole.
+        let shown = draw(&mut app, 80, 6);
+        assert!(shown.rows[0].contains("S strip  K/Enter keep"));
+        assert!(shown.rows[1].contains("shop.example/item/123 ?tag=abc-20"));
         keys(&mut app, "x s");
-        assert!(app.asking.is_none());
-        assert_eq!(app.ed.urls(), ["https://shop.example/item/123"]);
-        assert_eq!(
-            app.message,
-            "Pasted the URL into the note; left out 22 characters"
-        );
-        assert!(!app.refused);
-        // Y and N take it whole.
-        app.paste(shop);
+        assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+        assert!(!app.ed.changed());
         keys(&mut app, "y");
-        assert_eq!(app.ed.urls()[1], shop);
-        assert_eq!(app.message, "Pasted the URL into the note");
+        assert_eq!(app.ed.urls(), ["https://shop.example/item/123#details"]);
+        assert!(app.message.contains("Removed 22 characters"));
+
         app.paste(shop);
-        keys(&mut app, "n");
-        assert!(app.ed.headlines()[0].text.starts_with(shop.as_bytes()));
-        // A short one shows whole, and a ? at the very end is one character.
-        app.paste("https://video.example/watch?v=abc");
-        let row = draw(&mut app, 90, 6).rows[0].clone();
-        assert!(row.contains("(Y/N, S strips ?v=abc)"), "{row}");
-        keys(&mut app, "esc");
+        keys(&mut app, "enter y");
+        assert_eq!(app.ed.urls()[1], shop);
         app.paste("https://a.example/x?");
-        assert!(draw(&mut app, 90, 6).rows[0].contains("(Y/N, S strips ?)"));
-        keys(&mut app, "S");
-        assert_eq!(
-            app.message,
-            "Pasted the URL into the note; left out 1 character"
+        keys(&mut app, "s n");
+        assert!(app.ed.headlines()[0]
+            .text
+            .starts_with(b"https://a.example/xA top"));
+        assert!(
+            app.message.contains("Removed 1 character")
+                || app.message.contains("1 character removed")
         );
-        // Cut into lines, both are said.
-        app.paste(&format!(
-            "https://b.example/{}?utm_source=x",
-            "y".repeat(300)
-        ));
+
+        let long = format!("https://b.example/{}?utm_source=x", "y".repeat(300));
+        app.paste(&long);
+        let shown = draw(&mut app, 58, 6);
+        assert!(shown.rows[1].contains("b.example/"));
+        assert!(shown.rows[1].contains("?utm_source=x"));
+        keys(&mut app, "s y");
+        assert!(app.message.contains("cut into 2 lines"));
+        assert_eq!(app.ed.urls()[2], long.split_once('?').unwrap().0);
+
+        for whole in [
+            "https://c.example/#top?tab=1",
+            "file:///tmp/what?.txt",
+            "~/notes/what?.txt",
+        ] {
+            app.paste(whole);
+            assert!(app.query_review.is_none());
+            assert_eq!(app.asking, Some(Asking::UrlIntoNote));
+            keys(&mut app, "s y");
+        }
+        assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
+    }
+
+    #[test]
+    fn pasted_queries_are_reviewed_in_order_and_the_paste_is_one_edit() {
+        let (mut app, _scratch) = app("mixed-queries");
+        keys(&mut app, "f9");
+        let text = "See (https://a.example/x?a=1#top), https://b.example/x?b=2, and https://c.example/x?c=3.";
+        let original = app.ed.to_otl();
+        for (answers, expected) in [
+            ("s n", "See (https://a.example/x#top), https://b.example/x?b=2, and https://c.example/x?c=3."),
+            ("k a", "See (https://a.example/x?a=1#top), https://b.example/x, and https://c.example/x."),
+            ("a", "See (https://a.example/x#top), https://b.example/x, and https://c.example/x."),
+            ("n", text),
+        ] {
+            app.paste(text);
+            let shown = draw(&mut app, 20, 3);
+            assert!(shown.rows[0].contains("S strip  K keep"));
+            assert!(shown.rows[1].contains("A all  N none"));
+            assert!(shown.rows[2].contains("1/3"));
+            assert_eq!(app.ed.to_otl(), original);
+            keys(&mut app, answers);
+            assert!(app.query_review.is_none());
+            let note = app.ed.headlines()[0].note.clone().unwrap();
+            let note = String::from_utf8(note).unwrap();
+            assert_eq!(note.trim_end_matches("\r\n").replace("\r\n", " "), expected);
+            keys(&mut app, "a-bksp");
+            assert_eq!(app.ed.to_otl(), original);
+        }
+        app.paste(text);
+        keys(&mut app, "s");
+        assert!(draw(&mut app, 80, 6).rows[2].contains("2/3 b.example/x"));
+        app.paste("another paste");
+        keys(&mut app, "esc");
+        assert!(app.query_review.is_none());
+        assert_eq!(app.ed.to_otl(), original);
+
+        app.plainer = Box::new(|chars| {
+            assert_eq!(chars, ['“', '”']);
+            Some(vec!["\"".into(), "\"".into()])
+        });
+        app.paste("See “https://a.example/x?a=1#top”.");
         keys(&mut app, "s");
         assert_eq!(
-            app.message,
-            "Pasted the URL into the note, cut into 2 lines; left out 13 characters"
+            app.ed.headlines()[0].note.as_deref(),
+            Some(&b"See \"https://a.example/x#top\"."[..])
         );
-        // Without a ? the question is as it was, and S is no answer. Only a
-        // web address has a query string.
-        for whole in ["https://c.example/x", "file:///tmp/what?.txt"] {
-            app.paste(whole);
-            assert!(draw(&mut app, 90, 6).rows[0].contains("═ URL: into the note? (Y/N)   ═"));
-            keys(&mut app, "s");
-            assert!(app.asking.is_some());
-            keys(&mut app, "esc");
-        }
-        // A local path is asked about as a path.
-        app.paste("~/notes/what?.txt");
-        assert!(draw(&mut app, 90, 6).rows[0].contains("═ Path: into the note? (Y/N)   ═"));
-        keys(&mut app, "s y");
-        assert_eq!(app.message, "Pasted the path into the note");
-        assert_eq!(app.ed.urls().last().unwrap(), "~/notes/what?.txt");
+        keys(&mut app, "a-bksp");
+
+        // A paste into a search field leaves the query as part of the search.
+        keys(&mut app, "c-q f");
+        app.paste("https://a.example/x?a=1");
+        assert!(app.query_review.is_none());
+        assert!(draw(&mut app, 80, 6).rows[0].contains("Find: https://a.example/x?a=1"));
     }
 
     /// `c-c` hands the text of the cursor's headline, or the open note, to the
