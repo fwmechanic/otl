@@ -313,6 +313,50 @@ fn date_text(time: SystemTime) -> String {
     )
 }
 
+/// A line of the log of the keys (`KEYLOG`): the time; what the terminal
+/// sent, as crossterm gives it; the key that otled took it for, or `-` for
+/// what is none (a modifier alone, a release); and what the editor has after
+/// it: the cursor's headline with a `|` at the cursor, the word behind an `@`
+/// that the cursor is at, and what the status line says. Of a paste the log
+/// has the length only.
+fn log_line(event: &Event, key: Option<Key>, ed: &Editor, said: &str, time: SystemTime) -> String {
+    let at = local(time);
+    let millis = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_millis());
+    let sent = match event {
+        Event::Key(ev) => format!(
+            "{:?} {:?} {:?} {:?}",
+            ev.code, ev.modifiers, ev.kind, ev.state
+        ),
+        Event::Paste(text) => format!("Paste of {} characters", text.chars().count()),
+        other => format!("{other:?}"),
+    };
+    let key = key.map_or("-".to_string(), |key| key.to_string());
+    let shown = |text: &[u8]| String::from_utf8_lossy(text).into_owned();
+    let has = match ed.typing() {
+        Some(typing) => {
+            // Beyond the text's end the cursor is behind spaces that are in
+            // no text yet.
+            let (text, pos) = (typing.text, typing.pos);
+            let (before, behind) = text.split_at(pos.min(text.len()));
+            let spaces = " ".repeat(pos.saturating_sub(text.len()));
+            let word = typing.word.map_or("at no word".to_string(), |word| {
+                format!("at the word {:?}", shown(word))
+            });
+            format!(
+                "{:?} {word}",
+                format!("{}{spaces}|{}", shown(before), shown(behind))
+            )
+        }
+        None => "no headline's text".to_string(),
+    };
+    format!(
+        "{:02}:{:02}:{:02}.{millis:03}  {sent}  => {key}  => {has}  says {said:?}",
+        at.hour, at.minute, at.second
+    )
+}
+
 /// How long the desktop's tool has to hand the clipboard over.
 #[cfg_attr(test, allow(dead_code))]
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
@@ -386,6 +430,11 @@ const RULE_STRENGTH: f32 = 0.5;
 const PALE_STRENGTH: f32 = 0.5;
 /// The variable that names another color for the WikiWords than amber.
 const WIKI_COLOR: &str = "OTLED_WIKI_COLOR";
+/// The variable that names a file for a log of the keys: a line for each
+/// thing the terminal sent, with the key that otled took it for and what
+/// became of the cursor's headline. For a question about a key that did not
+/// do what it does in the tests.
+const KEYLOG: &str = "OTLED_KEYLOG";
 
 /// The color that such a variable names: `#rrggbb`, or one of the terminal's
 /// own colors by its name (`cyan`, `lightred`, `bright blue`) or its number.
@@ -724,6 +773,8 @@ pub struct App {
     made_plain: Plain,
     /// The clock for the time and date that `c-d` types; the tests set it.
     now: fn() -> SystemTime,
+    /// The log of the keys, if `OTLED_KEYLOG` named a file for it.
+    keylog: Option<std::fs::File>,
     leaving: bool,
 }
 
@@ -746,6 +797,19 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
         match named_color(&name) {
             Some(color) => app.look = app.look.with_wiki_color(color),
             None => app.refuse(format!("{WIKI_COLOR}: \"{name}\" is no color")),
+        }
+    }
+    if let Ok(log) = std::env::var(KEYLOG) {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log);
+        match opened {
+            Ok(file) => {
+                app.keylog = Some(file);
+                app.say(format!("Logging the keys to {log}"));
+            }
+            Err(why) => app.refuse(format!("{KEYLOG}: {log}: {why}")),
         }
     }
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
@@ -792,6 +856,7 @@ impl App {
             plainer: Box::new(|_| None),
             made_plain: Plain::default(),
             now: SystemTime::now,
+            keylog: None,
             leaving: false,
         }
     }
@@ -811,14 +876,24 @@ impl App {
     fn run(&mut self, terminal: &mut Terminal<impl Backend<Error = io::Error>>) -> io::Result<()> {
         while !self.leaving {
             terminal.draw(|frame| self.draw(frame))?;
-            match event::read()? {
-                Event::Key(ev) => {
-                    if let Some(key) = term::key_of(&ev) {
+            let event = event::read()?;
+            let key = match &event {
+                Event::Key(ev) => term::key_of(ev),
+                _ => None,
+            };
+            match &event {
+                Event::Key(_) => {
+                    if let Some(key) = key {
                         self.key(key);
                     }
                 }
-                Event::Paste(text) => self.paste(&text),
+                Event::Paste(text) => self.paste(text),
                 _ => {}
+            }
+            if let Some(log) = &mut self.keylog {
+                // A log that cannot be written is no reason to stop.
+                let line = log_line(&event, key, &self.ed, &self.message, (self.now)());
+                let _ = writeln!(log, "{line}");
             }
             if let Some(text) = self.copied.take() {
                 term::copy_out(&text)?;
@@ -1223,7 +1298,7 @@ impl App {
             Outcome::NoFilter => self.refuse("No filter has run yet"),
             Outcome::Unknown(key) => self.refuse(format!("{key} is not a command in this version")),
         }
-        // A typed word that was to become a date, and stayed as it is.
+        // A word that was to become a date, and stayed as it is.
         if self.ed.date_unfit() && self.message.is_empty() {
             self.refuse("No room for the date: a headline holds 254 characters");
         }
@@ -3592,8 +3667,8 @@ mod tests {
     }
 
     /// A word typed behind `@` becomes the date it stands for by this
-    /// machine's clock, at the first key that does not go on with it, and
-    /// `a-bksp` gives the word back.
+    /// machine's clock, when the cursor leaves it, and `a-bksp` gives the
+    /// word back until the cursor leaves it again.
     #[test]
     fn a_typed_word_becomes_its_date_by_this_machine_s_clock() {
         let (mut app, _scratch) = app("tag-date");
@@ -3614,15 +3689,20 @@ mod tests {
             row.ends_with(&format!("A top @{today} @{tomorrow}")),
             "{row}"
         );
-        // The date is a change of its own, and the word stays as typed.
+        // The date is a change of its own: `a-bksp` takes it back, with
+        // the cursor at the word, which is its date again when the cursor
+        // leaves it.
         keys(&mut app, "up a-bksp");
         assert_eq!(text(&app, 0), format!("A top @{today} @tomorrow"));
-        keys(&mut app, "down up");
-        assert_eq!(text(&app, 0), format!("A top @{today} @tomorrow"));
-        // A pasted word is not typed, and a paste ends a typed one.
-        keys(&mut app, "down end space @ t o d a y");
+        keys(&mut app, "down");
+        assert_eq!(text(&app, 0), format!("A top @{today} @{tomorrow}"));
+        // A paste finds the date made of the word that the cursor is at,
+        // and leaves the cursor at the word that it ends with.
+        keys(&mut app, "end space @ t o d a y");
         app.paste(" @tomorrow");
         assert_eq!(text(&app, 1), format!("B mid @{today} @tomorrow"));
+        keys(&mut app, "up");
+        assert_eq!(text(&app, 1), format!("B mid @{today} @{tomorrow}"));
     }
 
     /// A headline without room for the date keeps the word, and the status
@@ -3728,6 +3808,61 @@ mod tests {
         assert!(status(&mut app).contains(&format!("═ {today}: today ═")));
         keys(&mut app, "a-x end left");
         assert!(status(&mut app).contains(&format!("═ done {today}: today ═")));
+    }
+
+    /// A line of the log of the keys: what the terminal sent, the key that
+    /// otled took it for, and what the cursor's headline holds after it.
+    #[test]
+    fn the_log_of_the_keys_has_a_line_for_each_thing_the_terminal_sent() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, ModifierKeyCode};
+        let (mut app, _scratch) = app("keylog");
+        app.now = || std::time::UNIX_EPOCH + Duration::from_millis(1_784_517_945_678);
+        let line = |app: &App, event: Event, key: &str| {
+            log_line(&event, Key::parse(key), &app.ed, &app.message, (app.now)())
+        };
+        let pressed = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        // A typed character, with the cursor at a word behind an `@`.
+        keys(&mut app, "end space @ < 1 2");
+        let two = line(&app, pressed(KeyCode::Char('2'), KeyModifiers::NONE), "2");
+        assert!(
+            two.contains("Char('2')") && two.contains(" Press "),
+            "{two}"
+        );
+        assert!(
+            two.ends_with(r#"  => 2  => "A top @<12|" at the word "@<12"  says """#),
+            "{two}"
+        );
+        // The time of day is this machine's, to the millisecond.
+        let time = two.split("  ").next().unwrap();
+        assert!(time.len() == 12 && time.ends_with(".678"), "{two}");
+        // A modifier alone is no key.
+        let shift = pressed(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+        );
+        let shift = line(&app, shift, "none");
+        assert!(
+            shift.contains("LeftShift") && shift.contains("  => -  => "),
+            "{shift}"
+        );
+        // A space at the text's end is in no text yet; the cursor has left
+        // the word, and what otled said is there.
+        keys(&mut app, "space f6");
+        let f6 = line(&app, pressed(KeyCode::F(6), KeyModifiers::NONE), "f6");
+        assert!(
+            f6.ends_with(
+                r#"  => F6  => "A top @<12 |" at no word  says "F6 is not a command in this version""#
+            ),
+            "{f6}"
+        );
+        // Of a paste the log has the length, and in a note's window there
+        // is no headline's text.
+        keys(&mut app, "f9");
+        let pasted = line(&app, Event::Paste("a secret".to_string()), "none");
+        assert!(
+            pasted.ends_with(r#"  Paste of 8 characters  => -  => no headline's text  says """#),
+            "{pasted}"
+        );
     }
 
     /// A deadline and a date that says "not before": the word typed behind

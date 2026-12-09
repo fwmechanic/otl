@@ -613,13 +613,24 @@ pub struct Row {
     pub tags: Vec<(Range<usize>, tag::Show)>,
 }
 
-/// A word that is being typed behind an `@` in a headline's text: the
-/// headline, and where the word is in its text, the `@` first. It may
-/// become a date when it ends (`Editor::make_date`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TypedWord {
+/// Where the typing is (`Editor::typing`): the text of the cursor's
+/// headline, the cursor's place in it, which can be beyond its end, and the
+/// word behind an `@` that the cursor is at, if it is at one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Typing<'a> {
+    pub text: &'a [u8],
+    pub pos: usize,
+    pub word: Option<&'a [u8]>,
+}
+
+/// A word behind an `@` in a headline's text that the cursor is at: the
+/// headline, and where its `@` is in the text. The cursor is at a word while
+/// it is in it or right behind it, and when it leaves a word that stands for
+/// a date, the word becomes that date (`Editor::date_step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WordAt {
     head: usize,
-    at: Range<usize>,
+    at: usize,
 }
 
 /// Where the cursor was when it left for a WikiWord's headline, or when it
@@ -1078,13 +1089,10 @@ pub struct Editor {
     replacing: Option<Replacing>,
     /// The time, which the program gives before a key (`set_clock`): what the
     /// time tags are read against. An editor that was never given one makes
-    /// no typed word a date and marks nothing done.
+    /// no word a date and marks nothing done.
     clock: Option<Clock>,
-    /// The word that is being typed behind an `@`, with the cursor right
-    /// behind it.
-    word: Option<TypedWord>,
-    /// A typed word did not become its date, for want of room in the
-    /// headline (`date_unfit`).
+    /// A word did not become its date, for want of room in the headline
+    /// (`date_unfit`).
     unfit: bool,
     /// The filter that ran last, which `a-r` runs again.
     last_filter: Option<Filter>,
@@ -1171,7 +1179,6 @@ impl Editor {
             prompt: None,
             replacing: None,
             clock: None,
-            word: None,
             unfit: false,
             last_filter: None,
         };
@@ -1328,14 +1335,14 @@ impl Editor {
     }
 
     /// The time by the program's clock. The program gives it before a key, so
-    /// that a word typed behind `@` (`@wed`, `@12/9`, `@tomorrow`) becomes
-    /// the date it stands for on that day, and `a-x` marks done with it.
+    /// that a word behind `@` (`@wed`, `@12/9`, `@tomorrow`) becomes the date
+    /// it stands for on that day, and `a-x` marks done with it.
     pub fn set_clock(&mut self, clock: Clock) {
         self.clock = Some(clock);
     }
 
-    /// Whether a typed word did not become its date since this was last
-    /// asked, because the headline has no room for the date.
+    /// Whether a word did not become its date since this was last asked,
+    /// because the headline has no room for the date.
     pub fn date_unfit(&mut self) -> bool {
         std::mem::take(&mut self.unfit)
     }
@@ -2016,45 +2023,33 @@ impl Editor {
 
     /// Give the editor a key.
     pub fn key(&mut self, key: Key) -> Outcome {
-        // A word that is being typed behind an `@` ends with the first key
-        // that does not go on with it, and may then become a date
-        // (`make_date`): after a character that ends it is typed, before any
-        // other key is taken. `bksp` at its end is still at work on it, and
-        // an undo leaves it as it was typed.
-        let typed = self.typed_char(key);
-        let word = self.word.take().filter(|word| self.behind(word));
+        // A word behind an `@` that stands for a date becomes that date
+        // when the cursor leaves it (`date_step`). The keys that work inside
+        // a word are taken first, and may have left the cursor at the word
+        // or not: a typed character, the two that delete a character, the
+        // two that go by a character. Any other key finds the date made. An
+        // undo makes none: it leaves the word as it brought it back.
+        let here = self.word_here();
+        let was = (!self.lines.is_empty()).then(|| self.pos());
         let alone = !key.ctrl && !key.alt && !key.shift;
-        let back = (key.base == Base::Backspace && alone)
-            || (key.base == Base::Char('h') && key.ctrl && !key.alt && !key.shift);
+        let only_ctrl = key.ctrl && !key.alt && !key.shift;
+        let only_alt = key.alt && !key.ctrl && !key.shift;
+        let by_a_character = self.prefix.is_none()
+            && match key.base {
+                Base::Backspace | Base::Delete | Base::Left | Base::Right => alone,
+                Base::Char('h' | 'g' | 's') => only_ctrl,
+                Base::Char('d') => only_alt,
+                _ => false,
+            };
+        let inside = self.typed_char(key).is_some() || by_a_character;
         let undo = key.base == Base::Backspace && key.alt && !key.ctrl;
-        let (mut on, mut after) = (None, None);
-        match (word, typed) {
-            (Some(word), Some(c)) if tag::goes_on(c) => on = Some(word),
-            // The sign of a deadline, or of its opposite, right behind the `@`.
-            (Some(word), Some(c)) if word.at.len() == 1 && tag::qualifies(c) => on = Some(word),
-            (Some(word), Some(c)) if c.is_ascii() && tag::closes(c as u8) => after = Some(word),
-            (Some(word), None) if back => on = Some(word),
-            (Some(word), None) if !undo => self.date_step(word),
-            _ => {}
+        if let Some(word) = here.filter(|_| !inside && !undo) {
+            self.date_step(word, None);
         }
-        let done = self.step(|ed| ed.do_key(key));
-        if let Some(mut word) = on {
-            // The word goes as far as the cursor, while its `@` is there.
-            let here = self.cur == word.head && self.lines.get(word.head).is_some();
-            if here && self.pos() > word.at.start {
-                word.at.end = self.pos();
-                self.word = Some(word).filter(|word| self.behind(word));
-            }
-        } else if let Some(word) = after {
-            self.date_step(word);
-        } else if typed == Some('@') && done == Outcome::Done && !self.lines.is_empty() {
-            let at = self.pos().saturating_sub(1);
-            let text = self.text();
-            if text.get(at) == Some(&b'@') && (at == 0 || tag::opens(text[at - 1])) {
-                self.word = Some(TypedWord {
-                    head: self.cur,
-                    at: at..at + 1,
-                });
+        let done = self.one_step(|ed| ed.do_key(key));
+        if let Some(word) = here.filter(|_| inside) {
+            if self.word_here() != Some(word) {
+                self.date_step(word, was);
             }
         }
         // A command that reached from one hoisted part into another was
@@ -2066,18 +2061,18 @@ impl Editor {
         }
     }
 
-    /// Whatever changes the outline is done through here: a key, a paste, the
-    /// time and date, a headline brought back. What it did to the headlines is
-    /// one change for `a-bksp` to take back (`keep`).
+    /// Whatever else changes the outline is done through here: a paste, the
+    /// time and date, a headline brought back. What it did to the headlines
+    /// is one change for `a-bksp` to take back (`keep`), as a key's is.
     ///
     /// While a note's window has the keys, what they change is the note's own
     /// to take back, key by key. For the outline all of that is one change,
     /// made when the window closes or when something else is done.
     fn step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
-        // A word that was being typed has ended, if this is not its own key
-        // (`key` takes it first): a paste, the time and date.
-        if let Some(word) = self.word.take().filter(|word| self.behind(word)) {
-            self.date_step(word);
+        // As any key that does not work inside a word, it finds the date
+        // made of the word that the cursor is at.
+        if let Some(word) = self.word_here() {
+            self.date_step(word, None);
         }
         self.one_step(act)
     }
@@ -2097,63 +2092,107 @@ impl Editor {
         }
     }
 
-    /// Whether the cursor is right behind a word that was being typed, in a
-    /// headline's text, and the word is there as it was typed.
-    fn behind(&self, word: &TypedWord) -> bool {
-        let quiet = self.notice.is_none() && self.prompt.is_none() && self.note.is_none();
-        let there = |h: &Headline| {
-            let typed = h.text.get(word.at.clone());
-            typed.is_some_and(|typed| typed.first() == Some(&b'@'))
-        };
-        quiet
-            && self.lines.get(word.head).is_some_and(there)
-            && self.cur == word.head
-            && self.pos() == word.at.end
+    /// For a log of the keys (`OTLED_KEYLOG`): where the typing is. None
+    /// in a note's window, and in an outline without headlines.
+    pub fn typing(&self) -> Option<Typing<'_>> {
+        if self.lines.is_empty() || self.note.is_some() {
+            return None;
+        }
+        let text = self.text();
+        let word = self.word_here();
+        Some(Typing {
+            text,
+            pos: self.pos(),
+            word: word.and_then(|word| text.get(word.at..Self::word_end(text, word.at))),
+        })
     }
 
-    /// A word that was typed behind an `@` has ended: it becomes the date
-    /// that it stands for, `@wed` the dated tag of the next Wednesday, as a
-    /// change of its own for `a-bksp` to take back. The cursor stays behind
-    /// what it was behind. A word that stands for no date stays, and so does
-    /// one in a headline without room for the date (`date_unfit`).
-    fn date_step(&mut self, word: TypedWord) {
+    /// Whether a tag's word can begin at a place in a text: an `@` there, at
+    /// the text's start or behind what a word can begin behind.
+    fn begins(text: &[u8], at: usize) -> bool {
+        text.get(at) == Some(&b'@') && (at == 0 || tag::opens(text[at - 1]))
+    }
+
+    /// Where the word ends that begins with the `@` at `at`: behind its
+    /// sign, if it has one (`@<`), and behind what follows from there up to
+    /// the first character that ends a word.
+    fn word_end(text: &[u8], at: usize) -> usize {
+        let sign = text.get(at + 1).is_some_and(|&b| tag::qualifies(b as char));
+        let from = (at + 1 + usize::from(sign)).min(text.len());
+        from + text[from..]
+            .iter()
+            .take_while(|&&b| !tag::closes(b))
+            .count()
+    }
+
+    /// The word behind an `@` that the cursor is at, in its headline's text:
+    /// it is in the word, or right behind it. Not while a box or a note's
+    /// window has the keys.
+    fn word_here(&self) -> Option<WordAt> {
+        let quiet = self.notice.is_none() && self.prompt.is_none() && self.note.is_none();
+        if !quiet || self.lines.is_empty() {
+            return None;
+        }
+        let (text, pos) = (self.text(), self.pos());
+        // The nearest `@` before the cursor that can begin a word; the
+        // cursor is at its word if nothing between them ends a word.
+        let at = (0..pos.min(text.len()))
+            .rev()
+            .find(|&at| Self::begins(text, at))?;
+        (pos <= Self::word_end(text, at)).then_some(WordAt { head: self.cur, at })
+    }
+
+    /// The cursor has left a word behind an `@`, or something else is done
+    /// with the cursor at it: the word becomes the date that it stands for,
+    /// `@wed` the dated tag of the next Wednesday, as a change of its own
+    /// for `a-bksp` to take back. The cursor stays behind what it was
+    /// behind. A word that stands for no date stays, and so does one in a
+    /// headline without room for the date (`date_unfit`).
+    ///
+    /// `from` is where the cursor was at the word, if a key has taken it
+    /// out since: `a-bksp` puts it back there with the word, so that the
+    /// word is not left as it was typed, but becomes its date again when
+    /// the cursor leaves it.
+    fn date_step(&mut self, word: WordAt, from: Option<usize>) {
         let Some(date) = self.date_of(&word) else {
             return;
         };
-        if self.text().len() - word.at.len() + date.len() > MAX_TEXT_CHARS {
+        let (start, end) = (word.at, Self::word_end(self.text(), word.at));
+        if self.text().len() - (end - start) + date.len() > MAX_TEXT_CHARS {
             self.unfit = true;
             return;
         }
+        let pos = self.pos();
+        if let Some(from) = from {
+            self.set_pos(from);
+        }
         self.one_step(|ed| {
-            let pos = ed.pos();
-            let (was, is) = (word.at.len(), date.len());
-            let end = word.at.end;
+            let is = date.len();
             ed.change(|text| {
-                text.splice(word.at, date);
+                text.splice(start..end, date);
             });
-            if pos >= end {
-                ed.set_pos(pos + is - was);
-            }
+            // A cursor that was in the word is in the date, or behind it.
+            ed.set_pos(match pos {
+                _ if pos >= end => pos - end + start + is,
+                _ => pos.min(start + is),
+            });
             ed.keep_last_column_clear();
         });
     }
 
-    /// The dated tag that a typed word is to become (`tag::typed_tag`), if
-    /// it is such a word and whole: in the cursor's headline, with nothing
-    /// behind it that would go on with it.
-    fn date_of(&self, word: &TypedWord) -> Option<Vec<u8>> {
+    /// The dated tag that a word behind an `@` is to become
+    /// (`tag::typed_tag`), if it is in the cursor's headline and stands for
+    /// a date.
+    fn date_of(&self, word: &WordAt) -> Option<Vec<u8>> {
         let clock = self.clock?;
         if self.lines.is_empty() || self.note.is_some() || self.cur != word.head {
             return None;
         }
         let text = self.text();
-        let typed = text.get(word.at.start + 1..word.at.end)?;
-        if text
-            .get(word.at.end)
-            .is_some_and(|&next| !tag::closes(next))
-        {
+        if !Self::begins(text, word.at) {
             return None;
         }
+        let typed = text.get(word.at + 1..Self::word_end(text, word.at))?;
         Some(tag::typed_tag(typed, clock.today())?.into_bytes())
     }
 
@@ -2275,15 +2314,21 @@ impl Editor {
             && now.iter().zip(&self.kept).all(|(now, was)| now.is(was));
         if !same {
             let now = now.into_owned();
-            // The outline will not be again what was saved, if that was among
-            // the changes that could be put back until now.
-            if self.saved.is_some_and(|saved| saved > self.history.count()) {
-                self.saved = None;
-            }
+            let ahead = self.saved.is_some_and(|saved| saved > self.history.count());
             let was = std::mem::replace(&mut self.kept, now);
             self.jumps.follow(&was, &self.kept);
-            self.history
+            let again = self
+                .history
                 .record(was, self.kept_cursor, &self.kept, cursor);
+            if again {
+                // The change that was to be put back next, made by hand (a
+                // date made again of its word): as if it had been put back.
+                self.changed = self.saved != Some(self.history.count());
+            } else if ahead {
+                // The outline will not be again what was saved, if that was
+                // among the changes that could be put back until now.
+                self.saved = None;
+            }
         } else if *now != *self.kept {
             self.kept = now.into_owned();
         }
@@ -6917,8 +6962,8 @@ mod tests {
         // And how often the cursor went back or forward to a place, into a
         // note's window and into a hoist among them.
         let (mut went, mut to_note, mut to_hoist) = (0, 0, 0);
-        // And how often a typed word became its date, and a key found a
-        // filter's view in place.
+        // And how often a word was typed that stands for a date, and a key
+        // found a filter's view in place.
         let (mut dated, mut filtered) = (0, 0);
         for round in 0..300 {
             let mut ed = editor(["deeper-at-end", "enter-noted", "enter-no-indent"][round % 3]);
@@ -7020,7 +7065,7 @@ mod tests {
                     ];
                     let word = (seed >> 19) as usize % WORDS.len();
                     type_text(&mut ed, WORDS[word]);
-                    dated += usize::from(ed.word.is_some() && word < 6);
+                    dated += usize::from(ed.word_here().is_some() && word < 6);
                 }
                 // And a filter, as the list of `a-f` runs one.
                 if (seed >> 14) % 19 == 0 {
@@ -7302,8 +7347,9 @@ mod tests {
     }
 
     /// A word typed behind an `@` becomes the date it stands for, which SKPlus
-    /// knows nothing of: at the first key that does not go on with the word.
-    /// The cursor stays behind what it was behind.
+    /// knows nothing of, when the cursor leaves it: at a typed character
+    /// that ends the word, and at the first key that is not at work inside
+    /// the word. The cursor stays behind what it was behind.
     #[test]
     fn a_typed_word_becomes_its_date() {
         // A space ends the word.
@@ -7343,7 +7389,10 @@ mod tests {
         // Until it has taken the `@` too.
         let mut ed = typed_on_monday("on @we");
         keys(&mut ed, "bksp bksp bksp");
-        assert_eq!((text_of(&ed, 0).as_str(), ed.word.is_none()), ("on", true));
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.word_here().is_none()),
+            ("on", true)
+        );
         type_text(&mut ed, "wed ");
         assert_eq!(text_of(&ed, 0), "on wed");
         // What else comes in ends the word too: a paste, the time and date.
@@ -7367,15 +7416,229 @@ mod tests {
         assert_eq!(text_of(&ed, 0), "@261209");
     }
 
-    /// `a-bksp` takes the date back, and the word then stays as it was typed.
+    /// A typo in a word behind an `@`, taken out again, costs nothing: the
+    /// word becomes its date when the cursor leaves it, whatever was typed
+    /// and deleted in it before. (Below, `~` stands for `bksp`, `{` for
+    /// `left` and `}` for `right`.)
     #[test]
-    fn a_typed_date_is_taken_back_as_a_change_of_its_own() {
+    fn a_typo_taken_out_of_a_word_leaves_it_a_date() {
+        let typed = |text: &str| {
+            let mut ed = typed_on_monday("pay ");
+            for c in text.chars() {
+                match c {
+                    '~' => drop(keys(&mut ed, "bksp")),
+                    '{' => drop(keys(&mut ed, "left")),
+                    '}' => drop(keys(&mut ed, "right")),
+                    c => drop(type_text(&mut ed, &c.to_string())),
+                }
+            }
+            ed
+        };
+        for (text, is) in [
+            // The comma that `<` is without Shift, and an `@` twice.
+            ("@,~<12/31 ", "pay @<261231"),
+            ("@@~<wed ", "pay @<261209"),
+            // In the word: a period or a question mark for the slash, a
+            // hyphen, the `!` that `1` is with Shift, a space too early.
+            ("@<12.~/31 ", "pay @<261231"),
+            ("@<12?~/31 ", "pay @<261231"),
+            ("@<12-~/31 ", "pay @<261231"),
+            ("@<!~12/31 ", "pay @<261231"),
+            ("@<12 ~/31 ", "pay @<261231"),
+            // Two of them, and a letter.
+            ("@we, ~~d ", "pay @261209"),
+            ("@wex~d.", "pay @261209."),
+            // Set right from inside the word, the cursor taken there with
+            // the arrows: a character that is missing, and one too many.
+            ("@<1/31{{{2}}} ", "pay @<261231"),
+            ("@<122/31{{{~}}} ", "pay @<261231"),
+            ("@wd{e} ", "pay @261209"),
+            // A typo that stays in leaves a word that is no date.
+            ("@we,d ", "pay @we,d"),
+            ("@<12 /31 ", "pay @<12 /31"),
+            // Behind a word that is none, the next `@` begins another.
+            ("@walmart @wed ", "pay @walmart @261209"),
+        ] {
+            assert_eq!(text_of(&typed(text), 0), is, "{text}");
+        }
+        // A key that moves the cursor away makes the date as well.
+        let mut ed = typed("@<12.~/31");
+        assert_eq!(text_of(&ed, 0), "pay @<12/31");
+        keys(&mut ed, "home");
+        assert_eq!(text_of(&ed, 0), "pay @<261231");
+    }
+
+    /// A word behind an `@` becomes its date when the cursor leaves it, whoever
+    /// wrote the word and however it was changed: so a tag's date is changed
+    /// by typing another in its place, all of it or a part.
+    #[test]
+    fn a_word_becomes_its_date_when_the_cursor_leaves_it() {
+        // A headline whose text was there before the clock was: one that
+        // the cursor was never in, as one of the file. The cursor is so far
+        // into it.
+        let pasted = |text: &str, pos: usize| {
+            let mut ed = Editor::new();
+            ed.paste(text).unwrap();
+            keys(&mut ed, "home");
+            ed.set_clock(monday_noon());
+            for _ in 0..pos {
+                keys(&mut ed, "right");
+            }
+            ed
+        };
+        let rent = "@<261231 pay the rent";
+        // The old date taken out with `bksp`, and a key that takes the
+        // cursor out of the new one, or a space behind it.
+        let mut ed = pasted(rent, 8);
+        keys(&mut ed, "bksp bksp bksp bksp bksp bksp");
+        type_text(&mut ed, "12/11");
+        assert_eq!(text_of(&ed, 0), "@<12/11 pay the rent");
+        keys(&mut ed, "right");
+        assert_eq!(text_of(&ed, 0), "@<261211 pay the rent");
+        let mut ed = pasted(rent, 8);
+        keys(&mut ed, "bksp bksp bksp bksp bksp bksp");
+        type_text(&mut ed, "fri ");
+        assert_eq!(text_of(&ed, 0), "@<261211  pay the rent");
+        // Only a part of it taken out: the year, and the day behind the
+        // month, which stays for the new date.
+        let mut ed = pasted("@<261231 this is a test", 8);
+        keys(&mut ed, "bksp bksp left left bksp bksp right right");
+        assert_eq!(text_of(&ed, 0), "@<12 this is a test");
+        type_text(&mut ed, "/30");
+        assert_eq!(text_of(&ed, 0), "@<12/30 this is a test");
+        type_text(&mut ed, " ");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.pos()),
+            ("@<261230  this is a test", 9)
+        );
+        // Taken out with `del`, before the new one is typed or after.
+        let mut ed = pasted(rent, 2);
+        keys(&mut ed, "del del del del del del");
+        type_text(&mut ed, "12/11");
+        keys(&mut ed, "end");
+        assert_eq!(text_of(&ed, 0), "@<261211 pay the rent");
+        let mut ed = pasted(rent, 2);
+        type_text(&mut ed, "12/11");
+        assert_eq!(text_of(&ed, 0), "@<12/11261231 pay the rent");
+        keys(&mut ed, "del del del del del del down");
+        assert_eq!(text_of(&ed, 0), "@<261211 pay the rent");
+        // The sign too, and a tag without one, in the middle of a text.
+        let mut ed = pasted("call (@261231) today", 13);
+        keys(&mut ed, "bksp bksp bksp bksp bksp bksp");
+        type_text(&mut ed, ">wed");
+        keys(&mut ed, "home");
+        assert_eq!(text_of(&ed, 0), "call (@>261209) today");
+        // The arrows inside a word leave it a word.
+        let mut ed = typed_on_monday("@we");
+        keys(&mut ed, "left right");
+        type_text(&mut ed, "d ");
+        assert_eq!(text_of(&ed, 0), "@261209");
+        // A word that was only there, with the cursor at its end: a space
+        // behind it, or any key that takes the cursor away.
+        let mut ed = pasted("@<12/30", 0);
+        keys(&mut ed, "end");
+        assert_eq!(text_of(&ed, 0), "@<12/30");
+        type_text(&mut ed, " ");
+        assert_eq!(text_of(&ed, 0), "@<261230");
+        let mut ed = pasted("see @wed", 0);
+        keys(&mut ed, "end enter");
+        assert_eq!(text_of(&ed, 0), "see @261209");
+        // The cursor goes through a word: it is at the word from behind
+        // its `@` to right behind its last character, and out of it one
+        // farther on. It stays behind what it was behind.
+        let mut ed = pasted("call @wed today", 5);
+        keys(&mut ed, "right right right right");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed today", 9));
+        keys(&mut ed, "right");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.pos()),
+            ("call @261209 today", 13)
+        );
+        // Out of it at its front, and the cursor is on the date's `@`.
+        let mut ed = pasted("call @wed today", 7);
+        keys(&mut ed, "left");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed today", 6));
+        keys(&mut ed, "left");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.pos()),
+            ("call @261209 today", 5)
+        );
+        // From inside a word that is longer than its date, the cursor comes
+        // to be behind the date.
+        let mut ed = pasted("call @tomorrow today", 13);
+        keys(&mut ed, "up");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.pos()),
+            ("call @261208 today", 12)
+        );
+        // A paste leaves the cursor at the word that it ends with.
+        let mut ed = typed_on_monday("");
+        ed.paste("see @wed").unwrap();
+        assert_eq!(text_of(&ed, 0), "see @wed");
+        keys(&mut ed, "home");
+        assert_eq!(text_of(&ed, 0), "see @261209");
+        // A word that the cursor comes to from another headline, and leaves.
+        let mut ed = pasted("@wed ab", 0);
+        keys(&mut ed, "end enter");
+        ed.paste("@thu cd").unwrap();
+        keys(&mut ed, "up home right");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("@wed ab", 1));
+        keys(&mut ed, "down");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), text_of(&ed, 1).as_str(), ed.cur),
+            ("@261209 ab", "@thu cd", 1)
+        );
+        keys(&mut ed, "up");
+        assert_eq!(text_of(&ed, 1), "@261210 cd");
+        // What stays: a word that the cursor was never at, one with the
+        // old digits still behind it, and one behind an `@` that is inside
+        // a word.
+        let mut ed = pasted("@wed ab", 0);
+        keys(&mut ed, "end enter");
+        ed.paste("@thu cd").unwrap();
+        keys(&mut ed, "up home down end up");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), text_of(&ed, 1).as_str()),
+            ("@wed ab", "@thu cd")
+        );
+        let mut ed = pasted(rent, 2);
+        type_text(&mut ed, "12/11");
+        keys(&mut ed, "end");
+        assert_eq!(text_of(&ed, 0), "@<12/11261231 pay the rent");
+        let mut ed = pasted("joe@", 4);
+        type_text(&mut ed, "wed ");
+        assert_eq!(text_of(&ed, 0), "joe@wed");
+    }
+
+    /// `a-bksp` takes the date back and the cursor to the word, which becomes
+    /// its date again when the cursor leaves it: a word that stands for a
+    /// date is not left as it was typed.
+    #[test]
+    fn a_date_is_taken_back_as_a_change_of_its_own() {
         let mut ed = typed_on_monday("call @wed ");
-        assert_eq!(text_of(&ed, 0), "call @261209");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @261209", 13));
         assert_eq!(keys(&mut ed, "a-bksp"), [Outcome::Done]);
-        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed", 10));
-        type_text(&mut ed, "now ");
-        assert_eq!(text_of(&ed, 0), "call @wed now");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed", 9));
+        type_text(&mut ed, " now ");
+        assert_eq!(text_of(&ed, 0), "call @261209 now");
+        // Behind a character that is in the text, and behind a key that
+        // took the cursor away.
+        let mut ed = typed_on_monday("call @wed.");
+        keys(&mut ed, "a-bksp");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed.", 9));
+        keys(&mut ed, "right");
+        assert_eq!(text_of(&ed, 0), "call @261209.");
+        let mut ed = typed_on_monday("call @wed");
+        keys(&mut ed, "home a-bksp");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.pos()), ("call @wed", 9));
+        keys(&mut ed, "down");
+        assert_eq!(text_of(&ed, 0), "call @261209");
+        // The word can be changed there before the cursor leaves it.
+        let mut ed = typed_on_monday("call @wed ");
+        keys(&mut ed, "a-bksp bksp bksp bksp");
+        assert_eq!(text_of(&ed, 0), "call @");
+        type_text(&mut ed, "fri ");
+        assert_eq!(text_of(&ed, 0), "call @261211");
         // It can be put back, as any change.
         let mut ed = typed_on_monday("call @wed ");
         keys(&mut ed, "a-bksp as-bksp");
@@ -7385,18 +7648,53 @@ mod tests {
         assert_eq!(ed.history.count(), 1);
         keys(&mut ed, "a-bksp");
         assert_eq!(text_of(&ed, 0), "");
-        // Before the word has ended, the undo takes the typing back, and
-        // makes no date of it.
+        // The undo itself makes no date, and neither does putting back:
+        // the word that either leaves is a date at the next key.
         let mut ed = typed_on_monday("@wed");
         keys(&mut ed, "a-bksp");
         assert_eq!(text_of(&ed, 0), "");
-        keys(&mut ed, "as-bksp space");
+        keys(&mut ed, "as-bksp");
         assert_eq!(text_of(&ed, 0), "@wed");
+        keys(&mut ed, "space");
+        assert_eq!(text_of(&ed, 0), "@261209");
     }
 
-    /// What stays as it is: a word that is no date, one that was not typed,
-    /// one that the cursor left, one inside a word, one in a note, and any
-    /// word in an editor that was given no clock.
+    /// A date that was taken back and is made again, by the cursor leaving
+    /// its word, is the change that was to be put back: the changes that
+    /// were taken back before it can still be put back, and the dot goes
+    /// where they come to what was saved.
+    #[test]
+    fn a_date_made_again_leaves_the_rest_to_put_back() {
+        let mut ed = typed_on_monday("call @wed about it");
+        assert_eq!(text_of(&ed, 0), "call @261209 about it");
+        ed.set_changed(false); // saved
+        keys(&mut ed, "a-bksp a-bksp");
+        assert_eq!((text_of(&ed, 0).as_str(), ed.changed), ("call @wed", true));
+        keys(&mut ed, "home");
+        assert_eq!(
+            (
+                text_of(&ed, 0).as_str(),
+                ed.changed,
+                ed.history.has_undone()
+            ),
+            ("call @261209", true, true)
+        );
+        keys(&mut ed, "as-bksp");
+        assert_eq!(
+            (text_of(&ed, 0).as_str(), ed.changed),
+            ("call @261209 about it", false)
+        );
+        // Another change in its place leaves nothing to put back.
+        let mut ed = typed_on_monday("call @wed about it");
+        keys(&mut ed, "a-bksp a-bksp bksp");
+        type_text(&mut ed, "d ");
+        assert_eq!(text_of(&ed, 0), "call @261209");
+        assert_eq!(keys(&mut ed, "as-bksp"), [Outcome::NothingToRedo]);
+    }
+
+    /// What stays as it is: a word that is no date, one that the cursor was
+    /// never at, one inside a word, one in a note, and any word in an editor
+    /// that was given no clock.
     #[test]
     fn what_does_not_become_a_date() {
         for text in [
@@ -7417,18 +7715,13 @@ mod tests {
                 "{text}"
             );
         }
-        // The cursor left the word before it was whole.
-        let mut ed = typed_on_monday("@we");
-        keys(&mut ed, "left right");
-        type_text(&mut ed, "d ");
-        assert_eq!(text_of(&ed, 0), "@wed");
-        // A word is not whole with more text right behind it.
+        // A word goes on with the text right behind it.
         let mut ed = typed_on_monday("x");
         keys(&mut ed, "home");
         type_text(&mut ed, "@wed");
         keys(&mut ed, "end");
         assert_eq!(text_of(&ed, 0), "@wedx");
-        // A paste is not typed, and neither is what the file has.
+        // The cursor was never at the word of a paste, or of the file.
         let mut ed = typed_on_monday("");
         ed.paste("@wed and").unwrap();
         type_text(&mut ed, " ");
@@ -7588,7 +7881,7 @@ mod tests {
         keys(&mut ed, "bksp");
         type_text(&mut ed, "<fri ");
         assert_eq!(text_of(&ed, 0), "@<261211");
-        // `a-bksp` takes the date back, and the word stays as it was typed.
+        // `a-bksp` takes the date back, and the word has its sign.
         let mut ed = typed_on_monday("pay @<fri ");
         assert_eq!(text_of(&ed, 0), "pay @<261211");
         keys(&mut ed, "a-bksp");

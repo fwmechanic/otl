@@ -395,12 +395,6 @@ pub fn typed_tag(word: &[u8], today: Day) -> Option<String> {
     Some(tag)
 }
 
-/// Whether a typed character goes on with a word that is being typed behind
-/// an `@` and may become a date (`typed_day`): a letter, a digit or a slash.
-pub fn goes_on(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '/'
-}
-
 /// How a tag is to show in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
@@ -1499,7 +1493,6 @@ mod tests {
             kind(&done(today).as_bytes()[1..]),
             Some(Kind::Done(Some(today)))
         );
-        assert!(goes_on('w') && goes_on('9') && goes_on('/') && !goes_on(' ') && !goes_on('@'));
         // The tag that a typed word becomes, with the sign that it has.
         let tag = |word: &str| typed_tag(word.as_bytes(), today);
         assert_eq!(tag("wed").as_deref(), Some("@261209"));

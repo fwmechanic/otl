@@ -803,17 +803,29 @@ words themselves, so SKPlus reads and writes such a file as any other.
   calendar, and a tag with a time of day that is less than a day off has hours
   and minutes ("2h 50min"). What otled has to say of a key comes first, until
   the next key, and a note's window and a list say nothing of a tag.
-- A word typed behind `@` becomes the date it stands for: `@today`,
+- A word behind `@` becomes the date it stands for: `@today`,
   `@tomorrow`, a day of the week (`@wed`, `@wednesday`: its next occurrence,
   and today if today is that day), a month and day (`@12/9`: in the year that
   puts it today or ahead), also with a year (`@12/9/27`, `@12/9/2027`). Behind
   `@<` or `@>` such a word becomes its date too, and keeps the sign: `@<wed`
-  becomes `@<261209`. It becomes the date at the first key that does not go on
-  with the word: a space, a period, a comma, a closing bracket, `enter`, a key
-  that moves the cursor or is a command, a save. `a-bksp` takes the date back,
-  and the word then stays as it was typed. Only a typed word changes: one that
-  is pasted or is in the file already stays, and so does one that the cursor
-  left before it was whole. A headline without room for the date keeps the
+  becomes `@<261209`. It becomes the date when the cursor leaves it. The
+  cursor is at a word while it is in it or right behind it. So it leaves at a
+  space, a period, a comma or a closing bracket typed behind the word, and at
+  `left` or `right` once that takes it out; and any key that is not at work
+  inside the word finds the date made (`enter`, a key that moves the cursor
+  farther or is a command, a save, a paste). At work inside a word are the
+  keys that type a character, that delete one (`bksp`, `del`) and that go by
+  one (`left`, `right`). A typo costs nothing, however it is taken out: `@,`,
+  `bksp`, `<12/31` and a space is `@<261231`. A tag's date is changed in its
+  place, all of it or a part: `@<261231` with `12/11` typed for its digits is
+  `@<261211`, and so it is with `/11` typed behind its `12` once the other
+  digits are out. Who wrote the word does not matter: one that was pasted, or
+  that the file had already, becomes its date as well when the cursor has
+  been at it and leaves, also on its way through the headline. One that the
+  cursor was never at stays. `a-bksp` takes the date back, as a change of its
+  own, and puts the cursor back at the word, which becomes its date again
+  when the cursor leaves it; the changes that were taken back before it can
+  still be put back then. A headline without room for the date keeps the
   word, and the status line says "No room for the date: a headline holds 254
   characters".
 - `a-x` marks the cursor's headline done: `@!` with today's date, at the end

@@ -86,14 +86,17 @@ impl<T: Kept> History<T> {
 
     /// A change is made: `old` were the lines and `from` the cursor's place
     /// before it, `new` and `to` after. It joins the typing that is going on, if
-    /// any, and nothing is left to put back.
+    /// any, and nothing is left to put back: unless it is the very change that
+    /// was to be put back next, made by hand. Then the lines are what putting
+    /// it back would have left, and the changes after it can still be put
+    /// back, which is what the answer says.
     pub(crate) fn record(
         &mut self,
         mut old: Vec<T>,
         mut from: (usize, usize),
         new: &[T],
         to: (usize, usize),
-    ) {
+    ) -> bool {
         if self.typing.is_some_and(|start| self.done.len() > start) {
             // Back to the lines as they were before the first typed character.
             let typed = self.done.pop().expect("there is a change");
@@ -108,14 +111,24 @@ impl<T: Kept> History<T> {
             .take_while(|(a, b)| a == b)
             .count();
         old.truncate(old.len() - same_end);
-        self.done.push(Change {
+        let change = Change {
             at,
             before: old.split_off(at),
             after: new[at..new.len() - same_end].to_vec(),
             from,
             to,
+        };
+        let are = |a: &[T], b: &[T]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is(b));
+        let again = self.undone.last().is_some_and(|next| {
+            next.at == at && are(&next.before, &change.before) && are(&next.after, &change.after)
         });
-        self.undone.clear();
+        if again {
+            self.undone.pop();
+        } else {
+            self.undone.clear();
+        }
+        self.done.push(change);
+        again
     }
 
     /// How many changes are made and not taken back.
@@ -249,6 +262,32 @@ mod tests {
 
     /// A new change leaves nothing to put back, and lines that are not those a
     /// change left are not touched: the changes are forgotten.
+    /// The change that was taken back last, made by hand, leaves what was
+    /// taken back before it to be put back; any other change leaves nothing.
+    #[test]
+    fn a_change_made_again_by_hand_leaves_the_rest_to_put_back() {
+        let mut history = History::default();
+        let mut now = lines("a");
+        for text in ["a b", "a b c"] {
+            let was = std::mem::replace(&mut now, lines(text));
+            assert!(!history.record(was, (0, 0), &now, (1, 0)));
+        }
+        history.take_back(&mut now).unwrap();
+        history.take_back(&mut now).unwrap();
+        assert_eq!(now, lines("a"));
+        let was = std::mem::replace(&mut now, lines("a b"));
+        assert!(history.record(was, (0, 0), &now, (1, 0)));
+        assert_eq!((history.count(), history.has_undone()), (1, true));
+        history.put_back(&mut now).unwrap();
+        assert_eq!(now, lines("a b c"));
+        assert!(history.fits(&now));
+        // Another line in its place is another change.
+        history.take_back(&mut now).unwrap();
+        let was = std::mem::replace(&mut now, lines("a b d"));
+        assert!(!history.record(was, (0, 0), &now, (1, 0)));
+        assert!(!history.has_undone());
+    }
+
     #[test]
     fn what_cannot_be_put_back() {
         let mut history = History::default();

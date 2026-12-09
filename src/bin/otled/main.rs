@@ -14,7 +14,9 @@ Usage: otled [--indent N] FILE.OTL
   --keytest    ask for SKPlus's keys one at a time and say how each arrived
 
   OTLED_WIKI_COLOR in the environment names the color of the WikiWords, in
-  place of amber: #rrggbb, or one of the terminal's colors (cyan, lightred)";
+  place of amber: #rrggbb, or one of the terminal's colors (cyan, lightred)
+  OTLED_KEYLOG in the environment names a file that gets a line for each key
+  as the terminal sent it, with what the cursor's headline held after it";
 
 fn fail(why: &str) -> ! {
     eprintln!("otled: {why}");
