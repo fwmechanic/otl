@@ -495,7 +495,7 @@ fn block_bands(colors: Colors) -> (Color, Color) {
 
 /// The styles of the parts of the screen that otled sets off. The text of
 /// headlines and notes and the background are the terminal's own, and so are the
-/// three colors named here: its colors 6, 3 and 1, which follow its scheme.
+/// named colors, which follow its scheme.
 /// The amber of the changed dot and of the WikiWords is otled's own.
 #[derive(Debug, Clone, Copy)]
 struct Look {
@@ -513,6 +513,8 @@ struct Look {
     /// The dot for a changed outline: amber, on the terminal's background. A
     /// terminal that has not told its colors gets the dot in its yellow.
     changed: Style,
+    /// The read-only indicator on the status line.
+    read_only: Style,
     /// What otled says when it has not done what a key asked.
     refusal: Style,
     /// The rules of the status line.
@@ -600,6 +602,7 @@ impl Look {
             mark,
             tag_on_band: colors.is_some(),
             changed: Style::new().fg(amber),
+            read_only: Style::new().fg(Color::White).bg(Color::Red),
             refusal: Style::new().fg(Color::Red),
             rule,
             link: Style::new().add_modifier(Modifier::UNDERLINED),
@@ -798,15 +801,8 @@ pub struct App {
 /// Open the file and edit it until the user leaves.
 pub fn run(name: &str, indent: usize) -> Result<(), String> {
     let (file, bytes) = OutlineFile::open(name).map_err(|e| format!("{name}: {e}"))?;
-    let mut ed = match &bytes {
-        Some(bytes) => Editor::from_otl(bytes).map_err(|e| format!("{name}: {e}"))?,
-        None => Editor::new(),
-    };
-    ed.set_indent(indent);
-    let mut app = App::new(ed, file, name);
-    if bytes.is_none() {
-        app.say("New file");
-    }
+    let mut app = App::new(bytes.as_deref(), file, name).map_err(|e| format!("{name}: {e}"))?;
+    app.ed.set_indent(indent);
 
     let session = Session::start(true)?;
     app.look = Look::new(session.colors());
@@ -825,6 +821,11 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
             Err(why) => app.refuse(format!("{KEYLOG}: {log}: {why}")),
         }
     }
+    if let Some(reason) = app.file.read_only_reason() {
+        if app.message != reason {
+            app.message = format!("{reason}. {}", app.message);
+        }
+    }
     let result = Terminal::new(CrosstermBackend::new(io::stdout()))
         .and_then(|mut terminal| app.run(&mut terminal))
         .map_err(|e| format!("the terminal failed: {e}"));
@@ -833,13 +834,18 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
 }
 
 impl App {
-    fn new(ed: Editor, file: OutlineFile, name: &str) -> App {
-        App {
+    fn new(bytes: Option<&[u8]>, file: OutlineFile, name: &str) -> io::Result<App> {
+        let ed = Editor::open(bytes, file.read_only_reason().is_some())?;
+        let message = file
+            .read_only_reason()
+            .unwrap_or(if bytes.is_none() { "New file" } else { "" })
+            .to_owned();
+        Ok(App {
             ed,
             file,
             name: name.to_string(),
             look: Look::new(None),
-            message: String::new(),
+            message,
             refused: false,
             asking: None,
             help: None,
@@ -871,7 +877,7 @@ impl App {
             now: SystemTime::now,
             keylog: None,
             leaving: false,
-        }
+        })
     }
 
     /// Say something on the status line, until the next key.
@@ -925,6 +931,9 @@ impl App {
             || self.filters.is_some();
         if list || self.asking.is_some() || self.ed.notice().is_some() {
             return;
+        }
+        if self.file.read_only_reason().is_some() && self.ed.prompt().is_none() {
+            return self.refuse_read_only();
         }
         self.message.clear();
         let (text, plain) = self.plain(text);
@@ -1107,6 +1116,7 @@ impl App {
                     "Not pasted: an .OTL file cannot hold the character {c}"
                 ));
             }
+            Err(NotPasted::ReadOnly) => self.refuse_read_only(),
             Err(NotPasted::LineFull) => self.refuse(format!(
                 "Not pasted: a word is longer than a note's line, {MAX_LINE_CHARS} characters"
             )),
@@ -1247,6 +1257,7 @@ impl App {
         };
         match outcome {
             Outcome::Done | Outcome::Prefix | Outcome::Date | Outcome::DateAtEnd => {}
+            Outcome::ReadOnly => self.refuse_read_only(),
             Outcome::Save => self.save(false),
             Outcome::Leave if self.ed.changed() => self.save(true),
             Outcome::Leave => self.leaving = true,
@@ -1264,6 +1275,11 @@ impl App {
                 }
                 None => self.refuse("Nothing to copy"),
             },
+            Outcome::Paste
+                if self.file.read_only_reason().is_some() && self.ed.prompt().is_none() =>
+            {
+                self.refuse_read_only()
+            }
             Outcome::Paste => match (self.clipboard)() {
                 Ok(text) if text.trim().is_empty() => self.refuse("Nothing to paste"),
                 Ok(text) => self.paste(&text),
@@ -1444,6 +1460,7 @@ impl App {
                 }
             }
             Base::Esc => self.lost = None,
+            Base::Enter if self.file.read_only_reason().is_some() => self.refuse_read_only(),
             Base::Enter => {
                 let row = list.rows.swap_remove(list.chosen);
                 self.lost = None;
@@ -1488,6 +1505,7 @@ impl App {
         }
         let mut urls = self.ed.urls();
         match (urls.len(), wiki) {
+            (0, Some(_)) if self.file.read_only_reason().is_some() => self.refuse_read_only(),
             (0, Some(wiki)) => {
                 self.wiki_word = Some(wiki.word);
                 self.asking = Some(Asking::MakeHeadline);
@@ -1526,7 +1544,19 @@ impl App {
         }
     }
 
+    fn refuse_read_only(&mut self) {
+        self.refuse(
+            self.file
+                .read_only_reason()
+                .unwrap_or("Read-only")
+                .to_owned(),
+        );
+    }
+
     fn save(&mut self, leave: bool) {
+        if self.file.read_only_reason().is_some() {
+            return self.refuse_read_only();
+        }
         if self.file.is_kept() {
             // A version that a save kept stays as it was.
             self.refuse("A kept version is not saved over: c-k q leaves it as it is");
@@ -1802,9 +1832,12 @@ impl App {
             || self.filters.is_some()
             || self.lost.is_some()
             || matches!(self.ed.prompt(), Some(Prompt::Options { .. }));
-        let state = match self.ed.changed() {
-            true => CHANGED.to_string(),
-            false => String::new(),
+        let (mut state, state_style) = if self.file.read_only_reason().is_some() {
+            ("Read-only", look.read_only)
+        } else if self.ed.changed() {
+            (CHANGED, look.changed)
+        } else {
+            ("", Style::new())
         };
         // A question and a "Cannot" message have the cursor, as SKPlus's box has,
         // until a key answers.
@@ -1833,9 +1866,20 @@ impl App {
                 // Before the box's words a rule and a space, and the dot with
                 // its rule if it shows; behind the text a space, the cursor's
                 // cell and a space.
+                // Leave at least four cells of the field in a narrow window.
+                if state == "Read-only" && width < len(state) + len(asks) + 13 {
+                    state = "RO";
+                }
                 let before = match state.is_empty() {
                     true => 2,
-                    false => len(&state) + 5,
+                    false => len(state) + 5,
+                };
+                let asks = if matches!(prompt, Some(Prompt::Write { .. }))
+                    && width < before + len(asks) + 8
+                {
+                    "File:"
+                } else {
+                    asks
                 };
                 let room = width.saturating_sub(before + len(asks) + 4);
                 let from = field.text.len().saturating_sub(room);
@@ -1921,7 +1965,7 @@ impl App {
             }
             (None, None, None, None) => (self.message.clone(), self.refused),
         };
-        let mut parts: Vec<(Part, String)> = [(Part::State, state), (Part::Said, said)]
+        let mut parts: Vec<(Part, String)> = [(Part::State, state.to_owned()), (Part::Said, said)]
             .into_iter()
             .filter(|(_, part)| !part.is_empty())
             .collect();
@@ -2011,7 +2055,7 @@ impl App {
             let first = text.chars().next().map_or(0, char::len_utf8);
             let (mark, rest) = match part {
                 Part::Headline | Part::Hoist => (look.mark, plain),
-                Part::State => (look.changed, look.changed),
+                Part::State => (state_style, state_style),
                 Part::Said if refused => (look.refusal, look.refusal),
                 Part::Name | Part::Said => (plain, plain),
             };
@@ -2082,8 +2126,10 @@ mod tests {
         let path = dir.join("T.OTL");
         fs::write(&path, OUTLINE).unwrap();
         let (file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        let ed = Editor::from_otl(&bytes.unwrap()).unwrap();
-        (App::new(ed, file, "T.OTL"), Scratch { dir, path })
+        (
+            App::new(bytes.as_deref(), file, "T.OTL").unwrap(),
+            Scratch { dir, path },
+        )
     }
 
     fn keys(app: &mut App, keys: &str) {
@@ -2130,6 +2176,80 @@ mod tests {
             rows.push(row.trim_end().to_string());
         }
         Drawn { rows, cursor, bar }
+    }
+
+    #[test]
+    fn a_second_session_browses_but_cannot_edit_or_save() {
+        let (mut writer, scratch) = app("two-sessions");
+        // Start the viewer on an unexpanded date word.
+        writer.ed.paste("@tomorrow ").unwrap();
+        let seed = writer.ed.to_otl();
+        assert_eq!(writer.file.save(&seed, false).unwrap(), Save::Saved);
+        let (file, bytes) = OutlineFile::open(scratch.path.to_str().unwrap()).unwrap();
+        let mut view = App::new(bytes.as_deref(), file, "T.OTL").unwrap();
+        let white_on_red = |app: &mut App, width| {
+            let (buffer, _) = cells(app, width, 6);
+            (0..width)
+                .map(|x| &buffer[(x, 0)])
+                .filter(|cell| cell.fg == Color::White && cell.bg == Color::Red)
+                .map(Cell::symbol)
+                .collect::<String>()
+        };
+        assert_eq!(white_on_red(&mut view, 90), "Read-only");
+        let status = &draw(&mut view, 90, 6).rows[0];
+        assert!(status.contains("Read-only") && status.contains("Another otled session"));
+        let content = |app: &App| {
+            app.ed
+                .headlines()
+                .iter()
+                .map(|h| (h.level, h.text.clone(), h.note.clone()))
+                .collect::<Vec<_>>()
+        };
+        let original = content(&view);
+        keys(&mut view, "right down up f7 f8 a-[ a-]");
+        for command in [
+            "x", "del", "enter", "a-x", "c-d", "c-q u", "c-q a", "c-k y", "c-v", "a-bksp", "f2",
+        ] {
+            keys(&mut view, command);
+            assert!(
+                view.refused && view.message.contains("Another otled session"),
+                "{command}"
+            );
+            assert!(view.asking.is_none() && view.ed.prompt().is_none());
+        }
+        view.paste("https://example.test/");
+        assert!(view.refused && view.asking.is_none());
+        keys(&mut view, "f9");
+        assert!(view.ed.note().is_some());
+        for command in [
+            "x", "enter", "tab", "c-q y", "c-y", "c-d", "c-q a", "c-v", "a-bksp",
+        ] {
+            keys(&mut view, command);
+            assert!(view.refused, "{command}");
+        }
+        view.paste("one\ntwo");
+        keys(&mut view, "esc c-q f");
+        view.paste("B mid");
+        assert!(draw(&mut view, 60, 6).rows[0].contains("Find: B mid"));
+        assert!(draw(&mut view, 20, 6).rows[0].contains("Find:  mid"));
+        assert_eq!(white_on_red(&mut view, 20), "RO");
+        keys(&mut view, "enter c-c");
+        assert!(view.copied.as_deref().is_some_and(|s| s.contains("B mid")));
+        keys(&mut view, "f1");
+        assert!(draw(&mut view, 60, 6).rows[0].contains("Read-only"));
+        keys(&mut view, "esc");
+        assert_eq!(content(&view), original);
+        assert!(!view.ed.changed());
+        keys(&mut view, "c-k w c o p y");
+        assert!(draw(&mut view, 20, 6).rows[0].contains("File: copy"));
+        keys(&mut view, "enter");
+        assert!(scratch.dir.join("copy.OTL").is_file());
+        assert_eq!(fs::read(&scratch.path).unwrap(), seed);
+        assert_eq!(scratch.kept().len(), 1);
+        keys(&mut view, "esc");
+        assert!(view.leaving && view.asking.is_none());
+        keys(&mut writer, "x f2");
+        assert_ne!(fs::read(&scratch.path).unwrap(), seed);
     }
 
     #[test]
@@ -4392,8 +4512,7 @@ mod tests {
         let kept = kept.map(|entry| entry.unwrap().path()).next().unwrap();
         let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(OUTLINE));
-        let ed = Editor::from_otl(OUTLINE).unwrap();
-        let mut old = App::new(ed, file, "T.OTL.kept");
+        let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
         keys(&mut old, "y f2");
         assert_eq!(
             old.message,
@@ -4407,8 +4526,8 @@ mod tests {
         assert!(old.leaving);
         assert_eq!(fs::read(&kept).unwrap(), OUTLINE);
         // Unchanged, it is left as any outline is.
-        let (file, _) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
-        let mut old = App::new(Editor::from_otl(OUTLINE).unwrap(), file, "T.OTL.kept");
+        let (file, bytes) = OutlineFile::open(kept.to_str().unwrap()).unwrap();
+        let mut old = App::new(bytes.as_deref(), file, "T.OTL.kept").unwrap();
         keys(&mut old, "down esc");
         assert!(old.leaving);
     }

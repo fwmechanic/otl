@@ -71,6 +71,13 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 
 - The file is named on the command line (`otled FILE.OTL`); SKPlus asks for it.
   A file that does not exist starts a new outline, as in SKPlus.
+- Only one otled session can edit an outline at a time, including a new
+  outline before its first save. Another session opens a read-only snapshot
+  and says why. It can search, copy, and export to a new file. Reopen after
+  the writer exits to edit the latest contents.
+- Otled locks a persistent empty sibling named `.NAME.OTL.lock`. The system
+  releases the lock when the editor exits or crashes. If otled cannot lock
+  the sibling, it shows the reason and opens for browsing.
 - Every save keeps the version of the file that it replaces, in a folder
   `.kbackup` beside the file, as `NAME.OTL.YYYYMMDD_HHMMSS`: the time (by
   this machine's clock) at which that version was written, which the kept

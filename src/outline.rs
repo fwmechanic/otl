@@ -320,6 +320,7 @@ pub enum Pasted {
 /// Why nothing of a paste was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotPasted {
+    ReadOnly,
     /// It has a character that code page 437, and so an .OTL file, does not have.
     NoSuchChar(char),
     /// A word of it is longer than a line of a note can be.
@@ -338,6 +339,7 @@ pub struct Copied {
 /// What a key led to, for the program that owns the terminal and the file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
+    ReadOnly,
     /// Done; draw the window again.
     Done,
     /// The first key of a two-key command (`c-k`, `c-q`); the next key completes it.
@@ -1009,6 +1011,7 @@ struct Before {
 }
 
 pub struct Editor {
+    read_only: bool,
     /// The headlines in the file's order. An outline can have none.
     lines: Vec<Headline>,
     /// The headline the cursor is on. It is always one that shows.
@@ -1143,6 +1146,17 @@ impl Editor {
         Ok(ed)
     }
 
+    /// Open a file, or start an empty outline if it does not exist. A viewer
+    /// may move the cursor, search, fold and filter for the whole session.
+    pub fn open(bytes: Option<&[u8]>, read_only: bool) -> io::Result<Editor> {
+        let mut editor = match bytes {
+            Some(bytes) => Self::from_otl(bytes)?,
+            None => Self::new(),
+        };
+        editor.read_only = read_only;
+        Ok(editor)
+    }
+
     /// A new outline, as SKPlus starts one when there is no file: one headline,
     /// without text. (A file can hold an outline with no headline at all; see
     /// `run`.)
@@ -1152,6 +1166,7 @@ impl Editor {
 
     fn with(lines: Vec<Headline>) -> Editor {
         let mut ed = Editor {
+            read_only: false,
             history: History::default(),
             kept: lines.clone(),
             kept_cursor: (0, 0),
@@ -1465,6 +1480,9 @@ impl Editor {
             }
             return Ok(Pasted::Nothing);
         }
+        if self.read_only {
+            return Err(NotPasted::ReadOnly);
+        }
         if let Some(note) = self.note.as_mut() {
             if text.is_empty() {
                 return Ok(Pasted::Nothing);
@@ -1556,6 +1574,9 @@ impl Editor {
     /// for all of it gets none of it (SKPlus puts it in and cuts the headline
     /// off behind its 255th character).
     pub fn date(&mut self, text: &str) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
         self.step(|ed| ed.do_date(text))
     }
 
@@ -1572,6 +1593,7 @@ impl Editor {
             }
         }
         match self.do_paste(text) {
+            Err(NotPasted::ReadOnly) => Outcome::ReadOnly,
             Err(NotPasted::NoSuchChar(c)) => Outcome::NoSuchChar(c),
             Err(NotPasted::LineFull) => Outcome::NoteLineFull,
             Err(NotPasted::NoteFull) => Outcome::NoteFull,
@@ -1587,6 +1609,9 @@ impl Editor {
     /// The previous position stays what it was. An outline without a headline
     /// gets none, as in SKPlus. Not while a note's window is open.
     pub fn date_at_end(&mut self, text: &str) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
         self.step(|ed| ed.do_date_at_end(text))
     }
 
@@ -1626,6 +1651,9 @@ impl Editor {
     /// it. The cursor goes to it. Not while a note's window, a box or a
     /// question is open.
     pub fn bring_back(&mut self, lost: &Lost) -> Option<Back> {
+        if self.read_only {
+            return None;
+        }
         self.step(|ed| ed.do_bring_back(lost))
     }
 
@@ -1696,6 +1724,9 @@ impl Editor {
     /// For the answer Y to the question the program asks when a URL is pasted
     /// on a headline; not while a note's window is open.
     pub fn paste_url(&mut self, url: &str) -> Result<Pasted, NotPasted> {
+        if self.read_only {
+            return Err(NotPasted::ReadOnly);
+        }
         self.step(|ed| ed.do_paste_url(url))
     }
 
@@ -2161,6 +2192,9 @@ impl Editor {
     /// word is not left as it was typed, but becomes its date again when
     /// the cursor leaves it.
     fn date_step(&mut self, word: WordAt, from: Option<usize>) {
+        if self.read_only {
+            return;
+        }
         let Some(date) = self.date_of(&word) else {
             return;
         };
@@ -2223,6 +2257,9 @@ impl Editor {
     /// date at the end of its text (`@!261209`), or, if it has a done tag,
     /// take that away. A headline without room for the tag gets none.
     fn mark_done(&mut self) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
         let Some(clock) = self.clock else {
             return Outcome::Done;
         };
@@ -2475,6 +2512,9 @@ impl Editor {
     /// word for its text and the cursor behind it. A note's window closes for
     /// it, and a hoist is left.
     pub fn make_headline(&mut self, word: &str) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
         self.step(|ed| ed.do_make_headline(word))
     }
 
@@ -3389,6 +3429,7 @@ impl Editor {
                 return Outcome::Prefix;
             }
             // Nor an undo of whatever was changed.
+            Base::Backspace if (alt || alt_shift) && self.read_only => return Outcome::ReadOnly,
             Base::Backspace if alt => return self.undo(),
             Base::Backspace if alt_shift => return self.redo(),
             // Nor tags that say when a headline matters, or that it is done.
@@ -3457,6 +3498,30 @@ impl Editor {
     }
 
     fn run(&mut self, command: Command) -> Outcome {
+        use Command::*;
+        if self.read_only
+            && matches!(
+                command,
+                InsertTab
+                    | DeletePreviousChar
+                    | DeleteChar
+                    | DeleteWord
+                    | DeleteRest
+                    | InsertHeadline
+                    | InsertHeadlineDeeper
+                    | DeleteHeadline
+                    | Promote
+                    | Demote
+                    | MoveUp
+                    | MoveDown
+                    | BlockCopy
+                    | BlockTransfer
+                    | BlockDelete
+                    | SearchReplace
+            )
+        {
+            return Outcome::ReadOnly;
+        }
         // Without headlines there is nothing to move over, open, close or
         // change. The boxes of the search commands open all the same.
         let asks = matches!(
@@ -3951,7 +4016,7 @@ impl Editor {
         };
         for (i, h) in self.lines.iter_mut().enumerate() {
             let marked = (first..end).contains(&i);
-            self.changed |= h.marked != marked;
+            self.changed |= !self.read_only && h.marked != marked;
             h.marked = marked;
         }
         self.block_shown = true;
@@ -4222,12 +4287,13 @@ impl Editor {
     /// inside it `c-q w` and `c-q z` close it and then go on to another note.
     fn note_key(&mut self, first: Option<Key>, key: Key) -> Outcome {
         let note = self.note.as_mut().expect("a note's window is open");
-        let step = note.key(first, key);
+        let step = note.key(first, key, self.read_only);
         if note.edited() {
             self.lines[self.cur].note = note.bytes();
             self.changed = true;
         }
         match step {
+            Step::ReadOnly => Outcome::ReadOnly,
             Step::Done => Outcome::Done,
             Step::Prefix => {
                 self.prefix = Some(key);
@@ -4257,6 +4323,7 @@ impl Editor {
                 self.prompt = Some(Prompt::Find(Field::offer(&self.search.text)));
                 Outcome::Done
             }
+            Step::Replace if self.read_only => Outcome::ReadOnly,
             Step::Replace => {
                 let text = Field::offer(&self.search.text);
                 self.prompt = Some(Prompt::Replace { text, with: None });
@@ -4631,6 +4698,9 @@ impl Editor {
 
     /// A typed character. Past the end of the text, the gap is filled with spaces.
     fn type_char(&mut self, c: char) -> Outcome {
+        if self.read_only {
+            return Outcome::ReadOnly;
+        }
         let Some(byte) = cp437_byte(c) else {
             return Outcome::NoSuchChar(c);
         };

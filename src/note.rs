@@ -38,6 +38,7 @@ const LINE_END: &[u8] = b"\r\n";
 /// What a key led to, for the outline that owns the note.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
+    ReadOnly,
     Done,
     /// `c-k` or `c-q`: the next key completes the command.
     Prefix,
@@ -429,7 +430,7 @@ impl Note {
     // ---- keys ----
 
     /// Give the note a key; `first` is the `c-k` or `c-q` it completes, if any.
-    pub(crate) fn key(&mut self, first: Option<Key>, key: Key) -> Step {
+    pub(crate) fn key(&mut self, first: Option<Key>, key: Key, read_only: bool) -> Step {
         use Command::*;
         self.edited = false;
         // Any key but a typed character ends a stretch of typing.
@@ -513,6 +514,7 @@ impl Note {
                 Base::Char('l') if ctrl => return Step::Again,
                 // Nor these two. Its *Delete Undo Line* (`c-q l`), which puts
                 // the cursor's line back, is not here: this undo does more.
+                Base::Backspace if (alt || alt_shift) && read_only => return Step::ReadOnly,
                 Base::Backspace if alt => return self.undo(),
                 Base::Backspace if alt_shift => return self.redo(),
                 Base::Char('k' | 'q') if ctrl => return Step::Prefix,
@@ -520,6 +522,9 @@ impl Note {
                 Base::F(9) if none => return Step::Done,
                 // Any other character goes into the note, the keypad's `*` too.
                 Base::Char(c) | Base::Keypad(c) if none => {
+                    if read_only {
+                        return Step::ReadOnly;
+                    }
                     let Some(byte) = cp437_byte(c) else {
                         return Step::NoSuchChar(c);
                     };
@@ -529,6 +534,14 @@ impl Note {
                 _ => return Step::Unknown(key),
             },
         };
+        if read_only
+            && matches!(
+                command,
+                NewLine | Tab | DeleteBefore | Delete | DeleteWord | DeleteLine | DeleteRest
+            )
+        {
+            return Step::ReadOnly;
+        }
         // The previous position is the cursor's place before a command that came
         // by a letter key, the second key of `c-q` included. The same command
         // by an arrow or another named key leaves it alone, and so do `c-i`
@@ -1214,7 +1227,7 @@ mod tests {
                 None => vec![Key::parse(token).unwrap_or_else(|| panic!("{token}: not a key"))],
             };
             for key in typed {
-                let step = note.key(first.take(), key);
+                let step = note.key(first.take(), key, false);
                 if step == Step::Prefix {
                     first = Some(key);
                 }

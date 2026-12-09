@@ -62,15 +62,15 @@ fn not_kept(dir: &Path, e: io::Error) -> io::Error {
 
 /// A new file for writing, which nobody may read who may not read the file it
 /// stands for (`None`: there is none, and the file is as any new file).
-fn create(path: &Path, like: Option<&fs::Metadata>) -> io::Result<File> {
+fn create(path: &Path, mode: Option<u32>) -> io::Result<File> {
     let mut how = OpenOptions::new();
     how.write(true).create_new(true);
-    if let Some(like) = like {
-        how.mode(like.permissions().mode());
+    if let Some(mode) = mode {
+        how.mode(mode);
     }
     let file = how.open(path)?;
-    if let Some(like) = like {
-        if let Err(e) = file.set_permissions(like.permissions()) {
+    if let Some(mode) = mode {
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
             let _ = fs::remove_file(path);
             return Err(e);
         }
@@ -96,7 +96,70 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The sidecar stays in place across saves and sessions. Only the kernel lock
+// confers ownership. Dropping the file (including on process exit) releases it.
+enum Access {
+    Writer { _lock: File },
+    Viewer(String),
+    KeptVersion,
+}
+
+impl Access {
+    fn open(path: &Path) -> Self {
+        if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir == KEPT_DIR)
+        {
+            return Self::KeptVersion;
+        }
+        let sidecar = Self::sidecar(path);
+        match Self::lock(&sidecar) {
+            Ok(lock) => Self::Writer { _lock: lock },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Self::Viewer("Another otled session is editing this outline".into())
+            }
+            Err(e) => Self::Viewer(format!("Cannot lock {}: {e}", sidecar.display())),
+        }
+    }
+
+    fn sidecar(path: &Path) -> PathBuf {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(".lock");
+        path.with_file_name(name)
+    }
+
+    fn lock(path: &Path) -> io::Result<File> {
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(flags);
+        let file = match options.open(path) {
+            // A shared outline may have a sidecar created by another user.
+            // Local flock also works on a read-only descriptor.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)
+                .or(Err(e))?,
+            other => other?,
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(io::Error::other("expected an empty regular lock file"));
+        }
+        file.try_lock()?;
+        Ok(file)
+    }
+}
+
 pub struct OutlineFile {
+    access: Access,
     path: PathBuf,
     /// `None`: there was no such file.
     seen: Option<Disk>,
@@ -109,10 +172,12 @@ impl OutlineFile {
     pub fn open(path: &str) -> io::Result<(OutlineFile, Option<Vec<u8>>)> {
         // A link is followed, so that a save replaces the file and not the link.
         let path = versions::outline_path(Path::new(path))?;
+        let access = Access::open(&path);
         let seen = read_disk(&path)?;
         let bytes = seen.as_ref().map(|old| old.bytes.clone());
         Ok((
             OutlineFile {
+                access,
                 path,
                 seen,
                 asked: None,
@@ -124,8 +189,14 @@ impl OutlineFile {
     /// The file is itself a version that a save kept: it is in a folder of
     /// kept versions. Such a file is looked at and not saved over.
     pub fn is_kept(&self) -> bool {
-        let folder = self.path.parent().and_then(Path::file_name);
-        folder.is_some_and(|folder| folder == KEPT_DIR)
+        matches!(self.access, Access::KeptVersion)
+    }
+
+    pub fn read_only_reason(&self) -> Option<&str> {
+        match &self.access {
+            Access::Viewer(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     /// The versions of the file, oldest first, each with its name and its
@@ -160,7 +231,7 @@ impl OutlineFile {
         let modified = was.modified()?;
         for n in 1.. {
             let kept = self.backup_name(&dir, modified, n);
-            match create(&kept, Some(was)) {
+            match create(&kept, Some(was.permissions().mode())) {
                 Ok(mut file) => {
                     let written = (|| {
                         file.write_all(old)?;
@@ -214,11 +285,38 @@ impl OutlineFile {
     /// is the error `AlreadyExists`, and the file stays as it is. Nobody may
     /// read the new file who may not read the outline's.
     pub fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let like = fs::metadata(&self.path).ok();
-        let mut file = create(path, like.as_ref())?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // An outline may already be open for editing before its first save.
+        // Reserve the destination as a writer does. publish_new still decides
+        // whether the name is free at publication, including dangling links.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let target = versions::outline_path(path)?;
+        let reservation = (target != self.path).then(|| Access::open(&target));
+        if let Access::Viewer(reason) = reservation.as_ref().unwrap_or(&self.access) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason.clone(),
+            ));
+        }
+        let opened = self
+            .seen
+            .as_ref()
+            .map(|disk| disk.meta.permissions().mode());
+        let mode = match fs::metadata(&self.path) {
+            Ok(meta) => Some(meta.permissions().mode() & opened.unwrap_or(0o777) & 0o777),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => opened.map(|mode| mode & 0o777),
+            Err(e) => return Err(e),
+        };
+        let (tmp, mut file) = Self::temporary(&target, mode)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| publish_new(&tmp, path));
         if written.is_err() {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(tmp);
         }
         written
     }
@@ -267,6 +365,21 @@ impl OutlineFile {
     /// version (`keep`); then the new file is moved over it, so that the file is
     /// at every moment either the old one or the new one.
     pub fn save(&mut self, bytes: &[u8], confirmed: bool) -> io::Result<Save> {
+        match &self.access {
+            Access::Writer { .. } => {}
+            Access::Viewer(reason) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    reason.clone(),
+                ))
+            }
+            Access::KeptVersion => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "A kept version is not saved over",
+                ))
+            }
+        }
         // A rename replaces the inode. Lock the stable directory for the duration
         // of this save so two editors check and replace the file in order.
         let folder = self.folder();
@@ -292,7 +405,10 @@ impl OutlineFile {
             return Ok(Save::Saved);
         }
 
-        let (tmp, mut f) = self.temporary(old.as_ref().map(|old| &old.meta))?;
+        let (tmp, mut f) = Self::temporary(
+            &self.path,
+            old.as_ref().map(|old| old.meta.permissions().mode()),
+        )?;
         let result = (|| {
             f.write_all(bytes)?;
             f.sync_all()?;
@@ -352,15 +468,13 @@ impl OutlineFile {
         result
     }
 
-    fn temporary(&self, like: Option<&fs::Metadata>) -> io::Result<(PathBuf, File)> {
+    fn temporary(target: &Path, mode: Option<u32>) -> io::Result<(PathBuf, File)> {
         for serial in 0u64.. {
-            let path = self
-                .path
-                .with_file_name(format!(".otled-{}-{serial}.tmp", std::process::id()));
-            if path.file_name() == self.path.file_name() {
+            let path = target.with_file_name(format!(".otled-{}-{serial}.tmp", std::process::id()));
+            if path == target {
                 continue;
             }
-            match create(&path, like) {
+            match create(&path, mode) {
                 Ok(file) => return Ok((path, file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -423,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_saves_leave_one_current_version_and_untouched_neighbors() {
+    fn simultaneous_opens_elect_one_writer_and_saves_keep_its_lock() {
         let dir = scratch("concurrent");
         let path = dir.join("T.OTL");
         fs::write(&path, b"old").unwrap();
@@ -434,35 +548,40 @@ mod tests {
         for neighbor in &neighbors {
             fs::write(neighbor, b"existing").unwrap();
         }
+        let alias = dir.join("alias.otl");
+        std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
         let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            let handles = [b"one", b"two"].map(|contents| {
-                let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    (file.save(contents, false).unwrap(), contents)
-                })
-            });
-            let results = handles.map(|h| h.join().unwrap());
-            assert_eq!(
-                results
-                    .iter()
-                    .filter(|(state, _)| *state == Save::Changed)
-                    .count(),
-                1
-            );
-            let (_, contents) = results
-                .iter()
-                .find(|(state, _)| *state == Save::Saved)
-                .unwrap();
-            assert_eq!(&fs::read(&path).unwrap(), contents);
+        let open = |path: &Path| {
+            barrier.wait();
+            OutlineFile::open(path.to_str().unwrap()).unwrap().0
+        };
+        let mut files = std::thread::scope(|scope| {
+            let first = scope.spawn(|| open(&path));
+            let second = open(&alias);
+            [first.join().unwrap(), second]
         });
+        files.sort_by_key(|f| f.read_only_reason().is_some());
+        let [mut writer, mut viewer] = files;
+        assert!(writer.read_only_reason().is_none() && viewer.read_only_reason().is_some());
+        for contents in [b"one", b"two"] {
+            assert_eq!(writer.save(contents, false).unwrap(), Save::Saved);
+            let (third, bytes) = OutlineFile::open(alias.to_str().unwrap()).unwrap();
+            assert!(third.read_only_reason().is_some());
+            assert_eq!(bytes.unwrap(), contents);
+        }
+        drop(writer);
+        assert_eq!(
+            viewer.save(b"stale", true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let (mut next, bytes) = OutlineFile::open(alias.to_str().unwrap()).unwrap();
+        assert_eq!(bytes.unwrap(), b"two");
+        assert_eq!(next.save(b"three", false).unwrap(), Save::Saved);
         for neighbor in &neighbors {
             assert_eq!(fs::read(neighbor).unwrap(), b"existing");
         }
-        assert_eq!(names(&dir).len(), 4);
-        assert_eq!(names(&dir.join(KEPT_DIR)).len(), 1);
+        assert!(dir.join(".T.OTL.lock").is_file());
+        assert!(!dir.join(".alias.otl.lock").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -475,7 +594,7 @@ mod tests {
         let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         let original = file.seen.as_ref().unwrap();
         file.keep(&original.bytes, &original.meta).unwrap();
-        let (tmp, mut other) = file.temporary(None).unwrap();
+        let (tmp, mut other) = OutlineFile::temporary(&file.path, None).unwrap();
         other.write_all(b"another writers version").unwrap();
         other
             .set_modified(original.meta.modified().unwrap())
@@ -537,12 +656,16 @@ mod tests {
         let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(&b"one"[..]));
         assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
+        drop(file);
         written_at(&path, at(3600));
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(file.save(b"three", false).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"three");
-        // Beside the file there is the folder and nothing else.
-        assert_eq!(names(&dir), [".kbackup", "OUTLINE.OTL"]);
+        // The sidecar remains beside the outline across saves.
+        assert_eq!(
+            names(&dir),
+            [".OUTLINE.OTL.lock", ".kbackup", "OUTLINE.OTL"]
+        );
         let (one, two) = (
             format!("OUTLINE.OTL.{}", local_stamp(at(0))),
             format!("OUTLINE.OTL.{}", local_stamp(at(3600))),
@@ -565,7 +688,7 @@ mod tests {
         written_at(&path, at(0));
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(file.save(b"one", false).unwrap(), Save::Saved);
-        assert_eq!(names(&dir), ["OUTLINE.OTL"]);
+        assert_eq!(names(&dir), [".OUTLINE.OTL.lock", "OUTLINE.OTL"]);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), at(0));
         // Nor after a save that did write.
         assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
@@ -582,6 +705,7 @@ mod tests {
         for contents in [&b"one"[..], b"two", b"three", b"four"] {
             assert_eq!(file.save(contents, false).unwrap(), Save::Saved);
             written_at(&path, at(0));
+            drop(file);
             (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         }
         let stamp = local_stamp(at(0));
@@ -607,6 +731,68 @@ mod tests {
     }
 
     #[test]
+    fn a_new_outline_is_reserved_before_its_first_save() {
+        let dir = scratch("reserved-new");
+        let new = dir.join("new.OTL");
+        let open = || OutlineFile::open(new.to_str().unwrap()).unwrap().0;
+        let (writer, mut viewer) = (open(), open());
+        let (source, _) = OutlineFile::open(dir.join("source.OTL").to_str().unwrap()).unwrap();
+        assert!(writer.read_only_reason().is_none());
+        assert!(viewer.read_only_reason().is_some());
+        assert!(source.write_new(&new, b"export").is_err());
+        assert!(viewer.save(b"edit", false).is_err());
+        drop(writer);
+        assert!(viewer.write_new(&new, b"stale").is_err());
+        assert!(!new.exists());
+        viewer.write_new(&dir.join("copy.OTL"), b"copy").unwrap();
+        source.write_new(&new, b"export").unwrap();
+        assert_eq!(fs::read(new).unwrap(), b"export");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_exports_keep_the_opened_files_permissions_after_a_move() {
+        let dir = scratch("viewer-export");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"private").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_writer, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let (view, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        assert!(view.read_only_reason().is_some());
+        fs::rename(&path, dir.join("moved")).unwrap();
+        for name in ["first", "second"] {
+            let copy = view.beside(name, "");
+            view.write_new(&copy, bytes.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::write(&path, b"replacement").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unusable_lock_leaves_the_outline_readable_and_explains_why() {
+        let dir = scratch("lock-error");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"original").unwrap();
+        let sidecar = dir.join(".T.OTL.lock");
+        fs::write(&sidecar, b"already in use").unwrap();
+        let (mut view, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(bytes.as_deref(), Some(&b"original"[..]));
+        assert!(view.read_only_reason().unwrap().starts_with("Cannot lock"));
+        assert_eq!(
+            view.save(b"change", true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(sidecar).unwrap(), b"already in use");
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_new_file_has_nothing_to_keep() {
         let dir = scratch("new");
         let path = dir.join("fresh.otl");
@@ -614,7 +800,7 @@ mod tests {
         assert!(bytes.is_none());
         assert_eq!(file.save(b"made", false).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"made");
-        assert_eq!(names(&dir), ["fresh.otl"]);
+        assert_eq!(names(&dir), [".fresh.otl.lock", "fresh.otl"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -646,7 +832,10 @@ mod tests {
         assert!(why.starts_with("no backup in "), "{why}");
         assert!(why.contains(".kbackup: "), "{why}");
         assert_eq!(fs::read(&path).unwrap(), b"one");
-        assert_eq!(names(&dir), [".kbackup", "OUTLINE.OTL"]);
+        assert_eq!(
+            names(&dir),
+            [".OUTLINE.OTL.lock", ".kbackup", "OUTLINE.OTL"]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -717,7 +906,10 @@ mod tests {
             .write_new(&file.beside("sub/part", ""), b"x")
             .unwrap_err();
         assert_eq!(nowhere.kind(), io::ErrorKind::NotFound);
-        assert_eq!(names(&dir), ["T.OTL", "part.OTL"]);
+        assert_eq!(
+            names(&dir),
+            [".T.OTL.lock", ".part.OTL.lock", "T.OTL", "part.OTL"]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
