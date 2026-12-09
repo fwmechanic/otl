@@ -8,7 +8,7 @@
 #
 # Env:
 #   OTL_ARCHDIR        Override archive dir (default: <dir>/.otl-archive)
-#   ALWAYS_ARCHIVE=1   Archive on every write, even if canonical unchanged
+#   ALWAYS_ARCHIVE=1   Archive on every write, even if the file is unchanged
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 see() ( { set -x; } 2>/dev/null ; "$@" )
@@ -24,7 +24,7 @@ Examples:
   $(basename "$0") ~/SKPLUS --validate
 
 Notes:
-  - Requires: inotifywait (inotify-tools), diff, awk.
+  - Requires: inotifywait (inotify-tools), diff, flock.
   - Finds 'otl' in PATH; else uses ./target/release/otl.
   - Archives to: <dir>/.otl-archive/<stem>.<YYYYMMDD_HHMMSS_mmm>.{OTL,canon.txt}
 USAGE
@@ -40,12 +40,16 @@ EXTRA_ARGS=("$@")
 # -------- deps --------
 have inotifywait || die "Missing 'inotifywait' (sudo apt install inotify-tools)"
 have diff        || die "Missing 'diff'"
-have awk         || die "Missing 'awk'"
+have flock      || die "Missing 'flock' (util-linux)"
 
 # -------- otl binary --------
-if have otl; then OTL=otl
-elif [ -x ./target/release/otl ]; then OTL=./target/release/otl
-else die "Could not find 'otl' (PATH or ./target/release/otl)"; fi
+supports_note_omission() {
+  # An empty outline. An older otl treats --canon-no-notes as a file name.
+  printf '\x1a\x93\x1a\x1a' | "$1" --canon-no-notes - >/dev/null 2>&1
+}
+if have otl && supports_note_omission otl; then OTL=otl
+elif [ -x ./target/release/otl ] && supports_note_omission ./target/release/otl; then OTL=./target/release/otl
+else die "The watcher needs an otl with --canon-no-notes. Run make build."; fi
 
 # Ensure --canon present (we'll filter note bodies below for diffs)
 case " ${EXTRA_ARGS[*]} " in
@@ -68,122 +72,105 @@ ARCH_DIR()  {
   printf %s "${OTL_ARCHDIR:-$d/.otl-archive}"
 }
 
-# Produce canonical text with note bodies omitted (keeps "noteLen=", "note", "/note")
-filter_canon() {
-  awk '
-    BEGIN { in_note=0 }
-    /^note$/      { in_note=1; print "note"; print "[note body omitted]"; next }
-    /^\/note$/    { in_note=0; print "/note"; next }
-    in_note == 1  { next }
-    { print }
-  ' "$1"
-}
-
 # Build/refresh baseline for a file (if missing)
-ensure_baseline() {
+ensure_baseline() (
   local file="$1"
   local sdir; sdir="$(STATE_DIR "$file")"
-  mkdir -p "$sdir" 2>/dev/null || :
-  local base="$sdir/$(basename "$file").canon.txt"
+  mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
+  local base="$sdir/$(basename "$file").bin"
   [ -f "$base" ] && return 0
+  local tmp
+  tmp=$(mktemp "$sdir/.baseline.XXXXXX") || return 1
+  if cp -- "$file" "$tmp" && "$OTL" --canon "$tmp" >/dev/null 2>&1; then
+    mv -- "$tmp" "$base"
+  else
+    rm -f -- "$tmp"
+  fi
+)
 
-  local tmp; tmp="$(mktemp -t ".canon.$(basename "$file").XXXXXX")" || return 0
-  "$OTL" --canon "$file" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
-  filter_canon "$tmp" >"$base"
-  rm -f "$tmp"
-}
+# Serialize archive names across watchers that share OTL_ARCHDIR.
+archive_pair() (
+  local arch=$1 file=$2 bin=$3 canon=$4
+  mkdir -p -- "$arch" || return 1
+  if [[ ! $arch -ef $5 ]]; then
+    exec 8<"$arch" && flock 8 || return 1
+  fi
+  local name stem ext ts serial=1 suffix="" bin_out canon_out
+  name=$(basename "$file"); stem=${name%.*}; ext=${name##*.}
+  ts=$(date +%Y%m%d_%H%M%S_%3N)
+  while :; do
+    bin_out="$arch/${stem}.${ts}${suffix}.${ext}"
+    canon_out="$arch/${stem}.${ts}${suffix}.canon.txt"
+    [[ ! -e $bin_out && ! -L $bin_out && ! -e $canon_out && ! -L $canon_out ]] && break
+    suffix="-$((++serial))"
+  done
+  if ! cp -- "$bin" "$bin_out" || ! cp -- "$canon" "$canon_out"; then
+    rm -f -- "$bin_out" "$canon_out"
+    return 1
+  fi
+  printf 'Archived: %q\n' "$bin_out" "$canon_out"
+)
 
-# Handle one write/rename event for a file
-handle_file_event() {
-  local file="$1"
-  is_otl "$file" || return 0
-  [ -f "$file" ] || return 0
-
-  ensure_baseline "$file"
-  local sdir base; sdir="$(STATE_DIR "$file")"; base="$sdir/$(basename "$file").canon.txt"
-
-  # Retry parse on partial writes
-  local tries=12 last_rc=1 canon_raw canon_filt warn tmpbin
-  while (( tries-- > 0 )); do
-    tmpbin="$(mktemp -t ".curr.$(basename "$file").bin.XXXXXX")" || return 0
-    cp -f -- "$file" "$tmpbin" 2>/dev/null || { rm -f "$tmpbin"; sleep 0.05; continue; }
-
-    canon_raw="$(mktemp -t ".canon.$(basename "$file").raw.XXXXXX")" || { rm -f "$tmpbin"; return 0; }
-    warn="$(mktemp -t ".otl.warn.XXXXXX")" || { rm -f "$tmpbin" "$canon_raw"; return 0; }
-    "$OTL" "${EXTRA_ARGS[@]}" "$tmpbin" >"$canon_raw" 2>"$warn"
-    last_rc=$?
-    if (( last_rc == 0 )); then
-      canon_filt="$(mktemp -t ".canon.$(basename "$file").filt.XXXXXX")" || { rm -f "$tmpbin" "$canon_raw" "$warn"; return 0; }
-      filter_canon "$canon_raw" >"$canon_filt"
-
-      local lbl_prev="prev($(basename "$file"))"
-      local lbl_curr="curr($(basename "$file"))"
-      local diffout
-      if [ -s "$base" ]; then
-        diffout=$(diff -u -U0 --label "$lbl_prev" --label "$lbl_curr" "$base" "$canon_filt" || true)
-      else
-        diffout=$(diff -u -U0 --label "$lbl_prev" --label "$lbl_curr" /dev/null "$canon_filt" || true)
-      fi
-
-      printf "\n=== %s -- %s ===\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$file"
-      if [ -n "$diffout" ]; then
-        echo "Canonical diff (no context; note bodies omitted):"
-        printf "%s\n" "$diffout" | sed 's/^/  /'
-
-        # Archive binary + raw canonical with the SAME timestamp
-        local arch; arch="$(ARCH_DIR "$file")"; mkdir -p "$arch" 2>/dev/null || :
-        local stem ext ts bin_out canon_out
-        stem="$(basename "$file")"; ext="${stem##*.}"; stem="${stem%.*}"
-        ts=$(date +%Y%m%d_%H%M%S_%3N)
-        bin_out="$arch/${stem}.${ts}.${ext}"
-        canon_out="$arch/${stem}.${ts}.canon.txt"
-        cp -f -- "$tmpbin" "$bin_out"   && echo "Archived: $bin_out"
-        cp -f -- "$canon_raw" "$canon_out" && echo "Archived: $canon_out"
-      else
-        echo "Canonical diff: (none)"
-        if [[ -n "${ALWAYS_ARCHIVE:-}" ]]; then
-          local arch; arch="$(ARCH_DIR "$file")"; mkdir -p "$arch" 2>/dev/null || :
-          local stem ext ts bin_out canon_out
-          stem="$(basename "$file")"; ext="${stem##*.}"; stem="${stem%.*}"
-          ts=$(date +%Y%m%d_%H%M%S_%3N)
-          bin_out="$arch/${stem}.${ts}.${ext}"
-          canon_out="$arch/${stem}.${ts}.canon.txt"
-          cp -f -- "$tmpbin" "$bin_out"   && echo "Archived (ALWAYS): $bin_out"
-          cp -f -- "$canon_raw" "$canon_out" && echo "Archived (ALWAYS): $canon_out"
-        fi
-      fi
-
-      # Validator warnings (if user supplied --validate)
-      if [ -s "$warn" ]; then
-        echo "Validator:"
-        sed 's/^/  /' "$warn"
-      fi
-
-      # Promote baseline
-      mv -f -- "$canon_filt" "$base" 2>/dev/null || :
-      rm -f "$tmpbin" "$canon_raw" "$warn"
-      return 0
+# Read a single completed snapshot for display, archiving and the next baseline.
+handle_file_event() (
+  local file=$1 sdir base work arch
+  is_otl "$file" && [ -f "$file" ] || return 0
+  sdir=$(STATE_DIR "$file")
+  mkdir -p -- "$sdir" && exec 9<"$sdir" && flock 9 || return 1
+  base="$sdir/$(basename "$file").bin"
+  umask 077
+  work=$(mktemp -d "$sdir/.event.XXXXXX") || return 1
+  trap 'rm -f -- "$work/bin" "$work/raw" "$work/previous" "$work/current" "$work/warn"; rmdir -- "$work"' EXIT
+  local tries=12
+  until cp -- "$file" "$work/bin" &&
+        "$OTL" "${EXTRA_ARGS[@]}" "$work/bin" >"$work/raw" 2>"$work/warn"; do
+    if (( --tries == 0 )); then
+      printf 'Could not read a complete outline from %q\n' "$file" >&2
+      return 1
     fi
-    rm -f "$tmpbin" "$canon_raw" "$warn"
     sleep 0.07
   done
 
-  printf "\n=== %s -- %s ===\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$file"
-  echo "Parse never succeeded (skipping archive)."
-  return 1
-}
+  if [[ ${ALWAYS_ARCHIVE:-} == 1 ]] || ! cmp -s -- "$base" "$work/bin"; then
+    arch=$(ARCH_DIR "$file")
+    archive_pair "$arch" "$file" "$work/bin" "$work/raw" "$sdir" || return 1
+  fi
+
+  local label
+  printf -v label '%q' "$(basename "$file")"
+  printf '\n=== %s -- %q ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$file"
+  : >"$work/previous"
+  if [[ -f $base ]] && ! "$OTL" "${EXTRA_ARGS[@]}" --canon-no-notes "$base" >"$work/previous" 2>/dev/null; then
+    echo 'Previous snapshot could not be read for the diff.' >&2
+  elif ! "$OTL" "${EXTRA_ARGS[@]}" --canon-no-notes "$work/bin" >"$work/current" 2>/dev/null; then
+    echo 'Current snapshot could not be rendered for the diff.' >&2
+  elif cmp -s -- "$work/previous" "$work/current"; then
+    echo 'Canonical diff: (none)'
+  else
+    echo 'Canonical diff (no context; note bodies omitted):'
+    diff -U0 --label "prev($label)" --label "curr($label)" "$work/previous" "$work/current" | sed 's/^/  /'
+  fi
+  if [[ -s $work/warn ]]; then
+    echo 'Validator:'
+    sed 's/^/  /' "$work/warn"
+  fi
+  mv -f -- "$work/bin" "$base"
+)
 
 # -------- main --------
 if [ -d "$TARGET" ]; then
   DIR="$(cd "$TARGET" && pwd -P)"
+  if [[ -n ${OTL_ARCHDIR:-} && $OTL_ARCHDIR -ef $DIR ]]; then
+    die "Choose an archive folder outside the files watched in this directory."
+  fi
   # Baselines for existing *.OTL files
   shopt -s nullglob
   for f in "$DIR"/*.OTL "$DIR"/*.otl; do ensure_baseline "$f"; done
   shopt -u nullglob
 
-  echo "Watching directory: $DIR"
-  echo "Using otl: $OTL ${EXTRA_ARGS[*]} (applied per file)"
-  echo "Archive base: $(ARCH_DIR "$DIR")"
+  printf 'Watching directory: %q\n' "$DIR"
+  printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'
+  printf 'Archive base: %q\n' "${OTL_ARCHDIR:-$DIR/.otl-archive}"
   echo
 
   inotifywait -m -q -e close_write -e moved_to --format '%e %w%f' -- "$DIR" \
@@ -195,9 +182,9 @@ if [ -d "$TARGET" ]; then
 elif [ -f "$TARGET" ]; then
   FILE="$(cd "$(dirname "$TARGET")" && pwd -P)/$(basename "$TARGET")"
   ensure_baseline "$FILE"
-  echo "Watching file: $FILE"
-  echo "Using otl: $OTL ${EXTRA_ARGS[*]}"
-  echo "Archive base: $(ARCH_DIR "$FILE")"
+  printf 'Watching file: %q\n' "$FILE"
+  printf 'Using otl:'; printf ' %q' "$OTL" "${EXTRA_ARGS[@]}"; printf '\n'
+  printf 'Archive base: %q\n' "$(ARCH_DIR "$FILE")"
   echo
 
   # Watch the file's directory, not the file: a save that writes a new file and

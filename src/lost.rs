@@ -8,6 +8,37 @@ use crate::compare::{compare, note_lines, Kind, NoteLine};
 use crate::note;
 use crate::outline::Headline;
 use crate::search;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+struct Sibling {
+    text: Vec<u8>,
+    previous: Option<usize>,
+}
+
+/// The earlier siblings to try when restoring one row. All rows from a save
+/// share one index, with one text and one link per old headline.
+#[derive(Clone, Debug)]
+pub struct Earlier {
+    index: Arc<[Sibling]>,
+    start: Option<usize>,
+}
+
+impl Earlier {
+    pub fn iter(&self) -> impl Iterator<Item = &Vec<u8>> {
+        std::iter::successors(self.start, |&i| self.index[i].previous).map(|i| &self.index[i].text)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start.is_none()
+    }
+}
+
+impl PartialEq for Earlier {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
 
 /// A headline that a save took away, with all that went with it; or one that
 /// is still there, as it was before a save took lines of its note away.
@@ -26,7 +57,7 @@ pub struct Lost {
     /// The texts of the headlines that were before it under the same
     /// headline, the nearest first. (For a note that lost lines, the nearest
     /// is its own headline.)
-    pub after: Vec<Vec<u8>>,
+    pub after: Earlier,
 }
 
 impl Lost {
@@ -70,15 +101,32 @@ pub fn taken_away(old: &[Headline], new: &[Headline], when: &str) -> Vec<Lost> {
             _ => {}
         }
     }
-    // The headline each one is under.
-    let mut parents: Vec<Option<usize>> = Vec::with_capacity(old.len());
-    for (i, h) in old.iter().enumerate() {
-        parents.push((0..i).rev().find(|&j| old[j].level < h.level));
+    if !gone.iter().chain(&note_lost).any(|&lost| lost) {
+        return Vec::new();
     }
+    let mut parents = Vec::with_capacity(old.len());
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut index = Vec::with_capacity(old.len());
+    for (i, h) in old.iter().enumerate() {
+        let mut previous = None;
+        while let Some(&j) = ancestors.last() {
+            if old[j].level < h.level {
+                break;
+            }
+            if old[j].level == h.level {
+                previous = Some(j);
+            }
+            ancestors.pop();
+        }
+        parents.push(ancestors.last().copied());
+        index.push(Sibling {
+            text: h.text.clone(),
+            previous,
+        });
+        ancestors.push(i);
+    }
+    let index: Arc<[Sibling]> = index.into();
     let lost = |i: usize, note_only: bool| {
-        let from = parents[i].map_or(0, |p| p + 1);
-        let before = (from..i).rev().filter(|&j| old[j].level == old[i].level);
-        let own = note_only.then_some(i);
         let mut line = old[i].clone();
         line.marked = false;
         Lost {
@@ -86,11 +134,14 @@ pub fn taken_away(old: &[Headline], new: &[Headline], when: &str) -> Vec<Lost> {
             lines: vec![line],
             note_only,
             under: parents[i].map(|p| old[p].text.clone()),
-            after: own
-                .into_iter()
-                .chain(before)
-                .map(|j| old[j].text.clone())
-                .collect(),
+            after: Earlier {
+                index: index.clone(),
+                start: if note_only {
+                    Some(i)
+                } else {
+                    index[i].previous
+                },
+            },
         }
     };
     // A headline that is gone goes with the one it was under, if that is gone.
@@ -154,9 +205,21 @@ mod tests {
         lost.lines.iter().map(text).collect()
     }
 
-    fn strings(texts: &[Vec<u8>]) -> Vec<String> {
+    fn strings(texts: &Earlier) -> Vec<String> {
         let text = |t: &Vec<u8>| String::from_utf8_lossy(t).into_owned();
         texts.iter().map(text).collect()
+    }
+
+    #[test]
+    fn restoring_many_deleted_siblings_shares_their_original_order() {
+        let old = vec![outline(&[(0, "sibling", "")]).remove(0); 2048];
+        let rows = taken_away(&old, &[], "today");
+        assert_eq!(rows.len(), old.len());
+        let last = &rows.last().unwrap().after;
+        assert_eq!(last.index.len(), old.len());
+        assert!(rows[0].after.is_empty());
+        assert!(Arc::ptr_eq(&rows[0].after.index, &last.index));
+        assert_eq!(last.iter().count(), old.len() - 1);
     }
 
     #[test]
@@ -237,7 +300,10 @@ mod tests {
         let lost = taken_away(&old, &new, "x");
         assert_eq!(lost.len(), 1);
         assert_eq!(texts(&lost[0]), ["A", "  D"]);
-        assert_eq!((lost[0].under.as_deref(), lost[0].after.len()), (None, 0));
+        assert_eq!(
+            (lost[0].under.as_deref(), lost[0].after.iter().count()),
+            (None, 0)
+        );
         // Under a headline that stays, a headline that is gone is a row of its own.
         let new = outline(&[(0, "A", ""), (1, "B", ""), (1, "D", ""), (0, "Z", "")]);
         let lost = taken_away(&old, &new, "x");

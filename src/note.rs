@@ -1189,6 +1189,10 @@ fn end_after_delete(line: &mut Vec<u8>, gone: &[u8]) {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "each expected element is a column range"
+)]
 mod tests {
     use super::*;
 
@@ -1812,7 +1816,7 @@ mod tests {
                 typed.push(key);
                 keys(&mut note, key);
                 // Now and then a paste, of one line or of several.
-                if (seed >> 10) % 23 == 0 {
+                if (seed >> 10).is_multiple_of(23) {
                     const PASTES: [&str; 3] = [
                         "pasted",
                         "a line\nand another\n\n  and a third",

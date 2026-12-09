@@ -1,6 +1,6 @@
 //! The editor's screen and its loop: draw the window, take a key, do what it says.
 
-use crate::file::OutlineFile;
+use crate::file::{OutlineFile, Save};
 use crate::term::{self, Colors, Rgb, Session};
 use crossterm::event::{self, Event};
 use otl::key::{Base, Key, KeyGroup};
@@ -20,7 +20,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -311,6 +313,21 @@ fn date_text(time: SystemTime) -> String {
         at.minute,
         DAYS[usize::from(at.weekday % 7)]
     )
+}
+
+fn open_keylog(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .mode(0o600)
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "key logs contain headline text; use an owner-only file (chmod 600)",
+        ));
+    }
+    Ok(file)
 }
 
 /// A line of the log of the keys (`KEYLOG`): the time; what the terminal
@@ -800,11 +817,7 @@ pub fn run(name: &str, indent: usize) -> Result<(), String> {
         }
     }
     if let Ok(log) = std::env::var(KEYLOG) {
-        let opened = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log);
-        match opened {
+        match open_keylog(Path::new(&log)) {
             Ok(file) => {
                 app.keylog = Some(file);
                 app.say(format!("Logging the keys to {log}"));
@@ -906,7 +919,10 @@ impl App {
     /// `c-v` read there. While a question is open or a list is up, it does
     /// nothing. A URL pasted on a headline can go into its note: otled asks.
     fn paste(&mut self, text: &str) {
-        let list = self.help.is_some() || self.urls.is_some() || self.lost.is_some();
+        let list = self.help.is_some()
+            || self.urls.is_some()
+            || self.lost.is_some()
+            || self.filters.is_some();
         if list || self.asking.is_some() || self.ed.notice().is_some() {
             return;
         }
@@ -1193,7 +1209,7 @@ impl App {
             self.asking = None;
             match (asking, yes) {
                 (Asking::Abandon, true) => self.leaving = true,
-                (Asking::Overwrite { leave }, true) => self.write(leave),
+                (Asking::Overwrite { leave }, true) => self.write(leave, true),
                 (Asking::MakeHeadline, true) => {
                     let word = self.wiki_word.take().unwrap_or_default();
                     self.ed.make_headline(&word);
@@ -1362,10 +1378,15 @@ impl App {
             });
         }
         let now = self.ed.headlines();
+        let titles: HashSet<_> = now.iter().map(|h| &h.text).collect();
+        let notes: HashSet<_> = now.iter().map(|h| (&h.text, &h.note)).collect();
         let again = |row: &Lost| {
             let was = &row.lines[0];
-            let same = |h: &Headline| h.text == was.text && (!row.note_only || h.note == was.note);
-            now.iter().any(same)
+            if row.note_only {
+                notes.contains(&(&was.text, &was.note))
+            } else {
+                titles.contains(&was.text)
+            }
         };
         self.lost = Some(LostList {
             again: rows.iter().map(again).collect(),
@@ -1509,16 +1530,19 @@ impl App {
         if self.file.is_kept() {
             // A version that a save kept stays as it was.
             self.refuse("A kept version is not saved over: c-k q leaves it as it is");
-        } else if self.file.changed_on_disk() {
-            self.asking = Some(Asking::Overwrite { leave });
         } else {
-            self.write(leave);
+            self.write(leave, false);
         }
     }
 
-    fn write(&mut self, leave: bool) {
-        match self.file.save(&self.ed.to_otl()) {
-            Ok(()) => {
+    fn write(&mut self, leave: bool, confirmed: bool) {
+        match self.file.save(&self.ed.to_otl(), confirmed) {
+            Ok(Save::Changed) => self.asking = Some(Asking::Overwrite { leave }),
+            Ok(Save::SavedWithConcurrentVersion(path)) => {
+                self.ed.set_changed(false);
+                self.say(format!("Saved. Concurrent edit kept at {}", path.display()));
+            }
+            Ok(Save::Saved) => {
                 self.ed.set_changed(false);
                 self.say("Saved");
                 self.leaving = leave;
@@ -1846,7 +1870,7 @@ impl App {
         let typed = field.as_ref().is_some_and(|(_, text, _)| !text.is_empty())
             || finding.is_some_and(|text| !text.is_empty());
         let offered = match &field {
-            Some((asks, _, true)) => Some(asks.len() + 1),
+            Some((asks, text, true)) if !text.is_empty() => Some(asks.len() + 1),
             _ => None,
         };
         let (said, refused) = match (keys, self.asking, notice, self.ed.prefix()) {
@@ -2106,6 +2130,45 @@ mod tests {
             rows.push(row.trim_end().to_string());
         }
         Drawn { rows, cursor, bar }
+    }
+
+    #[test]
+    fn a_narrow_window_can_show_a_replace_prompt_with_an_offered_text() {
+        let (mut app, _scratch) = app("narrow-offer");
+        keys(&mut app, "x c-pgup c-q f x enter c-q a");
+        assert!(matches!(app.ed.prompt(), Some(Prompt::Replace { text, .. }) if text.offered()));
+        for width in 20..45 {
+            draw(&mut app, width, 6);
+        }
+        assert!(draw(&mut app, 60, 6).rows[0].contains("Search for: x"));
+    }
+
+    #[test]
+    fn a_paste_while_choosing_a_filter_leaves_the_outline_alone() {
+        let (mut app, _scratch) = app("filter-paste");
+        let before = app.ed.to_otl();
+        keys(&mut app, "a-f");
+        for text in ["hidden", "https://example.test"] {
+            app.paste(text);
+            assert!(app.filters.is_some() && app.asking.is_none());
+            assert_eq!(app.ed.to_otl(), before);
+            assert!(!app.ed.changed());
+        }
+    }
+
+    #[test]
+    fn a_key_log_is_private_before_the_first_event() {
+        let (_app, scratch) = app("keylog-mode");
+        let path = scratch.dir.join("events");
+        let log = open_keylog(&path).unwrap();
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+        drop(log);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            open_keylog(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(fs::read(&path).unwrap().is_empty());
     }
 
     /// WezTerm's own colors, and Solarized Light's.

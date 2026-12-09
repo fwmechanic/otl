@@ -872,7 +872,7 @@ mod tests {
     }
 
     fn judged(filter: Filter, word: &str, clock: Clock) -> Verdict {
-        filter.judges(kind(word[1..].as_bytes()).unwrap(), clock)
+        filter.judges(kind(&word.as_bytes()[1..]).unwrap(), clock)
     }
 
     /// Under Now, Today and This week a tag holds if its time and the
@@ -1173,9 +1173,9 @@ mod tests {
         let at = |hour, minute| local(day(2026, 12, 7), hour, minute, -7);
         let noon = at(12, 10);
         let said_at =
-            |word: &str, clock: Clock| describe(kind(word[1..].as_bytes()).unwrap(), false, clock);
+            |word: &str, clock: Clock| describe(kind(&word.as_bytes()[1..]).unwrap(), false, clock);
         let said = |word: &str| said_at(word, noon);
-        let done = |word: &str| describe(kind(word[1..].as_bytes()).unwrap(), true, noon);
+        let done = |word: &str| describe(kind(&word.as_bytes()[1..]).unwrap(), true, noon);
         // A day.
         assert_eq!(said("@261209"), "Wed Dec 9: in 2d");
         assert_eq!(said("@20261209"), "Wed Dec 9: in 2d");

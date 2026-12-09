@@ -247,6 +247,10 @@ pub fn cut(url: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "each expected element is a column range"
+)]
 mod tests {
     use super::*;
 
@@ -387,7 +391,7 @@ mod tests {
         note[0].extend_from_slice(&long.as_bytes()[..MAX_LINE_CHARS - 4]);
         note.insert(1, long.as_bytes()[MAX_LINE_CHARS - 4..].to_vec());
         note[1].extend_from_slice(b" and so on");
-        assert_eq!(found_bytes(&note), [long.clone()]);
+        assert_eq!(found_bytes(&note), std::slice::from_ref(&long));
 
         // A line that is not full ends it, and so does a next line that
         // starts with a space or has nothing.

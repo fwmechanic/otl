@@ -78,6 +78,32 @@ pub struct Version {
     pub path: PathBuf,
 }
 
+/// Resolve the outline's name for both saving and finding its backups. A
+/// final symlink may name a file that has yet to be created or was removed.
+pub fn outline_path(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        match fs::canonicalize(&path) {
+            Ok(path) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let folder = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match fs::read_link(&path) {
+            Ok(target) => path = folder.join(target),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = path.file_name().ok_or(e)?;
+                return Ok(fs::canonicalize(folder)?.join(name));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("too many links to the outline"))
+}
+
 /// The kept versions of `file`, oldest first: what `.kbackup` beside it holds
 /// under the file's name. None if there is no such folder.
 pub fn kept(file: &Path) -> io::Result<Vec<Version>> {
@@ -100,7 +126,8 @@ pub fn kept(file: &Path) -> io::Result<Vec<Version>> {
         if let Some((when, key)) = when.and_then(|when| Some((when, written(when)?))) {
             let name = when.to_string();
             let path = entry.path();
-            versions.push((key, Version { name, path }));
+            let modified = entry.metadata()?.modified()?;
+            versions.push(((modified, key), Version { name, path }));
         }
     }
     versions.sort_by(|a, b| a.0.cmp(&b.0));
@@ -215,7 +242,9 @@ mod tests {
             "OUTLINE.OTL.20261205_130411-x",
             "OUTLINE.OTL",
         ] {
-            fs::write(kept_dir.join(name), b"x").unwrap();
+            let file = fs::File::create(kept_dir.join(name)).unwrap();
+            // Identical mtimes exercise the timestamp and numeric suffix tie-break.
+            file.set_modified(UNIX_EPOCH).unwrap();
         }
         let versions = kept(&file).unwrap();
         let names: Vec<&str> = versions.iter().map(|v| v.name.as_str()).collect();
@@ -233,6 +262,12 @@ mod tests {
             versions[0].path,
             kept_dir.join("OUTLINE.OTL.20251231_235959")
         );
+        // After a clock change the later version can have the earlier name.
+        fs::File::open(&versions[0].path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(kept(&file).unwrap().last(), Some(&versions[0]));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

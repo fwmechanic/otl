@@ -2,24 +2,57 @@
 
 use otl::versions::{self, stamp as local_stamp, KEPT_DIR};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::SystemTime;
 
-/// What a file looked like when otled last read or wrote it.
-#[derive(Debug, PartialEq)]
-struct Stamp {
-    len: u64,
-    modified: Option<SystemTime>,
+/// Bytes and metadata from the same open file.
+struct Disk {
+    bytes: Vec<u8>,
+    meta: fs::Metadata,
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(Stamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-    })
+impl PartialEq for Disk {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.meta.modified().ok() == other.meta.modified().ok()
+            && self.meta.permissions() == other.meta.permissions()
+    }
+}
+
+fn read_disk(path: &Path) -> io::Result<Option<Disk>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular outline file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(Disk {
+        bytes,
+        meta: file.metadata()?,
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Save {
+    Saved,
+    Changed,
+    /// Another writer replaced the destination during publication. This is
+    /// the actual displaced file, kept so the user can recover that edit.
+    SavedWithConcurrentVersion(PathBuf),
 }
 
 /// An error in keeping the old version, saying that this is what failed.
@@ -29,45 +62,63 @@ fn not_kept(dir: &Path, e: io::Error) -> io::Error {
 
 /// A new file for writing, which nobody may read who may not read the file it
 /// stands for (`None`: there is none, and the file is as any new file).
-fn create(path: &Path, like: Option<&fs::Metadata>, new: bool) -> io::Result<File> {
+fn create(path: &Path, like: Option<&fs::Metadata>) -> io::Result<File> {
     let mut how = OpenOptions::new();
-    how.write(true).truncate(!new).create(!new).create_new(new);
+    how.write(true).create_new(true);
     if let Some(like) = like {
         how.mode(like.permissions().mode());
     }
     let file = how.open(path)?;
     if let Some(like) = like {
-        file.set_permissions(like.permissions())?;
+        if let Err(e) = file.set_permissions(like.permissions()) {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
     }
     Ok(file)
+}
+
+/// Move a completed new outline into place only if its name is still free.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+            Err(Errno::NOTSUP | Errno::INVAL | Errno::NOSYS) => {}
+            result => return result.map_err(Into::into),
+        }
+    }
+    fs::hard_link(tmp, path)?;
+    // The destination is already published. An unlink error only leaves
+    // another name for the same file.
+    let _ = fs::remove_file(tmp);
+    Ok(())
 }
 
 pub struct OutlineFile {
     path: PathBuf,
     /// `None`: there was no such file.
-    seen: Option<Stamp>,
+    seen: Option<Disk>,
+    /// The exact version the pending overwrite question referred to.
+    asked: Option<Option<Disk>>,
 }
 
 impl OutlineFile {
     /// The file's bytes, or `None` if there is no such file yet (a new outline).
     pub fn open(path: &str) -> io::Result<(OutlineFile, Option<Vec<u8>>)> {
         // A link is followed, so that a save replaces the file and not the link.
-        let path = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let file = OutlineFile {
-            seen: stamp(&path),
-            path,
-        };
-        Ok((file, bytes))
-    }
-
-    /// Someone else wrote, made or removed the file since otled read or saved it.
-    pub fn changed_on_disk(&self) -> bool {
-        stamp(&self.path) != self.seen
+        let path = versions::outline_path(Path::new(path))?;
+        let seen = read_disk(&path)?;
+        let bytes = seen.as_ref().map(|old| old.bytes.clone());
+        Ok((
+            OutlineFile {
+                path,
+                seen,
+                asked: None,
+            },
+            bytes,
+        ))
     }
 
     /// The file is itself a version that a save kept: it is in a folder of
@@ -107,15 +158,9 @@ impl OutlineFile {
             _ => {}
         }
         let modified = was.modified()?;
-        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{}", local_stamp(modified)));
         for n in 1.. {
-            let mut name = name.clone();
-            if n > 1 {
-                name.push(format!("-{n}"));
-            }
-            let kept = dir.join(name);
-            match create(&kept, Some(was), true) {
+            let kept = self.backup_name(&dir, modified, n);
+            match create(&kept, Some(was)) {
                 Ok(mut file) => {
                     let written = (|| {
                         file.write_all(old)?;
@@ -128,7 +173,9 @@ impl OutlineFile {
                     return written;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if fs::read(&kept).is_ok_and(|there| there == old) {
+                    if read_disk(&kept).ok().flatten().is_some_and(|there| {
+                        there.meta.modified().ok() == Some(modified) && there.bytes == old
+                    }) {
                         break; // this version is kept already
                     }
                 }
@@ -168,7 +215,7 @@ impl OutlineFile {
     /// read the new file who may not read the outline's.
     pub fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let like = fs::metadata(&self.path).ok();
-        let mut file = create(path, like.as_ref(), true)?;
+        let mut file = create(path, like.as_ref())?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         if written.is_err() {
             let _ = fs::remove_file(path);
@@ -176,41 +223,150 @@ impl OutlineFile {
         written
     }
 
+    /// A swap leaves the actual displaced entry at `tmp`. Keep a concurrent
+    /// version even when another program renamed it in after our final read.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn finish_swap(&self, tmp: &Path, expected: &Disk) -> Save {
+        if read_disk(tmp).is_ok_and(|disk| disk.as_ref() == Some(expected)) {
+            // Its backup was written and synced before publication.
+            if fs::remove_file(tmp).is_ok() {
+                return Save::Saved;
+            }
+        } else if let Ok(meta) = fs::symlink_metadata(tmp) {
+            if meta.is_file() {
+                if let Ok(modified) = meta.modified() {
+                    let dir = self.path.with_file_name(KEPT_DIR);
+                    for n in 1.. {
+                        let kept = self.backup_name(&dir, modified, n);
+                        match publish_new(tmp, &kept) {
+                            Ok(()) => return Save::SavedWithConcurrentVersion(kept),
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        // Publication succeeded. If archiving failed, leave the displaced
+        // entry intact and show its exact location.
+        Save::SavedWithConcurrentVersion(tmp.to_owned())
+    }
+
+    fn backup_name(&self, dir: &Path, modified: std::time::SystemTime, n: u64) -> PathBuf {
+        let mut name = self.path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".{}", local_stamp(modified)));
+        if n > 1 {
+            name.push(format!("-{n}"));
+        }
+        dir.join(name)
+    }
+
     /// Save. A save of what the file already holds does nothing: there is then
     /// no new version, and none to keep. Otherwise the new contents are written
     /// beside the file; the file as it was, if there was one, is kept as an old
     /// version (`keep`); then the new file is moved over it, so that the file is
     /// at every moment either the old one or the new one.
-    pub fn save(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let was = fs::metadata(&self.path).ok();
-        let old = match &was {
-            Some(_) => Some(fs::read(&self.path)?),
-            None => None,
+    pub fn save(&mut self, bytes: &[u8], confirmed: bool) -> io::Result<Save> {
+        // A rename replaces the inode. Lock the stable directory for the duration
+        // of this save so two editors check and replace the file in order.
+        let folder = self.folder();
+        let dir = File::open(if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        })?;
+        dir.lock()?;
+        let old = read_disk(&self.path)?;
+        let asked = self.asked.take();
+        let expected = if confirmed {
+            asked.as_ref().unwrap_or(&self.seen)
+        } else {
+            &self.seen
         };
-        if old.as_deref() == Some(bytes) {
-            self.seen = stamp(&self.path);
-            return Ok(());
+        if &old != expected {
+            self.asked = Some(old);
+            return Ok(Save::Changed);
+        }
+        if old.as_ref().is_some_and(|old| old.bytes == bytes) {
+            self.seen = old;
+            return Ok(Save::Saved);
         }
 
-        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
-        name.push(".tmp");
-        let tmp = self.path.with_file_name(name);
-        let written = (|| {
-            let mut f = create(&tmp, was.as_ref(), false)?;
+        let (tmp, mut f) = self.temporary(old.as_ref().map(|old| &old.meta))?;
+        let result = (|| {
             f.write_all(bytes)?;
             f.sync_all()?;
-            if let (Some(old), Some(was)) = (&old, &was) {
-                self.keep(old, was)
+            if let Some(old) = &old {
+                self.keep(&old.bytes, &old.meta)
                     .map_err(|e| not_kept(&self.path.with_file_name(KEPT_DIR), e))?;
             }
-            fs::rename(&tmp, &self.path)
+            let meta = f.metadata()?;
+            // Other programs may write without taking our directory lock.
+            let current = read_disk(&self.path)?;
+            if current != old {
+                self.asked = Some(current);
+                return Ok(Save::Changed);
+            }
+            let mut saved = Save::Saved;
+            if let Some(previous) = &old {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    use rustix::fs::{renameat_with, RenameFlags, CWD};
+                    use rustix::io::Errno;
+                    match renameat_with(CWD, &tmp, CWD, &self.path, RenameFlags::EXCHANGE) {
+                        Ok(()) => saved = self.finish_swap(&tmp, previous),
+                        Err(Errno::NOENT) => {
+                            self.asked = Some(read_disk(&self.path)?);
+                            return Ok(Save::Changed);
+                        }
+                        // These filesystems only support ordinary atomic replacement.
+                        Err(Errno::NOTSUP | Errno::INVAL | Errno::NOSYS) => {
+                            fs::rename(&tmp, &self.path)?
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                fs::rename(&tmp, &self.path)?;
+            } else {
+                // Publish a new outline only if its name is still free.
+                match publish_new(&tmp, &self.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        self.asked = Some(read_disk(&self.path)?);
+                        return Ok(Save::Changed);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            self.seen = Some(Disk {
+                bytes: bytes.to_vec(),
+                meta,
+            });
+            Ok(saved)
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
+        // A successful rename has already consumed our file.
+        if matches!(result, Err(_) | Ok(Save::Changed)) {
+            let _ = fs::remove_file(tmp);
         }
-        written?;
-        self.seen = stamp(&self.path);
-        Ok(())
+        result
+    }
+
+    fn temporary(&self, like: Option<&fs::Metadata>) -> io::Result<(PathBuf, File)> {
+        for serial in 0u64.. {
+            let path = self
+                .path
+                .with_file_name(format!(".otled-{}-{serial}.tmp", std::process::id()));
+            if path.file_name() == self.path.file_name() {
+                continue;
+            }
+            match create(&path, like) {
+                Ok(file) => return Ok((path, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 }
 
@@ -246,6 +402,133 @@ mod tests {
     }
 
     #[test]
+    fn confirmations_cover_one_exact_disk_version() {
+        let dir = scratch("confirm");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"one").unwrap();
+        written_at(&path, at(0));
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        for (contents, confirmed) in [(b"two", false), (b"six", true)] {
+            fs::write(&path, contents).unwrap();
+            written_at(&path, at(0));
+            assert_eq!(file.save(b"new", confirmed).unwrap(), Save::Changed);
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(file.save(b"new", true).unwrap(), Save::Changed);
+        assert_eq!(file.save(b"new", true).unwrap(), Save::Saved);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(file.versions().unwrap()[0].1, b"six");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_saves_leave_one_current_version_and_untouched_neighbors() {
+        let dir = scratch("concurrent");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"old").unwrap();
+        let neighbors = [
+            dir.join("T.OTL.tmp"),
+            dir.join(format!(".otled-{}-0.tmp", std::process::id())),
+        ];
+        for neighbor in &neighbors {
+            fs::write(neighbor, b"existing").unwrap();
+        }
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let handles = [b"one", b"two"].map(|contents| {
+                let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    (file.save(contents, false).unwrap(), contents)
+                })
+            });
+            let results = handles.map(|h| h.join().unwrap());
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|(state, _)| *state == Save::Changed)
+                    .count(),
+                1
+            );
+            let (_, contents) = results
+                .iter()
+                .find(|(state, _)| *state == Save::Saved)
+                .unwrap();
+            assert_eq!(&fs::read(&path).unwrap(), contents);
+        });
+        for neighbor in &neighbors {
+            assert_eq!(fs::read(neighbor).unwrap(), b"existing");
+        }
+        assert_eq!(names(&dir).len(), 4);
+        assert_eq!(names(&dir.join(KEPT_DIR)).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_swap_preserves_the_actual_file_it_displaced() {
+        let dir = scratch("swap");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"expected").unwrap();
+        let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let original = file.seen.as_ref().unwrap();
+        file.keep(&original.bytes, &original.meta).unwrap();
+        let (tmp, mut other) = file.temporary(None).unwrap();
+        other.write_all(b"another writers version").unwrap();
+        other
+            .set_modified(original.meta.modified().unwrap())
+            .unwrap();
+        let Save::SavedWithConcurrentVersion(kept) = file.finish_swap(&tmp, original) else {
+            panic!("the actual displaced version must be kept")
+        };
+        assert_eq!(kept.parent(), Some(dir.join(KEPT_DIR).as_path()));
+        assert_eq!(fs::read(kept).unwrap(), b"another writers version");
+        assert!(!tmp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn returning_to_the_same_contents_creates_a_distinct_backup() {
+        let dir = scratch("same-contents");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"A").unwrap();
+        for (millis, next) in [(0, b"B"), (100, b"A"), (200, b"C")] {
+            written_at(&path, at(0) + Duration::from_millis(millis));
+            let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(file.save(next, false).unwrap(), Save::Saved);
+        }
+        let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let contents: Vec<_> = file
+            .versions()
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(contents, [b"A", b"B", b"A", b"C"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_a_dangling_alias_creates_its_target() {
+        let dir = scratch("dangling");
+        let alias = dir.join("alias");
+        let target = dir.join("target.otl");
+        std::os::unix::fs::symlink("target.otl", &alias).unwrap();
+        let (mut file, bytes) = OutlineFile::open(alias.to_str().unwrap()).unwrap();
+        assert!(bytes.is_none());
+        assert_eq!(file.save(b"new", false).unwrap(), Save::Saved);
+        assert!(alias.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink("another", &target).unwrap();
+        assert!(file.save(b"edit", false).is_err());
+        assert!(target.is_symlink());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_save_keeps_the_version_it_replaces() {
         let dir = scratch("kept");
         let path = dir.join("OUTLINE.OTL");
@@ -253,10 +536,10 @@ mod tests {
         written_at(&path, at(0));
         let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert_eq!(bytes.as_deref(), Some(&b"one"[..]));
-        file.save(b"two").unwrap();
-        assert!(!file.changed_on_disk());
+        assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
         written_at(&path, at(3600));
-        file.save(b"three").unwrap();
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(file.save(b"three", false).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"three");
         // Beside the file there is the folder and nothing else.
         assert_eq!(names(&dir), [".kbackup", "OUTLINE.OTL"]);
@@ -281,13 +564,12 @@ mod tests {
         fs::write(&path, b"one").unwrap();
         written_at(&path, at(0));
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        file.save(b"one").unwrap();
+        assert_eq!(file.save(b"one", false).unwrap(), Save::Saved);
         assert_eq!(names(&dir), ["OUTLINE.OTL"]);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), at(0));
-        assert!(!file.changed_on_disk());
         // Nor after a save that did write.
-        file.save(b"two").unwrap();
-        file.save(b"two").unwrap();
+        assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
+        assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
         assert_eq!(names(&dir.join(".kbackup")).len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -298,8 +580,9 @@ mod tests {
         let path = dir.join("OUTLINE.OTL");
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         for contents in [&b"one"[..], b"two", b"three", b"four"] {
-            file.save(contents).unwrap();
+            assert_eq!(file.save(contents, false).unwrap(), Save::Saved);
             written_at(&path, at(0));
+            (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         }
         let stamp = local_stamp(at(0));
         let kept = dir.join(".kbackup");
@@ -316,7 +599,8 @@ mod tests {
         // an old version put back in the file's place with its time, and saved over.
         fs::copy(kept.join(&all[1]), &path).unwrap();
         written_at(&path, at(0));
-        file.save(b"five").unwrap();
+        assert_eq!(file.save(b"five", false).unwrap(), Save::Changed);
+        assert_eq!(file.save(b"five", true).unwrap(), Save::Saved);
         assert_eq!(names(&kept), all);
         assert_eq!(fs::read(&path).unwrap(), b"five");
         fs::remove_dir_all(dir).unwrap();
@@ -328,11 +612,26 @@ mod tests {
         let path = dir.join("fresh.otl");
         let (mut file, bytes) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         assert!(bytes.is_none());
-        assert!(!file.changed_on_disk());
-        file.save(b"made").unwrap();
+        assert_eq!(file.save(b"made", false).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"made");
         assert_eq!(names(&dir), ["fresh.otl"]);
-        assert!(!file.changed_on_disk());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_occupied_backup_name_uses_the_next_suffix() {
+        let dir = scratch("occupied");
+        let path = dir.join("T.OTL");
+        fs::write(&path, b"old").unwrap();
+        written_at(&path, at(0));
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
+        let kept = dir.join(KEPT_DIR);
+        fs::create_dir(&kept).unwrap();
+        let name = format!("T.OTL.{}", local_stamp(at(0)));
+        fs::create_dir(kept.join(&name)).unwrap();
+        assert_eq!(file.save(b"new", false).unwrap(), Save::Saved);
+        assert!(kept.join(&name).is_dir());
+        assert_eq!(fs::read(kept.join(format!("{name}-2"))).unwrap(), b"old");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -343,7 +642,7 @@ mod tests {
         fs::write(&path, b"one").unwrap();
         fs::write(dir.join(".kbackup"), b"a file where the folder is to be").unwrap();
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        let why = file.save(b"two").unwrap_err().to_string();
+        let why = file.save(b"two", false).unwrap_err().to_string();
         assert!(why.starts_with("no backup in "), "{why}");
         assert!(why.contains(".kbackup: "), "{why}");
         assert_eq!(fs::read(&path).unwrap(), b"one");
@@ -358,7 +657,7 @@ mod tests {
         fs::write(&path, b"one").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        file.save(b"two").unwrap();
+        assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         let kept = dir.join(".kbackup");
@@ -427,12 +726,11 @@ mod tests {
         let dir = scratch("other");
         let path = dir.join("OUTLINE.OTL");
         fs::write(&path, b"one").unwrap();
-        let (file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
-        assert!(!file.changed_on_disk());
+        let (mut file, _) = OutlineFile::open(path.to_str().unwrap()).unwrap();
         fs::write(&path, b"longer than one").unwrap();
-        assert!(file.changed_on_disk());
+        assert_eq!(file.save(b"ours", false).unwrap(), Save::Changed);
         fs::remove_file(&path).unwrap();
-        assert!(file.changed_on_disk());
+        assert_eq!(file.save(b"ours", false).unwrap(), Save::Changed);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -444,7 +742,7 @@ mod tests {
         let link = dir.join("link.OTL");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let (mut file, _) = OutlineFile::open(link.to_str().unwrap()).unwrap();
-        file.save(b"two").unwrap();
+        assert_eq!(file.save(b"two", false).unwrap(), Save::Saved);
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert!(fs::symlink_metadata(&link)
             .unwrap()

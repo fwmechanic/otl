@@ -78,8 +78,9 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
   saves (its backup mode `undel`), in the same folder and under the same kind
   of name. SKPlus keeps no backup.
   - Nothing in `.kbackup` is ever written over or removed. A name that is
-    taken by other contents, which takes two saves within one second, gets
-    `-2`, `-3` at its end.
+    already occupied gets a numeric suffix such as `-2`. A retry reuses a
+    backup with the same contents and modification time. History uses the
+    preserved modification times to order saves across a clock change.
   - A kept version has the permissions of the file it was.
   - A save of what the file already holds writes nothing and keeps nothing;
     the status line says "Saved" all the same. A save after the cursor has
@@ -92,7 +93,12 @@ what Enter does, but Alt with it does nothing (`enter-keypad-alt`).
 - A save writes a new file beside the old one and moves it over, so that a
   crash in the middle leaves the old file whole. SKPlus writes in place.
 - If the file was changed by something else since otled read or saved it, a save
-  asks before overwriting it. SKPlus does not look.
+  asks before overwriting it. The answer applies to the version seen when the
+  question appeared. Two otled saves in the same folder take turns. On a
+  filesystem with atomic exchange, an external replacement during the final
+  write is also kept, and otled shows where to find it. On filesystems with
+  ordinary rename alone, an outside writer can still race the final check.
+  SKPlus does not look.
 - The marks of the block (attribute bit 04h) are written whether the block
   shows or not. SKPlus writes them only while the block shows, and after a
   load it does not show: a file that SKPlus loads and saves again has lost

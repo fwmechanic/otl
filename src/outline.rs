@@ -1002,9 +1002,10 @@ struct Before {
     left: usize,
     previous: Option<usize>,
     after_box: Option<usize>,
-    found: Option<Place>,
+    search: Search,
+    note: Option<Note>,
+    note_visit: usize,
     changed: bool,
-    quiet: bool,
 }
 
 pub struct Editor {
@@ -1069,6 +1070,7 @@ pub struct Editor {
     /// The note of the cursor's headline while its window is open: the keys go
     /// to it. What it changes is in the headline at once.
     note: Option<Note>,
+    note_visit: usize,
     /// The size of a note's window (SKPlus's own is 8 by 48, over the outline's
     /// corner).
     note_rows: usize,
@@ -1171,6 +1173,7 @@ impl Editor {
             prefix: None,
             notice: None,
             note: None,
+            note_visit: 0,
             note_rows: SKPLUS_NOTE_ROWS,
             note_cols: SKPLUS_NOTE_COLS,
             after_box: None,
@@ -1297,7 +1300,11 @@ impl Editor {
                 // A part is a headline with all that is under it, so what it
                 // is under waits right before it.
                 let above = |h: &&Headline| h.level < part.level;
-                return out.gaps.get(k)?.iter().rev().find(above);
+                return out.gaps[..=k]
+                    .iter()
+                    .rev()
+                    .flat_map(|gap| gap.iter().rev())
+                    .find(above);
             }
             // On the top level of what was in sight then: beside the first
             // headline of the part that it lies in, of the hoist around.
@@ -2268,6 +2275,7 @@ impl Editor {
     /// One step: what `act` does to the headlines is one change (`step`).
     fn one_step<T>(&mut self, act: impl FnOnce(&mut Editor) -> T) -> T {
         let in_note = self.note.is_some() && self.notice.is_none() && self.prompt.is_none();
+        let visit = self.note_visit;
         if !in_note {
             self.keep();
         }
@@ -2276,7 +2284,7 @@ impl Editor {
         let (made, before) = (self.made, self.before());
         let done = act(self);
         self.follow_parts(made, before);
-        if !(in_note && self.note.is_some()) {
+        if !(in_note && self.note.is_some() && self.note_visit == visit) {
             self.keep();
         }
         done
@@ -2294,9 +2302,10 @@ impl Editor {
             left: self.left,
             previous: self.previous,
             after_box: self.after_box,
-            found: self.search.found,
+            search: self.search.clone(),
+            note: self.note.clone(),
+            note_visit: self.note_visit,
             changed: self.changed,
-            quiet: self.notice.is_none() && self.prompt.is_none(),
         })
     }
 
@@ -3063,12 +3072,14 @@ impl Editor {
         self.left = before.left;
         self.previous = before.previous;
         self.after_box = before.after_box;
-        self.search.found = before.found;
+        self.search = before.search;
+        self.note = before.note;
+        self.note_visit = before.note_visit;
         self.changed = before.changed;
-        if before.quiet {
-            self.notice = None;
-            self.prompt = None;
-        }
+        // A refused change ends its question at the original cursor.
+        self.replacing = None;
+        self.notice = None;
+        self.prompt = None;
     }
 
     /// What needs the whole outline is done with it: taking a change back,
@@ -4161,6 +4172,7 @@ impl Editor {
         let mut note = Note::open(h.note.as_deref(), self.note_rows, self.note_cols);
         note.set_history(std::mem::take(&mut h.note_history));
         self.note = Some(note);
+        self.note_visit = self.note_visit.wrapping_add(1);
         self.search.in_note = false;
     }
 
@@ -5181,6 +5193,10 @@ const CP437_LOW: [char; 16] = [
 ];
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "each expected element is a column range"
+)]
 mod tests {
     use super::*;
     use crate::note::{MAX_NOTE_BYTES, SKPLUS_NOTE_COLS, SKPLUS_NOTE_ROWS};
@@ -6133,7 +6149,11 @@ mod tests {
         let mut ed = editor("block-copy");
         keys(&mut ed, "down down down down down c-y");
         let lost = taken_away(&old, &ed.headlines(), "then");
-        assert_eq!(lost[0].after, [b"D kid".to_vec(), b"B kid".to_vec()]);
+        assert!(lost[0]
+            .after
+            .iter()
+            .map(Vec::as_slice)
+            .eq([&b"D kid"[..], b"B kid"]));
         keys(&mut ed, "c-pgup");
         assert_eq!(
             ed.bring_back(&lost[0]),
@@ -7003,7 +7023,7 @@ mod tests {
                     to_hoist += usize::from(!ed.hoists.is_empty());
                 }
                 // Now and then a paste: of one line, of several, of what no file holds.
-                if (seed >> 10) % 23 == 0 {
+                if (seed >> 10).is_multiple_of(23) {
                     const PASTES: [&str; 5] = [
                         "pasted",
                         "a line\nand another\n\n  and a third",
@@ -7016,7 +7036,7 @@ mod tests {
                 }
                 // And a URL, one that fits a note's line or one that does not: as
                 // a paste, and as the answer Y sends it to the note.
-                if (seed >> 9) % 29 == 0 {
+                if (seed >> 9).is_multiple_of(29) {
                     let more = "x".repeat(if seed >> 21 & 1 == 0 { 3 } else { 600 });
                     let url = format!("https://a.example/{more}");
                     typed.push("(a URL)");
@@ -7027,7 +7047,7 @@ mod tests {
                 }
                 // And the ways of a WikiWord: to a headline anywhere in the
                 // outline, and a headline made at its end.
-                if (seed >> 12) % 37 == 0 {
+                if (seed >> 12).is_multiple_of(37) {
                     typed.push("(a WikiWord)");
                     let all = ed.headlines().len();
                     match seed >> 20 & 3 {
@@ -7037,7 +7057,7 @@ mod tests {
                 }
                 // And the block hoisted: two headlines marked, each with
                 // those under it, some way apart.
-                if (seed >> 11) % 41 == 0 {
+                if (seed >> 11).is_multiple_of(41) {
                     let apart = ["down"; 3];
                     let apart = &apart[..1 + (seed >> 18) as usize % 3];
                     let marks = ["c-k", "l"];
@@ -7049,7 +7069,7 @@ mod tests {
                 }
                 // And a word that becomes a date when the next key ends it,
                 // or a tag that is one as it is typed.
-                if (seed >> 13) % 31 == 0 {
+                if (seed >> 13).is_multiple_of(31) {
                     typed.push("(a word)");
                     const WORDS: [&str; 10] = [
                         "@wed",
@@ -7068,7 +7088,7 @@ mod tests {
                     dated += usize::from(ed.word_here().is_some() && word < 6);
                 }
                 // And a filter, as the list of `a-f` runs one.
-                if (seed >> 14) % 19 == 0 {
+                if (seed >> 14).is_multiple_of(19) {
                     typed.push("(a filter)");
                     let _ = ed.filter(Filter::ALL[(seed >> 22) as usize % Filter::ALL.len()]);
                 }
@@ -7851,6 +7871,50 @@ mod tests {
         let mut ed = Editor::with(heads.collect());
         ed.set_clock(monday_noon());
         ed
+    }
+
+    #[test]
+    fn refusing_replace_all_restores_the_open_note_and_its_history() {
+        let mut lines = dotted(&["Parent", ".A", ".B", "Tail"]).lines;
+        lines[1].note = Some(b"cat one".to_vec());
+        lines[2].note = Some(b"cat two".to_vec());
+        let mut ed = Editor::with(lines);
+        keys(&mut ed, "down c-k l down c-k l c-k [");
+        assert_eq!(ed.hoisted(), Some(Hoisted::Parts(2)));
+        assert_eq!(under(&ed).as_deref(), Some("Parent"));
+        keys(&mut ed, "c-pgup c-q a text:cat enter text:dog enter");
+        assert_eq!(ed.notice(), Some(Notice::Replace));
+        assert_eq!(keys(&mut ed, "a"), [Outcome::AcrossParts]);
+        assert_eq!(place(&ed), (0, Some(0), 0));
+        assert_eq!(ed.note().unwrap().bytes().unwrap(), b"cat one");
+        assert!(ed.replacing.is_none() && ed.notice().is_none());
+        keys(&mut ed, "text:Z esc");
+        assert_eq!(ed.headlines()[1].note.as_deref(), Some(&b"Zcat one"[..]));
+        assert_eq!(ed.headlines()[2].note.as_deref(), Some(&b"cat two"[..]));
+        keys(&mut ed, "a-bksp");
+        assert_eq!(ed.headlines()[1].note.as_deref(), Some(&b"cat one"[..]));
+        assert!(!ed.changed());
+    }
+
+    #[test]
+    fn switching_between_notes_starts_a_new_outline_undo_step() {
+        for switch in ["c-q z", "c-l"] {
+            let mut lines = dotted(&["A", "B"]).lines;
+            for h in &mut lines {
+                h.note = Some(b"cat".to_vec());
+            }
+            let mut ed = Editor::with(lines);
+            keys(&mut ed, "c-q f text:cat enter home text:x end");
+            keys(&mut ed, switch);
+            assert_eq!((ed.cur, ed.note.is_some()), (1, true), "{switch}");
+            keys(&mut ed, "home text:y esc a-bksp");
+            assert_eq!(ed.cur, 1, "{switch}");
+            assert_eq!(note_text(&ed, 0), "xcat");
+            assert_eq!(note_text(&ed, 1), "cat");
+            keys(&mut ed, "a-bksp");
+            assert_eq!(ed.cur, 0);
+            assert_eq!(note_text(&ed, 0), "cat");
+        }
     }
 
     /// How the tags of the window's rows show, row by row.

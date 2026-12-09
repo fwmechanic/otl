@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use otl::compare::{compare, note_lines, summary, Kind, NoteLine, Step};
@@ -9,14 +9,14 @@ use otl::outline::{Editor, Headline};
 use otl::versions::{self, Version};
 
 fn usage(prog: &str) -> ! {
-    eprintln!(
+    diagnostic(&format!(
         "Usage: {prog} <file | -> \
          [--json] [--dump] [--offsets] [--validate] \
-         [--enc cp437|latin1|ascii|utf8] [--text] [--canon] \
+         [--enc cp437|latin1|ascii|utf8] [--text] [--canon|--canon-no-notes] \
          [--show-cursor]\n       \
          {prog} --diff <old> <new>\n       \
          {prog} --history <file>... [--find <text>]"
-    );
+    ));
     std::process::exit(2);
 }
 
@@ -194,7 +194,7 @@ fn delta_field(d: i16) -> String {
 ///   note
 ///   <note text...>   (CRLF normalized to LF)
 ///   /note
-fn render_canon(recs: &[Rec], show_cursor: bool) -> String {
+fn render_canon(recs: &[Rec], show_cursor: bool, show_notes: bool) -> String {
     let mut out = String::new();
     for r in recs {
         let text_len_raw: u16 = r.len_text as u16;
@@ -215,6 +215,10 @@ fn render_canon(recs: &[Rec], show_cursor: bool) -> String {
         if r.flags.has_note {
             out.push_str(&format!("noteLen={:04x}\n", r.note_len as u16));
             out.push_str("note\n");
+            if !show_notes {
+                out.push_str("[note body omitted]\n/note\n");
+                continue;
+            }
             let note_norm = r.note.as_deref().unwrap_or("").replace("\r\n", "\n");
             out.push_str(&note_norm);
             if !note_norm.ends_with('\n') {
@@ -230,7 +234,7 @@ fn render_canon(recs: &[Rec], show_cursor: bool) -> String {
 /// SKPlus loads such files all the same, so these are warnings.
 fn validate(outline: &Outline) {
     for a in &outline.anomalies {
-        eprintln!("WARN: {a}");
+        diagnostic(&format!("WARN: {a}"));
     }
     let recs = &outline.recs;
     let levels = depths(recs);
@@ -439,7 +443,7 @@ fn diff_mode(old: &Path, new: &Path) -> io::Result<String> {
 /// order given, each named by its file name.
 fn versions_of(files: &[String]) -> io::Result<Vec<Version>> {
     if let [file] = files {
-        let path = PathBuf::from(file);
+        let path = versions::outline_path(Path::new(file))?;
         let mut all = versions::kept(&path)?;
         match fs::metadata(&path).and_then(|meta| meta.modified()) {
             Ok(written) => all.push(Version {
@@ -551,9 +555,39 @@ fn history(versions: &[Version], find: Option<&str>) -> String {
     }
 }
 
+/// Keep line breaks and tabs while making other control characters visible.
+fn terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            use std::fmt::Write;
+            write!(out, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn print_output(text: String) {
+    if io::stdout().is_terminal() {
+        print!("{}", terminal_text(&text));
+    } else {
+        print!("{text}");
+    }
+}
+
+fn diagnostic(text: &str) {
+    if io::stderr().is_terminal() {
+        eprintln!("{}", terminal_text(text));
+    } else {
+        eprintln!("{text}");
+    }
+}
+
 fn main() {
     if let Err(e) = run() {
-        eprintln!("otl: {e}");
+        diagnostic(&format!("otl: {e}"));
         std::process::exit(1);
     }
 }
@@ -577,7 +611,7 @@ fn run() -> io::Result<()> {
             let [_, old, new] = &raw_args[..] else {
                 usage(&prog());
             };
-            print!("{}", diff_mode(Path::new(old), Path::new(new))?);
+            print_output(diff_mode(Path::new(old), Path::new(new))?);
             return Ok(());
         }
         Some("--history") => {
@@ -598,12 +632,12 @@ fn run() -> io::Result<()> {
             }
             let versions = versions_of(&files)?;
             if let ([file], [_]) = (&files[..], &versions[..]) {
-                eprintln!(
+                diagnostic(&format!(
                     "otl: {file} has no kept versions in {} beside it (otled keeps one at each save)",
                     versions::KEPT_DIR
-                );
+                ));
             }
-            print!("{}", history(&versions, find.map(|s| s.as_str())));
+            print_output(history(&versions, find.map(|s| s.as_str())));
             return Ok(());
         }
         _ => {}
@@ -618,6 +652,7 @@ fn run() -> io::Result<()> {
     let mut do_validate = false;
     let mut plain_text = false;
     let mut canon = false;
+    let mut show_notes = true;
     let mut enc = String::from(ENCODINGS[0]);
     let mut show_cursor = false;
 
@@ -629,6 +664,10 @@ fn run() -> io::Result<()> {
             "--validate" => do_validate = true,
             "--text" => plain_text = true,
             "--canon" => canon = true,
+            "--canon-no-notes" => {
+                canon = true;
+                show_notes = false;
+            }
             "--show-cursor" => show_cursor = true,
             "--enc" => match args.next() {
                 Some(v) if ENCODINGS.contains(&v.as_str()) => enc = v,
@@ -652,12 +691,16 @@ fn run() -> io::Result<()> {
     if do_validate {
         validate(&outline);
     }
+    if !show_notes {
+        print_output(render_canon(recs, show_cursor, false));
+        return Ok(());
+    }
     if do_dump {
-        print!("{}", dump_recs(recs));
+        print_output(dump_recs(recs));
         // fall through to also print offsets if requested
     }
     if do_offsets {
-        print!("{}", dump_offsets(recs));
+        print_output(dump_offsets(recs));
         if !out_json && !plain_text && !canon {
             return Ok(());
         }
@@ -665,13 +708,15 @@ fn run() -> io::Result<()> {
 
     let tree = build_tree(recs);
     if out_json {
-        println!("{}", serde_json::to_string_pretty(&tree).unwrap());
+        let mut json = serde_json::to_string_pretty(&tree).unwrap();
+        json.push('\n');
+        print_output(json);
     } else if plain_text {
-        print!("{}", render_plain_all(&tree, 0));
+        print_output(render_plain_all(&tree, 0));
     } else if canon {
-        print!("{}", render_canon(recs, show_cursor));
+        print_output(render_canon(recs, show_cursor, true));
     } else {
-        print!("{}", render_indented(&tree, ""));
+        print_output(render_indented(&tree, ""));
     }
 
     Ok(())
@@ -830,6 +875,10 @@ mod tests {
         let file = dir.join("T.OTL").to_string_lossy().into_owned();
         let versions = versions_of(std::slice::from_ref(&file)).unwrap();
         assert_eq!(versions.len(), 6);
+        let alias = dir.join("alias.otl");
+        std::os::unix::fs::symlink("T.OTL", &alias).unwrap();
+        let alias = [alias.to_string_lossy().into_owned()];
+        assert_eq!(versions_of(&alias).unwrap(), versions);
         let now = versions[5].name.clone();
         assert_eq!(now.len(), "20261205_100000".len());
         let listed = history(&versions, None);
@@ -883,9 +932,23 @@ mod tests {
             history(&versions_of(&two).unwrap(), None),
             "out.OTL    +0   -0   ~3\nin.OTL   the oldest version: 14 headlines\n"
         );
+        fs::remove_file(&file).unwrap();
+        assert_eq!(versions_of(&alias).unwrap(), versions[..5]);
         // A file that is not there, and has no kept versions either.
         assert!(versions_of(&[dir.join("NONE.OTL").to_string_lossy().into_owned()]).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_output_escapes_controls_and_keeps_json_readable() {
+        assert_eq!(
+            terminal_text("line\t1\r\nline 2\u{7}"),
+            "line\t1\\u000d\nline 2\\u0007"
+        );
+        let value = "before\u{85}after";
+        let json = terminal_text(&serde_json::to_string(value).unwrap());
+        assert!(json.contains("\\u0085"));
+        assert_eq!(serde_json::from_str::<String>(&json).unwrap(), value);
     }
 
     #[test]
@@ -902,7 +965,7 @@ mod tests {
         let plain = render_plain_all(&build_tree(&recs), 0);
         assert_eq!(plain, "Parent\n  Child1\n    Line1\n    Line2\n  Child2\n");
 
-        let canon = render_canon(&recs, false);
+        let canon = render_canon(&recs, false, true);
         assert!(canon.contains("noteLen="));
         assert!(canon.contains("note\nLine1\nLine2\n/note"));
     }
@@ -917,7 +980,7 @@ mod tests {
         buf.push(0x1a);
 
         let recs = parse_otl(&buf, "latin1").expect("parse otl").recs;
-        let canon = render_canon(&recs, false);
+        let canon = render_canon(&recs, false, true);
 
         let expected = concat!(
             "nism open=+ delta=+1 textLen=0001 \"A\"\n",

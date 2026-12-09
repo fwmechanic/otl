@@ -14,7 +14,7 @@
 //! out: they are how the outline was last looked at, not what it holds.
 
 use crate::outline::Headline;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
 /// What became of a headline from the old version to the new one.
@@ -57,27 +57,38 @@ fn note(h: &Headline) -> &[u8] {
 /// The two versions as one outline, in order: each headline of the old one
 /// and each of the new one is in exactly one step that is its place.
 pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
-    let old_texts: Vec<&[u8]> = old.iter().map(|h| &h.text[..]).collect();
-    let new_texts: Vec<&[u8]> = new.iter().map(|h| &h.text[..]).collect();
-    let pairs = align(&old_texts, &new_texts);
-
-    // Moved: what did not line up, and is in the other version word for word.
-    let mut lined_old = vec![false; old.len()];
-    let mut lined_new = vec![false; new.len()];
-    for &(i, j) in &pairs {
-        (lined_old[i], lined_new[j]) = (true, true);
+    let mut repeated = HashSet::new();
+    for version in [old, new] {
+        let mut seen = HashSet::new();
+        for h in version {
+            if !seen.insert(h.text.as_slice()) {
+                repeated.insert(h.text.as_slice());
+            }
+        }
     }
-    let mut came: HashMap<(&[u8], &[u8]), VecDeque<usize>> = HashMap::new();
-    for (j, h) in new.iter().enumerate().filter(|(j, _)| !lined_new[*j]) {
-        came.entry((&h.text, note(h))).or_default().push_back(j);
-    }
+    let [a, b] = [old, new].map(|lines| {
+        lines
+            .iter()
+            .map(|h| {
+                let title = h.text.as_slice();
+                (title, repeated.contains(title).then(|| (note(h), h.level)))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut pairs = align(&a, &b);
     let mut moved_to = vec![None; old.len()];
     let mut moved_from = vec![None; new.len()];
-    for (i, h) in old.iter().enumerate().filter(|(i, _)| !lined_old[*i]) {
-        let there = came.get_mut(&(&h.text[..], note(h)));
-        if let Some(j) = there.and_then(VecDeque::pop_front) {
-            (moved_to[i], moved_from[j]) = (Some(j), Some(i));
-        }
+    // Reserve exact moves before allowing a surviving duplicate to match a
+    // different note or level. Relax each distinction first within a gap.
+    if !repeated.is_empty() {
+        find_moves(old, new, &pairs, &mut moved_to, &mut moved_from, true);
+        pairs = refine(&pairs, old, new, &moved_to, &moved_from, |h| {
+            (&h.text, note(h))
+        });
+    }
+    find_moves(old, new, &pairs, &mut moved_to, &mut moved_from, false);
+    if !repeated.is_empty() {
+        pairs = refine(&pairs, old, new, &moved_to, &moved_from, |h| &h.text);
     }
 
     let mut steps = Vec::with_capacity(old.len().max(new.len()));
@@ -136,6 +147,68 @@ pub fn compare(old: &[Headline], new: &[Headline]) -> Vec<Step> {
         (i, j) = (pi + 1, pj + 1);
     }
     steps
+}
+
+/// Pair matching headlines outside the aligned sequence, once per occurrence.
+fn find_moves(
+    old: &[Headline],
+    new: &[Headline],
+    pairs: &[(usize, usize)],
+    to: &mut [Option<usize>],
+    from: &mut [Option<usize>],
+    same_level: bool,
+) {
+    let mut lined_old = vec![false; old.len()];
+    let mut lined_new = vec![false; new.len()];
+    for &(i, j) in pairs {
+        (lined_old[i], lined_new[j]) = (true, true);
+    }
+    let key = |h: &Headline| same_level.then_some(h.level);
+    let mut came = HashMap::<_, VecDeque<usize>>::new();
+    for (j, h) in new.iter().enumerate() {
+        if !lined_new[j] && from[j].is_none() {
+            came.entry((&h.text, note(h), key(h)))
+                .or_default()
+                .push_back(j);
+        }
+    }
+    for (i, h) in old.iter().enumerate() {
+        if !lined_old[i] && to[i].is_none() {
+            if let Some(j) = came
+                .get_mut(&(&h.text, note(h), key(h)))
+                .and_then(VecDeque::pop_front)
+            {
+                (to[i], from[j]) = (Some(j), Some(i));
+            }
+        }
+    }
+}
+
+/// Align the remaining headlines within each gap, preserving the known moves.
+fn refine<'a, T: Eq + Hash>(
+    anchors: &[(usize, usize)],
+    old: &'a [Headline],
+    new: &'a [Headline],
+    to: &[Option<usize>],
+    from: &[Option<usize>],
+    key: impl Fn(&'a Headline) -> T,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    for (o, n) in anchors.iter().copied().chain([(old.len(), new.len())]) {
+        if i < o && j < n {
+            let ix: Vec<_> = (i..o).filter(|&k| to[k].is_none()).collect();
+            let jx: Vec<_> = (j..n).filter(|&k| from[k].is_none()).collect();
+            let a: Vec<_> = ix.iter().map(|&k| key(&old[k])).collect();
+            let b: Vec<_> = jx.iter().map(|&k| key(&new[k])).collect();
+            pairs.extend(align(&a, &b).into_iter().map(|(x, y)| (ix[x], jx[y])));
+        }
+        if o < old.len() {
+            pairs.push((o, n));
+        }
+        (i, j) = (o + 1, n + 1);
+    }
+    pairs
 }
 
 fn step(kind: Kind, old: Option<usize>, new: Option<usize>) -> Step {
@@ -429,6 +502,35 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn deleting_one_of_two_equal_titles_keeps_the_surviving_headline() {
+        let old = outline(&[
+            (0, "T", "lost"),
+            (0, "A", ""),
+            (0, "B", ""),
+            (0, "T", "kept"),
+        ]);
+        for new in [
+            vec![old[1].clone(), old[2].clone(), old[3].clone()],
+            vec![old[3].clone(), old[1].clone(), old[2].clone()],
+        ] {
+            let lost = crate::lost::taken_away(&old, &new, "today");
+            assert_eq!(lost.len(), 1);
+            assert!(!lost[0].note_only);
+            assert_eq!(lost[0].lines[0].note.as_deref(), Some(&b"lost"[..]));
+            let added = summary(&compare(&new, &old));
+            assert_eq!((added.added, added.gone, added.changed), (1, 0, 0));
+        }
+        let old = outline(&[(0, "A", ""), (1, "T", ""), (0, "T", "")]);
+        let new = outline(&[(0, "A", ""), (0, "T", "")]);
+        let lost = crate::lost::taken_away(&old, &new, "today");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].under.as_deref(), Some(&b"A"[..]));
+        let old = outline(&[(0, "T", "one"), (0, "T", "two")]);
+        let new = outline(&[(0, "T", "edited"), (0, "T", "two")]);
+        assert_eq!(marks(&old, &new), ["~ T (note)", "  T"]);
     }
 
     #[test]
