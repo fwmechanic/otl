@@ -86,9 +86,7 @@ impl Clock {
             Ok(after) => after.as_secs() as i64,
             Err(before) => -(before.duration().as_secs() as i64),
         };
-        // A `c_long`, which is not as wide on every machine.
-        #[allow(clippy::useless_conversion)]
-        let ahead = i64::from(versions::local(time).tm_gmtoff);
+        let ahead = i64::from(versions::local(time).ahead);
         Clock { utc, ahead }
     }
 

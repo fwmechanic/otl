@@ -10,9 +10,13 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 # For the color of an underline; ratatui brings it in anyway. (ratatui's own
 # feature of that name would put every other backend into Cargo.lock.)
 ratatui-crossterm = { version = "0.1", default-features = false, features = ["underline-color"] }
-# For the local time in an old version's name; crossterm brings it in anyway.
-libc = "0.2"
+# For the local time in an old version's name, which it asks the C library
+# for, so that no code here is unsafe. Cargo.lock had it already, for ratatui.
+time = { version = "0.3", default-features = false, features = ["local-offset"] }
 # For the wait on the terminal's answer; crossterm brings it in anyway.
 rustix = { version = "1", features = ["event"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

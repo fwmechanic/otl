@@ -4,9 +4,9 @@
 
 use std::fs;
 use std::io;
-use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use time::{OffsetDateTime, UtcOffset};
 
 /// The folder beside the file that takes each version a save replaces. The name
 /// and what goes into it are k_edit's, so that the two programs keep their old
@@ -14,32 +14,57 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const KEPT_DIR: &str = ".kbackup";
 
 /// A time by this machine's clock, in its parts.
-pub fn local(time: SystemTime) -> libc::tm {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub year: i32,
+    /// The month and the day of the month, each from 1.
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// The day of the week, from Sunday, which is 0.
+    pub weekday: u8,
+    /// How many seconds this machine's clock is ahead of the world's at that
+    /// time (behind it, if the number is below zero).
+    pub ahead: i32,
+}
+
+/// A time by this machine's clock. The C library knows the machine's zone,
+/// and the `time` crate asks it, so that no code here is unsafe. Where the
+/// library does not say, the time is the world's; a time that the calendar
+/// has no year for (beyond 9999) is the first moment of 1970.
+pub fn local(time: SystemTime) -> Local {
     let secs = match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => after.as_secs() as libc::time_t,
-        Err(before) => -(before.duration().as_secs() as libc::time_t),
+        Ok(after) => i64::try_from(after.as_secs()).ok(),
+        Err(before) => i64::try_from(before.duration().as_secs())
+            .ok()
+            .map(|secs| -secs),
     };
-    let mut tm = MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: `localtime_r` reads the seconds and writes the `tm` it is given,
-    // both of which live here; a `tm` of zeros is a valid one if it fails.
-    unsafe {
-        libc::localtime_r(&secs, tm.as_mut_ptr());
-        tm.assume_init()
+    let utc = secs
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let ahead = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
+    let at = utc.checked_to_offset(ahead).unwrap_or(utc);
+    Local {
+        year: at.year(),
+        month: u8::from(at.month()),
+        day: at.day(),
+        hour: at.hour(),
+        minute: at.minute(),
+        second: at.second(),
+        weekday: at.weekday().number_days_from_sunday(),
+        ahead: at.offset().whole_seconds(),
     }
 }
 
 /// A time by this machine's clock as `YYYYMMDD_HHMMSS`, the end of a kept
 /// version's name.
 pub fn stamp(time: SystemTime) -> String {
-    let tm = local(time);
+    let at = local(time);
     format!(
         "{:04}{:02}{:02}_{:02}{:02}{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        at.year, at.month, at.day, at.hour, at.minute, at.second
     )
 }
 
@@ -120,6 +145,51 @@ mod tests {
             assert_eq!(stamp(time), date.trim());
             assert_eq!(stamp(time).len(), 15);
         }
+    }
+
+    #[test]
+    fn a_local_time_has_its_parts_as_the_c_library_has_them() {
+        // In winter and in summer, and before 1970.
+        for unix in [1_767_225_600i64, 1_784_505_600 + 45_296, -86_400 * 400 - 1] {
+            let date = Command::new("date")
+                .args([
+                    format!("--date=@{unix}"),
+                    "+%Y %-m %-d %-H %-M %-S %w %z".to_string(),
+                ])
+                .output()
+                .unwrap();
+            let date = String::from_utf8(date.stdout).unwrap();
+            let parts: Vec<&str> = date.split_whitespace().collect();
+            let time = match u64::try_from(unix) {
+                Ok(after) => UNIX_EPOCH + Duration::from_secs(after),
+                Err(_) => UNIX_EPOCH - Duration::from_secs(unix.unsigned_abs()),
+            };
+            let at = local(time);
+            let shown = [
+                at.year,
+                at.month.into(),
+                at.day.into(),
+                at.hour.into(),
+                at.minute.into(),
+                at.second.into(),
+                at.weekday.into(),
+            ]
+            .map(|part| part.to_string());
+            assert_eq!(shown[..], parts[..7], "{unix}");
+            // `-0730` is seven and a half hours behind.
+            let (sign, digits) = parts[7].split_at(1);
+            let hours: i32 = digits[..2].parse().unwrap();
+            let minutes: i32 = digits[2..].parse().unwrap();
+            let lead = hours * 3600 + minutes * 60;
+            assert_eq!(at.ahead, if sign == "-" { -lead } else { lead }, "{unix}");
+        }
+    }
+
+    #[test]
+    fn a_time_beyond_the_calendar_s_years_is_the_first_moment_of_1970() {
+        let far = UNIX_EPOCH + Duration::from_secs(400_000_000_000);
+        assert_eq!(local(far), local(UNIX_EPOCH));
+        assert_eq!(stamp(far), stamp(UNIX_EPOCH));
     }
 
     #[test]

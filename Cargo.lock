@@ -374,12 +374,12 @@ name = "otl"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "libc",
  "ratatui",
  "ratatui-crossterm",
  "rustix",
  "serde",
  "serde_json",
+ "time",
 ]
 
 [[package]]

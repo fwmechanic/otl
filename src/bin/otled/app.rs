@@ -301,15 +301,15 @@ fn iconv_plain(chars: &[char]) -> Option<Vec<String>> {
 /// has a form of its own (`11:46am Dec 05,2026`).
 fn date_text(time: SystemTime) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let tm = local(time);
+    let at = local(time);
     format!(
         "{:04}{:02}{:02}_{:02}{:02} {} ",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        DAYS[tm.tm_wday.rem_euclid(7) as usize]
+        at.year,
+        at.month,
+        at.day,
+        at.hour,
+        at.minute,
+        DAYS[usize::from(at.weekday % 7)]
     )
 }
 
