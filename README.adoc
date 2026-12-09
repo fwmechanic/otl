@@ -193,65 +193,33 @@ Run `tools/skplus-setup.sh` once to use these SideKick Plus tools.
 
 == Storytime
 
-As someone who _actually used_ DOS-era outliners (and found them VERY
-useful, and lamented their passing from the scene), I have periodically pined
-for them over the ensuing decades, and have even taken stabs over the past
-4-5 years at running Grandview 2.0 in DOSbox, and found it partially
-satisfying, but due to the obvious constraints affecting any DOSbox-hosted
-app (primarily, lack of host-OS-clipboard integration), not compelling.
-
-Aside: in the past month (25.07), I tested `Logseq` which was touted as
-one of the mainstream OSS "desktop" apps maintaining the legacy of DOS-era
-outliners, but I found it not to my liking.
+As someone who _actually used_ DOS-era outliners in their heyday (and found
+them VERY useful, and lamented their passing from the scene as MS Windows
+eclipsed MS-DOS and mice came to rule the (PC) world), I have periodically
+pined for them over the ensuing decades, and have even taken stabs over the
+past 4-5 years at running Grandview 2.0 in DOSbox, and found it partially
+satisfying, but due to the obvious integration constraints affecting any
+DOSbox-hosted app, not compelling.
 
 In some respects I had, back in the day, found the Sidekick Plus outliner
 (I'll call it SKPOTL) superior to GV2 (which added a bunch of PIM features
-which I never used) and (of all things) I enjoyed its outline expand/collapse commands
-working incrementally (vs GV2's which are "all levels at once"), plus a
-different "note editing" mode which might be more intuitive.  But it had been
-so very long since I had used SKPOTL, that most of my memories of actual
-capabilities beyond that had faded almost into oblivion.
+which I never used) and (of all things) I enjoyed its outline expand/collapse
+commands working incrementally (vs GV2's which are "all levels at once"),
+plus a different "note editing" mode which might be more intuitive.  But it
+had been so very long since I had used SKPOTL, that most of my memories of
+actual capabilities beyond that had faded almost into oblivion.
 
-Days ago I ran SKPOTL for the first time in DOSbox (on Linux).  While I'm
+In 25.06 I ran SKPOTL for the first time in DOSbox (on Linux).  While I'm
 still toying with whether to actually use SKPOTL in anger, the answer depends
 in part on whether an ability to import and export data in .OTL files to the
 2025 world can be devised.  The creation of this simple utility, written with
-gpt-5's help, which (fully?) comprehends the .OTL file format, solves (albeit
-clumsily) the export problem.
+codex & gpt-5's help, which (mostly) comprehends the .OTL file format, solved
+(albeit clumsily) the export problem.  This project, in its not-really-usable
+form, stalled for 18 months...
 
-However, the more I use SKPOTL in DOSbox, and with this repo's capability
-established, I think the path of less resistance might be to recreate the
-SKPOTL app as a Rust TUI app (using https://github.com/ratatui/ratatui[Ratatui]?):
-
-.Cons
-* WTF???  Recreating org-mode/logseq/Workflowy (with far far fewer features)?
-
-.Pros
-* it appears to be a feasible 1-person part-time, AI-assisted project.
-* low bar: SKPOTL file format is fairly simple but seems capable of supporting most needs "as is", and "support" for it is already almost done.
-* ratatui is likely to be a complete solution to the TUI dev challenge.
-* Another rust crate is sure to offer host-OS-clipboard integration.
-
-.Base Feature-list
-* OTL file read/write
-* import/export foreign structured content types, e.g. markdown (JSON?).
-* TUI rendering of OTL file.
-* Headline-text editing
-* Headline (OTL structure) modify-in-place commands (eg collapse/expand)
-* Headline (OTL structure) reorganization commands (eg move tree)
-* Note-text editing
-* host-OS-clipboard integration.
-
-.Extra Feature-list
-* URL recognition (hiding) and "execution" (`xdg_open`/`start`?)
-
-
-----
-                                                      ch8 Outlook                         ch7 Notepad
-                                                      |       Outlook Cmd Diagram          |
-                                                      |       |   ch13 Installing          |
-                                                      |       |   |       ch14 Changing    |
-                                                      |       |   |       |       ch15 DYO |
-                                                      |       |   |       |       |        |
-cutpdf Borland.Sidekick.Plus.Owners.Handbook.1988.pdf 145-172,444,317-354,359-360,411-414,125-144
-----
+Over five days in early December 2026, I used Claude Fable 5.2 to build
+`otled`, an extended reimplementation of SKPOTL written in Rust for the Linux
+terminal.  It preserves much of the original keyboard-driven editing and
+reads and writes Borland’s `.OTL` format.  It also adds unlimited undo and
+redo, WikiWord links, date-based filters, clipboard interfacing, and the
+ability to open URLs and linked files.
