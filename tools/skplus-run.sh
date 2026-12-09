@@ -31,6 +31,8 @@ export DISPLAY=${SKPLUS_DISPLAY:-:97}
 unset WAYLAND_DISPLAY
 
 die() { echo "skplus-run: $*" >&2; exit 1; }
+case $NAME in ''|.|..|*/*) die "give the run a name without a path" ;; esac
+[[ $DISPLAY =~ ^:[0-9]+$ ]] || die "expected a local X display such as :97"
 [ -x "$W/venv/bin/python" ] || die "run tools/skplus-setup.sh first"
 [ "$IN" = new ] || [ -f "$IN" ] || die "no such file: $IN"
 [ -f "$SRC/SKPOTL.EXE" ] || die "no SKPOTL.EXE in $SRC (set SKPLUS_DIR)"
@@ -41,6 +43,8 @@ XVFB=$(command -v Xvfb || echo "$W/xvfb/usr/bin/Xvfb")
 # A fresh C: drive each time: SKPlus writes its swap files and the outline there.
 # target/skplus/c on the default display, c96 and so on on others.
 C=$W/c; [ "$DISPLAY" = :97 ] || C=$W/c${DISPLAY#:}
+exec 9>"$C.lock" || exit 1
+flock -n 9 || die "another SKPlus run is using $DISPLAY"
 rm -rf "$C"
 mkdir -p "$C" "$W/out"
 cp "$SRC/SKPOTL.EXE" "$C/"

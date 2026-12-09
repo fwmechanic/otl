@@ -5,8 +5,8 @@
 #   tools/skplus-record-cases.sh [-a] [PATTERN]
 #
 # PATTERN is an extended regular expression that a case's name must match (every
-# case if none is given). A case counts as recorded when its folder has a
-# screen.txt and an out.OTL. With -a those are recorded again too: git status
+# case if none is given). A recorded case has its keys, its outline files
+# and a screen with a known cursor. With -a those are recorded again too: git status
 # then shows whether SKPlus still does what the recording has.
 # Each of the three streams has an X display of its own, from $SKPLUS_DISPLAYS
 # (default ":95 :96 :97"). A case takes about 18 s, so 100 take ten minutes.
@@ -19,7 +19,7 @@
 # write the command and let the replay (recorded_cases_replay) compare.
 #
 # Needs what tools/skplus-run.sh needs (tools/skplus-setup.sh once).
-set -uo pipefail
+set -euo pipefail
 AGAIN=
 if [ "${1:-}" = -a ]; then AGAIN=1; shift; fi
 case "${1:-}" in -*) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
@@ -30,28 +30,59 @@ LOG=target/skplus/log
 mkdir -p "$LOG"
 read -r -a DISPLAYS <<<"${SKPLUS_DISPLAYS:-:95 :96 :97}"
 
-name_of() { echo "$1" | sed -E 's/^tools\/skplus-record\.sh (-n )?([^ ]+) .*/\2/'; }
-recorded() { [ -s "testdata/cases/$1/screen.txt" ] && [ -s "testdata/cases/$1/out.OTL" ]; }
-# The lines of tools/skplus-cases.py that record a case of the pattern: all of
-# them, or those of the cases that are not recorded.
-lines() {
-  tools/skplus-cases.py | grep '^tools/skplus-record\.sh ' | while IFS= read -r line; do
-    name=$(name_of "$line")
-    echo "$name" | grep -q -E -- "$PATTERN" || continue
-    if [ -n "$1" ] || ! recorded "$name"; then echo "$line"; fi
-  done
+[[ -n ${DISPLAYS[0]:-} ]] || { echo "no X displays given" >&2; exit 2; }
+if [[ '' =~ $PATTERN ]]; then :; elif (( $? == 2 )); then
+  echo "invalid case pattern: $PATTERN" >&2; exit 2
+fi
+
+# skplus-cases prints shell commands, with an optional -n before the case name.
+read_case() {
+  local fields=${1#tools/skplus-record.sh }
+  fields=${fields#-n }
+  read -r name input _ <<<"$fields"
+}
+recorded() {
+  local dir=testdata/cases/$name
+  [[ -f $dir/keys.txt && -s $dir/out.OTL ]] &&
+    { [[ $input == new && ! -e $dir/in.OTL ]] || [[ $input != new && -s $dir/in.OTL ]]; } &&
+    grep -qs '^cursor: row ' "$dir/screen.txt"
 }
 
-TODO=$(mktemp "$LOG/todo.XXXXXX") || exit 1
-lines "$AGAIN" >"$TODO"
-echo "to record: $(wc -l <"$TODO")"
-n=${#DISPLAYS[@]}
+plan=$(mktemp "$LOG/plan.XXXXXX")
+trap 'rm -f -- "$plan"' EXIT
+tools/skplus-cases.py >"$plan"
+todo=()
+while IFS= read -r line; do
+  [[ $line == 'tools/skplus-record.sh '* ]] || continue
+  read_case "$line"
+  [[ $name =~ $PATTERN ]] || continue
+  if [[ -n $AGAIN ]] || ! recorded; then todo+=("$line"); fi
+done <"$plan"
+echo "to record: ${#todo[@]}"
+
+record_stream() {
+  local index=$1 display=${DISPLAYS[$1]} failed=0
+  for (( ; index < ${#todo[@]}; index += ${#DISPLAYS[@]} )); do
+    read_case "${todo[index]}"
+    if ! SKPLUS_DISPLAY="$display" sh -c "${todo[index]}" >"$LOG/$name.log" 2>&1; then
+      echo "FAILED $name (see $LOG/$name.log)" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+pids=()
 for i in "${!DISPLAYS[@]}"; do
-  ( awk -v i="$i" -v n="$n" 'NR % n == i' "$TODO" | while IFS= read -r line; do
-      name=$(name_of "$line")
-      SKPLUS_DISPLAY=${DISPLAYS[$i]} sh -c "$line" >"$LOG/$name.log" 2>&1 || echo "FAILED $name (see $LOG/$name.log)"
-    done ) &
+  record_stream "$i" &
+  pids+=("$!")
 done
-wait
-left=$(lines "" | while IFS= read -r line; do name_of "$line"; done | tr '\n' ' ')
-echo "not recorded: ${left:-none}"
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+left=()
+for line in "${todo[@]}"; do
+  read_case "$line"
+  recorded || left+=("$name")
+done
+echo "not recorded: ${left[*]:-none}"
+[[ ${#left[@]} == 0 ]] || status=1
+exit "$status"

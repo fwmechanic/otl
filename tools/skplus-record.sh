@@ -24,10 +24,14 @@ CLOSE=()
 if [ "${1:-}" = -n ]; then CLOSE=(esc sleep:0.4); shift; fi
 [ $# -ge 2 ] || { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 CASE=$1; IN=$2; shift 2
+case $CASE in ''|.|..|*/*) echo "skplus-record: give the case a name without a path" >&2; exit 2 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
 OUT=$REPO/target/skplus/out
 DEST=$REPO/testdata/cases/$CASE
+mkdir -p "$OUT"
+exec 8>"$OUT/$CASE.record.lock"
+flock -n 8 || { echo "already recording $CASE" >&2; exit 1; }
 
 # Two pictures, with the cursor on and off: it blinks, and is the cell that differs.
 # Then f2 twice: when SKPlus has a "Cannot ..." box up, the first f2 only takes
@@ -37,12 +41,18 @@ DEST=$REPO/testdata/cases/$CASE
 rm -f "$OUT/${CASE}"_[ab].png
 "$REPO/tools/skplus-run.sh" "$CASE" "$IN" "$@" sleep:0.4 "blink:${CASE}:1280x720+0+16" "${CLOSE[@]}" f2 sleep:0.6 f2 sleep:1 >/dev/null
 
-mkdir -p "$DEST"
-if [ "$IN" = new ]; then rm -f "$DEST/in.OTL"; else [ "$IN" -ef "$DEST/in.OTL" ] || cp "$IN" "$DEST/in.OTL"; fi
-if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$DEST/keys.txt"; else : > "$DEST/keys.txt"; fi
-cp "$OUT/$CASE.OTL" "$DEST/out.OTL"
+STAGE=$(mktemp -d "$OUT/$CASE.record.XXXXXX")
+trap 'rm -rf -- "$STAGE"' EXIT
+if [ "$IN" != new ]; then cp -- "$IN" "$STAGE/in.OTL"; fi
+if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$STAGE/keys.txt"; else : > "$STAGE/keys.txt"; fi
+cp "$OUT/$CASE.OTL" "$STAGE/out.OTL"
 "$REPO/tools/skplus-screen.py" read "$OUT/${CASE}"_[ab].png \
-  | sed -E 's/[ 1][0-9]:[0-9][0-9][ap]m/--:--xm/' > "$DEST/screen.txt"
+  | sed -E 's/[ 1][0-9]:[0-9][0-9][ap]m/--:--xm/' > "$STAGE/screen.txt"
+grep -E '^cursor: row' "$STAGE/screen.txt" || { echo "skplus-record: the cursor was not found; record $CASE again" >&2; exit 1; }
+# An interrupted install is still missing its screen and will be retried.
+mkdir -p "$DEST"
+rm -f "$DEST/screen.txt"
+if [ "$IN" = new ]; then rm -f "$DEST/in.OTL"; else mv "$STAGE/in.OTL" "$DEST/in.OTL"; fi
+mv "$STAGE/keys.txt" "$STAGE/out.OTL" "$DEST/"
+mv "$STAGE/screen.txt" "$DEST/screen.txt"
 echo "recorded $DEST"
-grep -E '^cursor:' "$DEST/screen.txt"
-grep -q -E '^cursor: row' "$DEST/screen.txt" || { echo "skplus-record: the cursor was not found; record $CASE again" >&2; exit 1; }

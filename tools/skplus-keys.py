@@ -95,6 +95,8 @@ def tap(name):
 
 
 def shot(name):
+    if not name or "/" in name:
+        sys.exit("skplus-keys: give the picture a name without a path")
     # The program's window is the largest one showing; with none, take the whole screen.
     root = d.screen().root
     showing = [w for w in root.query_tree().children if w.get_attributes().map_state == X.IsViewable]

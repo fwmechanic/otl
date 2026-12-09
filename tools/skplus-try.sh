@@ -15,7 +15,7 @@
 # Several can run at once, each with an X display of its own in $SKPLUS_DISPLAY.
 # Needs what tools/skplus-run.sh needs (tools/skplus-setup.sh once), and the otl
 # program built (make build).
-set -uo pipefail
+set -euo pipefail
 [ $# -ge 2 ] || { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 NAME=$1; IN=$2; shift 2
 

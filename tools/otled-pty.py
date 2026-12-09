@@ -83,7 +83,8 @@ def key_bytes(name):
     m = re.fullmatch(r"([cas]+)-(.+)", name)
     if m:
         mods, rest = m.groups()
-    bits = 1 + ("s" in mods) + 2 * ("a" in mods) + 4 * ("c" in mods)
+    shifted = len(rest) == 1 and (rest in SHIFTED or rest.isupper())
+    bits = 1 + ("s" in mods or shifted) + 2 * ("a" in mods) + 4 * ("c" in mods)
     with_mods = ";%d" % bits if bits > 1 else ""
     low = rest.lower()
     if low in LETTER:
@@ -94,9 +95,9 @@ def key_bytes(name):
         return ("\x1b[%d%su" % (CODE[low], with_mods)).encode()
     if len(rest) != 1 or not " " <= rest <= "~":
         sys.exit("otled-pty: not a key: " + name)
-    if rest in SHIFTED or rest.isupper():
+    if shifted:
         own = SHIFTED.get(rest, rest.lower())
-        return ("\x1b[%d:%d;%du" % (ord(own), ord(rest), bits | 2 if bits > 1 else 2)).encode()
+        return ("\x1b[%d:%d;%du" % (ord(own), ord(rest), bits)).encode()
     return ("\x1b[%d%su" % (ord(rest), with_mods)).encode()
 
 
@@ -227,6 +228,8 @@ def main():
     if len(args) < 2 or args[0].startswith("-"):
         sys.exit(__doc__.split("\n\n")[1].strip("\n"))
     name, given, tokens = args[0], Path(args[1]), args[2:]
+    if name in ("", ".", "..") or "/" in name:
+        sys.exit("otled-pty: give the run a name without a path")
     binary = Path(os.environ.get("OTLED_BIN", REPO / "target/release/otled"))
     if not binary.exists():
         sys.exit("otled-pty: no %s (make build)" % binary)
@@ -256,6 +259,8 @@ def main():
     if text is None and status is None:
         print("no screen.txt: no pyte (tools/skplus-setup.sh puts it in target/skplus/venv)")
     print("run:", run)
+    if status:
+        sys.exit(status if status > 0 else 128 - status)
 
 
 if __name__ == "__main__":

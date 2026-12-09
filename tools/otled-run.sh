@@ -29,7 +29,7 @@
 # Run tools/skplus-setup.sh once first, and build otled (make build); $OTLED_BIN
 # names another binary. The X display is $OTLED_DISPLAY (default :98). Nothing
 # appears on the desktop, and the desktop's clipboard is not touched.
-set -uo pipefail
+set -euo pipefail
 PASTE=; SCHEME=; SIZE=
 while getopts p:s:g: opt; do
   case $opt in
@@ -52,9 +52,12 @@ export DISPLAY=${OTLED_DISPLAY:-:98}
 unset WAYLAND_DISPLAY WEZTERM_PANE WEZTERM_UNIX_SOCKET WEZTERM_EXECUTABLE WEZTERM_CONFIG_FILE WEZTERM_CONFIG_DIR
 
 die() { echo "otled-run: $*" >&2; exit 1; }
+case $NAME in ''|.|..|*/*) die "give the run a name without a path" ;; esac
+[[ $DISPLAY =~ ^:[0-9]+$ ]] || die "expected a local X display such as :98"
 PY=$W/venv/bin/python
 [ -x "$PY" ] || die "run tools/skplus-setup.sh first"
 [ -x "$BIN" ] || die "no $BIN (make build)"
+BIN=$(realpath -- "$BIN")
 [ -f "$FILE" ] || die "no such file: $FILE"
 [ -z "$PASTE" ] || [ -f "$PASTE" ] || die "no such file: $PASTE"
 command -v wezterm >/dev/null || die "no wezterm"
@@ -84,9 +87,9 @@ chmod +x "$RUN/bin/xdg-open" "$RUN/bin/wl-paste"
 
 XPID=; WPID=; OPID=
 cleanup() {
-  [ -z "$OPID" ] || kill "$OPID" 2>/dev/null
-  [ -z "$WPID" ] || kill "$WPID" 2>/dev/null
-  [ -z "$XPID" ] || kill "$XPID" 2>/dev/null
+  [ -z "$OPID" ] || kill "$OPID" 2>/dev/null || :
+  [ -z "$WPID" ] || kill "$WPID" 2>/dev/null || :
+  [ -z "$XPID" ] || kill "$XPID" 2>/dev/null || :
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -125,14 +128,14 @@ SKPLUS_OUT="$RUN" "$PY" "$REPO/tools/skplus-keys.py" "$@" sleep:0.5 "shot:$NAME"
 # listens on (named by its process); the pane of a window just started is 0.
 SOCKS=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wezterm
 SOCK=$SOCKS/gui-sock-$WPID
-[ -S "$SOCK" ] || SOCK=$SOCKS/gui-sock-$(pgrep -P "$WPID" -x wezterm-gui | head -1)
+[ -S "$SOCK" ] || SOCK=$SOCKS/gui-sock-$(pgrep -P "$WPID" -x wezterm-gui | head -1 || :)
 WEZTERM_UNIX_SOCKET=$SOCK wezterm cli --no-auto-start get-text --pane-id 0 >"$RUN/screen.txt" 2>"$RUN/screen.err" \
   && WEZTERM_UNIX_SOCKET=$SOCK wezterm cli --no-auto-start get-text --pane-id 0 --escapes >"$RUN/screen.ansi" 2>>"$RUN/screen.err"
 [ -s "$RUN/screen.txt" ] || echo "otled-run: no screen.txt (see $RUN/screen.err); the picture is there" >&2
 
 # What otled copied out. The paste's holder goes first, so that the clipboard is
 # empty unless otled copied.
-if [ -n "$OPID" ]; then kill "$OPID" 2>/dev/null; OPID=; sleep 0.3; fi
+if [ -n "$OPID" ]; then kill "$OPID" 2>/dev/null || :; OPID=; sleep 0.3; fi
 "$PY" "$REPO/tools/otled-x.py" read >"$RUN/clipboard.txt" 2>/dev/null || : >"$RUN/clipboard.txt"
 cleanup
 trap - EXIT
@@ -142,3 +145,4 @@ trap - EXIT
 if [ -e "$RUN/exit.txt" ]; then echo "otled ended: exit $(cat "$RUN/exit.txt")"; else echo "otled was still running"; fi
 if cmp -s "$FILE" "$RUN/$NAME.OTL"; then echo "file: as given"; else echo "file: differs from the one given -> $RUN/$NAME.OTL"; fi
 echo "run: $RUN"
+if [ -e "$RUN/exit.txt" ]; then exit "$(cat "$RUN/exit.txt")"; fi
