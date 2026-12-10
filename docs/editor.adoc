@@ -1,0 +1,125 @@
+= otled editor guide
+:toc: preamble
+:toclevels: 2
+
+See the link:pass:[../README.adoc#build--dev][build and run instructions] to get
+started. Press `f1` in `otled` for the key list. The
+link:../about_skplus/otled_differences.md[behavior reference] documents how
+the editor departs from Sidekick Plus.
+
+== Headlines and notes
+
+`otled` uses SKPlus's keys to move through the outline, edit headline text,
+and make, cut, join, delete, promote, demote or move headlines.
+
+[cols="1,1,1",options="header"]
+|===
+|Action |Keypad |Without a keypad
+|Open one level |`kp+` |`a-=`
+|Close one level |`kp-` |`a--`
+|Open all levels |`c-kp+` |`ca-=`
+|Close all levels |`c-kp-` |`ca--`
+|===
+
+* `f9` or `kp*` opens the current headline's note. `esc` closes the note.
+* `a-c` runs SKPlus's _Go to Next Screen_. Typing always inserts. SKPlus's
+  _Options Insert Mode_ command has no key in `otled`.
+
+== Desktop Clipboard interaction
+
+* `c-c` copies the headline text or the open note. `c-v` or the terminal's
+  paste inserts one line into the headline or several lines into its note.
+  For characters outside code page 437, `otled` uses `iconv` and its own
+  substitutions to find a plain equivalent, such as `"` for a curly quote
+  or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
+
+== Infinite Undo/Redo
+
+* `a-bksp` undoes the last change, including deleting a headline and its
+  descendants, joining, moving, pasting or replacing text.  Press it again
+  to undo an earlier change. `as-bksp` redoes the most recently undo'ne
+  change.  Inside a note these keys act on the note.
+
+== Saving and recovery
+
+* `f2` saves the whole outline. In the headline view, `esc` saves any
+  unsaved changes and exits. In an open note, `esc` closes the note.
+  Each save keeps the version it replaces beside the file as
+  `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
+* `a-h` lists what saves removed, newest first. `enter` brings the selected
+  headline back where it was, with its descendants and their notes.
+
+*Opening the same outline twice.* The first `otled` session can edit.
+A second opens the last saved outline with *Read-only* on the status line.
+You can browse, search, copy text, and export to a new file. To edit the
+latest version, close the writer and reopen the outline. An empty file such
+as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The system
+releases the lock when the writer exits, even after a crash.
+
+== Blocks and hoisting
+
+* `f7` and `f8` mark the start and end of a block. `c-k l` marks a single
+  headline. `c-k c` copies the block after the cursor's headline, `c-k v`
+  moves it there, and `c-k y` deletes it.
+* `a-[` hoists the cursor's headline. Only that headline and its descendants
+  are in view, and commands and searches act within that view. `a-]` leaves
+  the hoist.
+* `c-k [` hoists a marked block. Each part shows its headline and
+  descendants. The editor refuses changes that cross between parts.
+* `c-k w` exports the marked block, the hoisted headlines, or the whole
+  outline to a new `.OTL` file. The destination name must be free.
+
+== Find and replace
+
+* `c-q f` searches headlines and notes from the cursor. `c-l` finds the
+  next match. A match in a note opens its window. Press `esc` to close it
+  and `c-l` to continue. The same search keys work inside a note.
+* `c-q a` asks about each replacement through the end of the outline.
+  At the prompt, `a` replaces this match and all remaining matches. `q` ends
+  the operation.
+* `c-q o` sets the search options, including case, whole words, where to
+  start, and whether to search notes, hidden headlines or only the marked
+  block. Block sorting and sound-alike search are still unimplemented.
+
+== Saving & Opening references to websites and local files
+
+* A headline shows `↗` when its note contains a web address (`http://` or
+  `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
+  The address can appear anywhere in the note.
+* Pressing `a-u` will open the site or file using `xdg-open`.
+* Pressing `a-u` when the headline's note contains multiple URL/or local file
+  references will cause a menu from which one can be chosen, to be offered.
+* When a paste into a headline or note includes a web URL with a query,
+  `S` strips the query and `K` or `enter` keeps it. With several queries,
+  `A` strips all remaining queries and `N` keeps them. Stripping preserves
+  any `#fragment`.
+
+== WikiWords
+
+ * A WikiWord is one containing two or more capital letters, as in `WikiWord` or `OTL`.
+ * A headline beginning with a WikiWord is said to define it (it is expected that the user will provide the definition after the WikiWord, and/or in child notes & headlines).
+ * Non-defining (non-headline-leading) occurrences of a WikiWord are said to be *references* to it.
+ ** References to *defined* WikiWords are shown in amber (`OTLED_WIKI_COLOR` overrides the color).
+ ** References to *undefined* WikiWords are amber _underlined_.
+ ** When the cursor is on or just after a reference in headline text, the first
+    word of each visible defining headline appears in reverse video in the
+    WikiWord color.
+ * Pressing `a-u` with the cursor on a WikiWord, jumps to its defining headline or offers to create one
+   when there is no URL to open. `a-left` jumps back and `a-right` jumps forward again.
+
+== Dates and filters
+
+* `c-d` inserts the date, time and weekday (`20261205_1254 Sat`). `c-q u`
+  starts a new headline with them at the end of the outline.
+* Recognized time tags appear in cyan in a headline. `@261209` means December 9, 2026.
+  `@20261209` also works, and `@261209_1500` adds a time. `@<261209`
+  means before that day and `@>261209` means from then on. With the cursor
+  on a tag, the status line describes it, for example `deadline Fri Dec 11: 4d away`.
+* `@wed`, `@tomorrow` and `@12/9` turn into dates when the cursor leaves
+  the word. `@<wed` becomes a deadline. Other tags include `@bh` for local
+  business hours, `@bhe` for Eastern business hours, and `@spring` for the
+  season. `a-x` adds or removes the done mark (`@!261209`).
+* `a-f` offers _Now_, _Today_, _This week_, _Overdue_ and _Done this week_.
+  The chosen filter shows matching headlines with their descendants. In
+  that view tags are green when they hold under the filter and red when they
+  do not. `a-r` runs the filter again.

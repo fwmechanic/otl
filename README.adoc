@@ -1,197 +1,112 @@
-= OTL - "Sidekick Plus" Outliner file decoder
+= otled — A terminal-based outliner
 :toc: preamble
 :toclevels: 2
 
-image::https://github.com/fwmechanic/otl/actions/workflows/check.yml/badge.svg?branch=master[check,link=https://github.com/fwmechanic/otl/actions/workflows/check.yml]
+`otled` is a keyboard-driven outliner for Linux, written in Rust. It brings
+the fast headline editing and folding of Borland Sidekick Plus to a modern
+terminal, with attached notes, search, undo, links, and time-based views.
+It opens and saves the original Sidekick Plus `.OTL` files directly.
 
-`otl` decodes the `.OTL` files used by Outlook, the outliner in Borland's
-Sidekick Plus for MS-DOS (circa 1988). `otled` edits those files in a terminal.
+image::docs/otled.png[otled in WezTerm showing a release plan with nested headlines and a highlighted WikiWord]
+
+The editor running in WezTerm on an example release plan. The cursor is just
+after a reference to `ReleaseNotes`, and the defining headline's first word is
+highlighted below.
+
+== Features
+
+* Create, reorder, promote, and demote headlines. Fold branches one level at
+  a time, mark and move blocks, or hoist part of the outline into its own view.
+* Edit notes attached to headlines, copy and paste through the desktop
+  clipboard, and undo or redo changes in both the outline and its notes.
+* Find and replace text in headlines and notes. Follow WikiWords to their
+  defining headlines and open web links or local files from notes.
+* Add dates, deadlines, and done marks to headlines. Filter for what is
+  relevant now, today, or this week, or find overdue or completed items.
+* Recover earlier versions, restore deleted headlines and notes, and
+  export a branch to a new `.OTL` file. A second editor session on the same
+  outline opens it read-only.
+
+See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
 
 [#build--dev]
-== Build & Dev
+== Building and running
+
+Use a current stable Rust toolchain, `prlimit` from util-linux, and a
+terminal that supports the kitty keyboard protocol. For WezTerm, set
+`enable_kitty_keyboard = true`.
+
+From the repository root, open an existing outline or name a new one.
 
 [source,sh]
 ----
-make build                            # Build target/release/otl and otled
-make build RELEASE=0                  # Build both under target/debug/
-make check                            # Format, lint all targets, and run tests
-make help                             # List all Makefile targets
+cargo run --release --bin otled -- work.OTL
 ----
 
-=== Inspect outline files
+Press `f1` for the key list, `f9` to open a headline's note, and `f2` to save.
+Use `make build` to build both binaries under `target/release/`.
+`otled --keytest` reports how the terminal sends each key. On Linux,
+clipboard reads use `wl-paste` and opening links uses `xdg-open`.
 
-* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
-  `make json FILE=path/to/file.OTL` prints JSON.
-* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
-  two versions as one outline. The marks are `<` moved away, `>` moved here,
-  `~` changed text, level or note, `-` gone, and `+` new. For repeated
-  titles, notes and levels break ties. The comparison ignores the cursor,
-  folding and block marks.
-* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
-  from `.kbackup`, newest first. Each entry gives the time, counts of added
-  (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
-  headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
-  matching headline came, went or changed. To compare files you supply,
-  pass them oldest first to `otl --history a.OTL b.OTL`.
-* `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` watches `~/SKPLUS`
-  by default and needs `inotifywait`, `diff` and `flock`. A new file or
-  changed bytes create a binary snapshot and a full canonical dump. The
-  displayed diff omits note bodies.
-* `make roundtrip` reads, rewrites and compares every `.OTL` under
-  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
+== Design and architecture
 
-== Editor
+* The link:src/lib.rs[shared Rust library] handles the file format, outline
+  commands, and editing state. Its editor takes named keys and returns
+  rows and outcomes. Both binaries use the library, and regression tests
+  can drive the editor without a terminal.
+* The link:src/bin/otled/[terminal application] uses Ratatui for rendering
+  and Crossterm for input. Terminal input and clipboard operations stay in
+  the application, with outline and note undo in the shared editor.
+* The link:src/bin/otled/file.rs[save layer] checks for changes on disk,
+  writes a new file beside the original, and keeps the prior version in
+  `.kbackup` before replacement. An OS lock on a sibling file lets only
+  one `otled` session write an outline at a time.
+* The link:src/format.rs[reader and writer] preserve the on-disk format,
+  including code page 437 text, so files can still be exchanged with
+  Sidekick Plus. WikiWords and time tags use ordinary outline text.
 
-[source,sh]
-----
-cargo run --release --bin otled -- FILE.OTL
-----
+== Development methodology
 
-Use a terminal with the kitty keyboard protocol. In WezTerm, set
-`enable_kitty_keyboard = true`. Press `f1` in the editor for the key list.
-To see how your terminal sends SKPlus's keys, run `otled --keytest`.
+image::https://github.com/fwmechanic/otl/actions/workflows/check.yml/badge.svg?branch=master[CI status,link=https://github.com/fwmechanic/otl/actions/workflows/check.yml]
 
-=== Headlines and notes
+The initial editor took shape in about five days of AI-assisted development.
+The project keeps behavioral decisions and verification artifacts alongside
+the code so the work can carry across sessions and tools.
 
-`otled` uses SKPlus's keys to move through the outline, edit headline text,
-and make, cut, join, delete, promote, demote or move headlines.
+* *Agent context.* link:AGENTS.md[AGENTS.md] records the code layout,
+  development commands, compatibility rules, and test expectations.
+  A durable decision log carries context between assistants. The
+  link:.codex/config.toml[project configuration] gives Codex an instruction
+  budget large enough to load the repository guide.
+* *Behavioral specifications.* The Sidekick Plus reference runs in DOSBox.
+  The recording harness drives it with named keys and captures what it saves
+  and what it shows. The link:about_skplus/outliner_behavior.md[behavior reference]
+  documents cases the handbook leaves open, and the
+  link:about_skplus/otled_differences.md[editor differences] record deliberate
+  departures.
+* *Regression testing.* The repository keeps more than 1,200
+  link:testdata/cases/[recorded cases]. Rust replay tests compare the screen
+  and saved bytes for compatible commands. Separate tests cover added
+  features, format round trips, and invariants under randomized editing.
+  The link:tools/otled-pty.py[PTY harness] and
+  link:tools/otled-run.sh[off-screen WezTerm harness] exercise the built
+  binary, including how keys and paste events arrive at the editor.
+* *Adversarial review.* A fresh reviewer examines substantial diffs and
+  traces state, save, and recovery paths. One AI-assisted review found that
+  a refused Replace All across hoisted branches could leave the wrong note
+  active. The fix includes a regression test for the active note and its
+  undo history. link:src/outline.rs[Editor and regression tests]
+* *Quality gates.* `make check` runs formatting, Clippy across all targets,
+  and tests. link:.github/workflows/check.yml[GitHub Actions] runs the same
+  checks on pushes to `master` and pull requests. The crate forbids
+  `unsafe` Rust, and the Linux test runner caps address space.
 
-[cols="1,1,1",options="header"]
-|===
-|Action |Keypad |Without a keypad
-|Open one level |`kp+` |`a-=`
-|Close one level |`kp-` |`a--`
-|Open all levels |`c-kp+` |`ca-=`
-|Close all levels |`c-kp-` |`ca--`
-|===
+== Project history
 
-* `f9` or `kp*` opens the current headline's note. `esc` closes the note.
-* `a-c` runs SKPlus's _Go to Next Screen_. Typing always inserts. SKPlus's
-  _Options Insert Mode_ command has no key in `otled`.
-
-=== Desktop Clipboard interaction
-
-* `c-c` copies the headline text or the open note. `c-v` or the terminal's
-  paste inserts one line into the headline or several lines into its note.
-  For characters outside code page 437, `otled` uses `iconv` and its own
-  substitutions to find a plain equivalent, such as `"` for a curly quote
-  or `EUR` for the euro sign. Characters without a plain equivalent become `?`.
-
-=== Infinite Undo/Redo
-
-* `a-bksp` undoes the last change, including deleting a headline and its
-  descendants, joining, moving, pasting or replacing text.  Press it again
-  to undo an earlier change. `as-bksp` redoes the most recently undo'ne
-  change.  Inside a note these keys act on the note.
-
-=== Saving and recovery
-
-* `f2` saves the whole outline. In the headline view, `esc` saves any
-  unsaved changes and exits. In an open note, `esc` closes the note.
-  Each save keeps the version it replaces beside the file as
-  `.kbackup/NAME.OTL.YYYYMMDD_HHMMSS`, as k_edit does.
-* `a-h` lists what saves removed, newest first. `enter` brings the selected
-  headline back where it was, with its descendants and their notes.
-
-*Opening the same outline twice.* The first `otled` session can edit.
-A second opens the last saved outline with *Read-only* on the status line.
-You can browse, search, copy text, and export to a new file. To edit the
-latest version, close the writer and reopen the outline. An empty file such
-as `.work.OTL.lock` stays beside `work.OTL`. Leave it there. The system
-releases the lock when the writer exits, even after a crash.
-
-=== Blocks and hoisting
-
-* `f7` and `f8` mark the start and end of a block. `c-k l` marks a single
-  headline. `c-k c` copies the block after the cursor's headline, `c-k v`
-  moves it there, and `c-k y` deletes it.
-* `a-[` hoists the cursor's headline. Only that headline and its descendants
-  are in view, and commands and searches act within that view. `a-]` leaves
-  the hoist.
-* `c-k [` hoists a marked block. Each part shows its headline and
-  descendants. The editor refuses changes that cross between parts.
-* `c-k w` exports the marked block, the hoisted headlines, or the whole
-  outline to a new `.OTL` file. The destination name must be free.
-
-=== Find and replace
-
-* `c-q f` searches headlines and notes from the cursor. `c-l` finds the
-  next match. A match in a note opens its window. Press `esc` to close it
-  and `c-l` to continue. The same search keys work inside a note.
-* `c-q a` asks about each replacement through the end of the outline.
-  At the prompt, `a` replaces this match and all remaining matches. `q` ends
-  the operation.
-* `c-q o` sets the search options, including case, whole words, where to
-  start, and whether to search notes, hidden headlines or only the marked
-  block. Block sorting and sound-alike search are still unimplemented.
-
-=== Saving & Opening references to websites and local files
-
-* A headline shows `↗` when its note contains a web address (`http://` or
-  `https://`), a `file://` address, or a local path beginning with `/` or `~/`.
-  The address can appear anywhere in the note.
-* Pressing `a-u` will open the site or file using `xdg-open`.
-* Pressing `a-u` when the headline's note contains multiple URL/or local file
-  references will cause a menu from which one can be chosen, to be offered.
-* When a paste into a headline or note includes a web URL with a query,
-  `S` strips the query and `K` or `enter` keeps it. With several queries,
-  `A` strips all remaining queries and `N` keeps them. Stripping preserves
-  any `#fragment`.
-
-=== WikiWords
-
- * A WikiWord is one containing two or more capital letters, as in `WikiWord` or `OTL`.
- * A headline beginning with a WikiWord is said to define it (it is expected that the user will provide the definition after the WikiWord, and/or in child notes & headlines).
- * Non-defining (non-headline-leading) occurrences of a WikiWord are said to be *references* to it.
- ** References to *defined* WikiWords are shown in amber (`OTLED_WIKI_COLOR` overrides the color).
- ** References to *undefined* WikiWords are amber _underlined_.
- ** When the cursor is on or just after a reference in headline text, the first
-    word of each visible defining headline appears in reverse video in the
-    WikiWord color.
- * Pressing `a-u` with the cursor on a WikiWord, jumps to its defining headline or offers to create one
-   when there is no URL to open. `a-left` jumps back and `a-right` jumps forward again.
-
-=== Dates and filters
-
-* `c-d` inserts the date, time and weekday (`20261205_1254 Sat`). `c-q u`
-  starts a new headline with them at the end of the outline.
-* Recognized time tags appear in cyan in a headline. `@261209` means December 9, 2026.
-  `@20261209` also works, and `@261209_1500` adds a time. `@<261209`
-  means before that day and `@>261209` means from then on. With the cursor
-  on a tag, the status line describes it, for example `deadline Fri Dec 11: 4d away`.
-* `@wed`, `@tomorrow` and `@12/9` turn into dates when the cursor leaves
-  the word. `@<wed` becomes a deadline. Other tags include `@bh` for local
-  business hours, `@bhe` for Eastern business hours, and `@spring` for the
-  season. `a-x` adds or removes the done mark (`@!261209`).
-* `a-f` offers _Now_, _Today_, _This week_, _Overdue_ and _Done this week_.
-  The chosen filter shows matching headlines with their descendants. In
-  that view tags are green when they hold under the filter and red when they
-  do not. `a-r` runs the filter again.
-
-== File format
-
-link:about_skplus/otl_file_format.md[about_skplus/otl_file_format.md] describes the format in full, with the
-evidence for each part: SideKick Plus's own load and save code, the files
-under `~/SKPLUS`, and test files run through the real program.
-link:testdata/skplus_features.OTL[testdata/skplus_features.OTL] is one of those test files.
-
-link:about_skplus/outliner_behavior.md[about_skplus/outliner_behavior.md] says what the outliner does where the
-handbook does not, and link:about_skplus/otled_differences.md[about_skplus/otled_differences.md] where `otled`
-departs from it on purpose.
-
-Run `tools/skplus-setup.sh` once to use these SideKick Plus tools.
-
-* `+tools/skplus-run.sh NAME INPUT.OTL [KEY...]+` runs the real outliner off
-  screen on a copy of a file, sends it the keys, and keeps what it saves and
-  shows under `target/skplus/out/`.
-* `+tools/skplus-record.sh CASE INPUT.OTL KEY...+` records such a run under
-  `testdata/cases/` as a test case the editor must replay: the saved file,
-  and the screen as text.
-* `tools/skplus-cases.py` lists the runs the format document and the recorded
-  cases rest on.
-* `tools/skdis.py` disassembles the outliner's code.
-
-== The Backstory ...
+The project began by reverse-engineering the layout used by Borland's
+Sidekick Plus outliner. The
+link:about_skplus/otl_file_format.md[.OTL format specification] preserves the
+evidence from the original load and save code, files, and DOSBox runs.
 
 === 1988-2025
 
@@ -227,3 +142,45 @@ terminal. It preserves much of the original keyboard-driven editing and reads
 and writes Borland’s `.OTL` format. It also adds unlimited undo and redo,
 WikiWord links, date-based filters, clipboard interfacing, and the ability
 to open URLs and linked files.
+
+== Original file format decoder
+
+The original `otl` command-line utility remains useful for inspecting files,
+exporting their contents, and comparing saved versions. Build it with
+`make build` and run it from `target/release/`.
+
+[source,sh]
+----
+target/release/otl --canon work.OTL
+target/release/otl --json work.OTL
+target/release/otl --diff old.OTL work.OTL
+target/release/otl --history work.OTL
+----
+
+* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
+  `make json FILE=path/to/file.OTL` prints JSON.
+* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
+  two versions as one outline. The marks are `<` moved away, `>` moved here,
+  `~` changed text, level or note, `-` gone, and `+` new. For repeated
+  titles, notes and levels break ties. The comparison ignores the cursor,
+  folding and block marks.
+* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
+  from `.kbackup`, newest first. Each entry gives the time, counts of added
+  (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
+  headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
+  matching headline came, went or changed. To compare files you supply,
+  pass them oldest first to `otl --history a.OTL b.OTL`.
+* `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` watches `~/SKPLUS`
+  by default and needs `inotifywait`, `diff` and `flock`. A new file or
+  changed bytes create a binary snapshot and a full canonical dump. The
+  displayed diff omits note bodies.
+* `make roundtrip` reads, rewrites and compares every `.OTL` under
+  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
+
+Use link:testdata/skplus_features.OTL[the format fixture] to try the decoder.
+With Sidekick Plus installed, run link:tools/skplus-setup.sh[`tools/skplus-setup.sh`]
+to prepare the reference harness. The link:tools/skplus-run.sh[DOSBox runner],
+link:tools/skplus-record.sh[case recorder], and
+link:tools/skdis.py[disassembler] support further format research.
+The link:tools/skplus-cases.py[case generator] lists the test runs behind
+the specification and editor regressions.
