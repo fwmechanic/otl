@@ -1,0 +1,86 @@
+= otled decision log
+:toc: preamble
+
+This log records decisions that shaped `otled`, why they were made, and
+where to verify them. It gives contributors and coding assistants a
+starting point when they pick up work in a new session. The
+link:../AGENTS.md[repository guide] covers how to work in the codebase.
+
+== December 3–4, 2026 | Use the original editor as the reference
+
+Use Sidekick Plus for compatibility questions. The handbook supplies
+command names and general rules. Running the DOS application settles
+details such as what happens at the end of a line or which descendants
+a command affects. The harness records the keys, final screen, and saved
+file so the expected behavior can be replayed in Rust. Deliberate
+departures are documented alongside the reference behavior.
+
+https://github.com/fwmechanic/otled/commit/07b26de[First editing commands] ·
+link:../about_skplus/outliner_behavior.md[Observed behavior] ·
+link:../about_skplus/otled_differences.md[Deliberate differences]
+
+== December 6, 2026 | Use WikiWords for references
+
+A WikiWord names a headline when it appears as the headline's first word.
+References elsewhere lead back to that headline. This lets several places
+point to the same content using ordinary `.OTL` text. The design discussion
+considered clones, which would have shown and synchronized the same content
+in several locations. The maintainer chose links for the use cases at hand.
+
+https://github.com/fwmechanic/otled/commit/ad98651[WikiWord navigation] ·
+https://github.com/fwmechanic/otled/commit/423daf6[Highlight the destination] ·
+link:../src/wiki.rs[Link recognition and tests]
+
+== December 9, 2026 | Expand date words when the cursor leaves them
+
+Expand a recognizable date word after the cursor leaves it, whether it was
+typed, pasted, or already present. This gives the user time to fix a typo
+and lets the same rule work in all three cases. Date conversion is its own
+undo step, so a user can return to the original word.
+
+https://github.com/fwmechanic/otled/commit/08c8011[Date expansion and tests] ·
+link:../about_skplus/otled_differences.md[Time tag behavior]
+
+== December 9, 2026 | Make the agent handoff reproducible
+
+Keep command names, architecture, and verification steps in `AGENTS.md`.
+Give Codex enough instruction space to load that guide. Commit the PTY and
+off-screen WezTerm harnesses so another assistant can reproduce what the
+release binary does with real terminal input. Both harnesses run on copies
+of test outlines and capture the output.
+
+https://github.com/fwmechanic/otled/commit/d4a7160[Instruction budget] ·
+https://github.com/fwmechanic/otled/commit/dcb61d0[Editor harnesses] ·
+https://github.com/fwmechanic/otled/commit/5b98b80[Harden the recording tools]
+
+== December 9, 2026 | Review the paths that undo and save changes
+
+An independent AI-assisted review followed a refused Replace All across
+hoisted branches. The rollback restored the headline cursor but left
+another note active. The fix restored the open note and its editing state
+together, with a regression that checks the note's identity and history.
+
+https://github.com/fwmechanic/otled/commit/b925a09[Review fixes and regressions]
+
+== December 9, 2026 | Give each outline one editor session that can save
+
+Hold a kernel lock on a sibling file while the outline is open for editing.
+The lock stays attached to the sibling across saves, so a second session
+can reliably recognize the writer and open read-only. The OS releases the
+lock on exit, including after a crash. Save-time checks still catch many
+outside edits. Atomic exchange preserves a version displaced by an outside
+writer during the final replacement when the filesystem supports it.
+
+https://github.com/fwmechanic/otled/commit/8d95d6c[Session lock and tests] ·
+link:../src/bin/otled/file.rs[Save and backup implementation]
+
+== December 9, 2026 | Ask before stripping pasted URL queries
+
+A query string can carry tracking data or determine what a URL opens.
+Review each query during a paste, including links embedded in prose. The
+user can strip or keep each query, apply a choice to the rest, or cancel.
+The paste applies once so one undo reverses all the choices. Query
+stripping preserves fragments and surrounding text.
+
+https://github.com/fwmechanic/otled/commit/4b18aa4[Query review and tests] ·
+link:editor.adoc[Editor guide]

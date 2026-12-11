@@ -6,6 +6,7 @@
 the fast headline editing and folding of Borland Sidekick Plus to a modern
 terminal, with attached notes, search, undo, links, and time-based views.
 It opens and saves the original Sidekick Plus `.OTL` files directly.
+I use it as my daily outliner.
 
 image::docs/otled.png[otled in WezTerm showing a release plan with nested headlines and a highlighted WikiWord]
 
@@ -45,8 +46,14 @@ cargo run --release --bin otled -- work.OTL
 
 Press `f1` for the key list, `f9` to open a headline's note, and `f2` to save.
 Use `make build` to build both binaries under `target/release/`.
-`otled --keytest` reports how the terminal sends each key. On Linux,
-clipboard reads use `wl-paste` and opening links uses `xdg-open`.
+`otled --keytest` reports how the terminal sends each key. Opening links
+uses `xdg-open`.
+
+For `c-v` clipboard paste, install `wl-clipboard`, which provides
+`wl-paste` and requires access to the Wayland clipboard. In an X11
+session, paste with your terminal's own shortcut. The editor accepts
+bracketed paste from the terminal on either display system. `c-c` copies
+through the terminal and requires OSC 52 clipboard support.
 
 == Design and architecture
 
@@ -67,15 +74,16 @@ clipboard reads use `wl-paste` and opening links uses `xdg-open`.
 
 == Development methodology
 
-image::https://github.com/fwmechanic/otl/actions/workflows/check.yml/badge.svg?branch=master[CI status,link=https://github.com/fwmechanic/otl/actions/workflows/check.yml]
+image::https://github.com/fwmechanic/otled/actions/workflows/check.yml/badge.svg?branch=master[CI status,link=https://github.com/fwmechanic/otled/actions/workflows/check.yml]
 
 The initial editor took shape in about five days of AI-assisted development.
-The project keeps behavioral decisions and verification artifacts alongside
-the code so the work can carry across sessions and tools.
+The December 2026 snapshot has about 13,000 lines of Rust outside test
+modules and 246 tests in the default suite.
 
 * *Agent context.* link:AGENTS.md[AGENTS.md] records the code layout,
   development commands, compatibility rules, and test expectations.
-  A durable decision log carries context between assistants. The
+  The link:docs/decisions.adoc[decision log] records why particular
+  behaviors were chosen and links to their implementation and tests. The
   link:.codex/config.toml[project configuration] gives Codex an instruction
   budget large enough to load the repository guide.
 * *Behavioral specifications.* The Sidekick Plus reference runs in DOSBox.
@@ -84,7 +92,7 @@ the code so the work can carry across sessions and tools.
   documents cases the handbook leaves open, and the
   link:about_skplus/otled_differences.md[editor differences] record deliberate
   departures.
-* *Regression testing.* The repository keeps more than 1,200
+* *Regression testing.* The repository keeps 1,213
   link:testdata/cases/[recorded cases]. Rust replay tests compare the screen
   and saved bytes for compatible commands. Separate tests cover added
   features, format round trips, and invariants under randomized editing.
@@ -103,45 +111,12 @@ the code so the work can carry across sessions and tools.
 
 == Project history
 
-The project began by reverse-engineering the layout used by Borland's
-Sidekick Plus outliner. The
-link:about_skplus/otl_file_format.md[.OTL format specification] preserves the
-evidence from the original load and save code, files, and DOSBox runs.
-
-=== 1988-2025
-
-As someone who _actually used_ DOS-era outliners in their heyday (and found
-them VERY useful, and lamented their passing from the scene when MS Windows
-eclipsed MS-DOS and mice came to rule the (PC) world), I have repeatedly
-pined for them over the ensuing decades, and have even taken stabs over the
-past 4-5 years at running Symantec's GrandView 2.0 (GV2) in DOSBox, and found
-it partially satisfying, but due to the obvious integration constraints
-affecting any DOSBox-hosted app, not compelling.
-
-I had, back in the day, found the Sidekick Plus outliner (I'll call it
-SKPOTL) in some respects superior to GV2 (which included a bunch of excess
-PIM features) and (of all things) I enjoyed its outline expand/collapse
-commands working incrementally (vs GV2's which are "all levels at once"),
-plus a different "note editing" mode which might be more intuitive.  But it
-had been so very long since I had used SKPOTL, that most of my memories of
-actual capabilities beyond that had faded almost into oblivion.
-
-=== 2025-2026
-
-In June 2025, I ran SKPOTL for the first time in DOSBox on Linux. At the
-time, I was still toying with whether to use SKPOTL in anger. For that to
-work, I needed a way to import and export .OTL data in a form that modern
-tools could use. The creation of this simple utility, written with
-codex & gpt-5's help, which (mostly) comprehends the .OTL file format, solved
-(albeit clumsily) the export problem.  This project, in its not-really-usable
-form, stalled for 18 months...
-
-Over five days in early December 2026, I used Claude Fable 5.2 to build
-`otled`, an extended reimplementation of SKPOTL written in Rust for the Linux
-terminal. It preserves much of the original keyboard-driven editing and reads
-and writes Borland’s `.OTL` format. It also adds unlimited undo and redo,
-WikiWord links, date-based filters, clipboard interfacing, and the ability
-to open URLs and linked files.
+The project began with a decoder for Borland Sidekick Plus's `.OTL` files
+in 2025. In December 2026 it grew into `otled`, a Rust terminal
+outliner that reads and writes those same files. The full
+link:docs/history.adoc[backstory] describes why I returned to DOS-era
+outliners. The link:about_skplus/otl_file_format.md[format specification]
+documents the reverse-engineering evidence.
 
 == Original file format decoder
 
@@ -184,3 +159,8 @@ link:tools/skplus-record.sh[case recorder], and
 link:tools/skdis.py[disassembler] support further format research.
 The link:tools/skplus-cases.py[case generator] lists the test runs behind
 the specification and editor regressions.
+
+== License
+
+`otled` and `otl` are licensed under the GNU General Public License,
+version 3 or later. See link:LICENSE[LICENSE].

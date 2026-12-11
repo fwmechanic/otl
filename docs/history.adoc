@@ -1,0 +1,40 @@
+= Project history
+:toc: preamble
+
+See the link:../README.adoc[project overview] and the
+link:../about_skplus/otl_file_format.md[.OTL format specification].
+
+== 1988-2025
+
+As someone who _actually used_ DOS-era outliners in their heyday (and found
+them VERY useful, and lamented their passing from the scene when MS Windows
+eclipsed MS-DOS and mice came to rule the (PC) world), I have repeatedly
+pined for them over the ensuing decades, and have even taken stabs over the
+past 4-5 years at running Symantec's GrandView 2.0 (GV2) in DOSBox, and found
+it partially satisfying, but due to the obvious integration constraints
+affecting any DOSBox-hosted app, not compelling.
+
+I had, back in the day, found the Sidekick Plus outliner (I'll call it
+SKPOTL) in some respects superior to GV2 (which included a bunch of excess
+PIM features) and (of all things) I enjoyed its outline expand/collapse
+commands working incrementally (vs GV2's which are "all levels at once"),
+plus a different "note editing" mode which might be more intuitive.  But it
+had been so very long since I had used SKPOTL, that most of my memories of
+actual capabilities beyond that had faded almost into oblivion.
+
+== 2025-2026
+
+In June 2025, I ran SKPOTL for the first time in DOSBox on Linux. At the
+time, I was still toying with whether to use SKPOTL in anger. For that to
+work, I needed a way to import and export .OTL data in a form that modern
+tools could use. The creation of this simple utility, written with
+codex & gpt-5's help, which (mostly) comprehends the .OTL file format, solved
+(albeit clumsily) the export problem.  This project, in its not-really-usable
+form, stalled for 18 months...
+
+Over five days in early December 2026, I used Claude Fable 5.2 to build
+`otled`, an extended reimplementation of SKPOTL written in Rust for the Linux
+terminal. It preserves much of the original keyboard-driven editing and reads
+and writes Borland’s `.OTL` format. It also adds unlimited undo and redo,
+WikiWord links, date-based filters, clipboard interfacing, and the ability
+to open URLs and linked files.
