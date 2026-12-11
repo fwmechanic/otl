@@ -29,7 +29,7 @@ help:
 	@echo "  check        fmt + clippy + test"
 	@echo "  canon FILE=  Print canonical dump for FILE"
 	@echo "  json FILE=   Print JSON for FILE"
-	@echo "  watch [OTLDIR=..] [ARGS=..]  Watch dir with watch-otl.sh (default: ~/SKPLUS)"
+	@echo "  watch [OTLDIR=..] [ARGS=..]  Watch dir with tools/watch-otl.sh (default: ~/SKPLUS)"
 	@echo "  diff PREV= CURR=             What differs between two versions of an outline"
 	@echo "  history FILE= [FIND=text]    The saves of FILE, from the versions otled kept"
 	@echo "  binpath      Print built binary path"
@@ -92,7 +92,7 @@ json:
 watch:
 	@test -n "$(OTLDIR)" || (echo "Usage: make watch OTLDIR=<file|dir> [ARGS='--validate']" && exit 2)
 	@echo "Watching: $(OTLDIR)"
-	./watch-otl.sh $(OTLDIR) -- $(ARGS)
+	./tools/watch-otl.sh $(OTLDIR) -- $(ARGS)
 
 diff:
 	@test -n "$(PREV)" -a -n "$(CURR)" || (echo "Usage: make diff PREV=prev.OTL CURR=curr.OTL" && exit 2)

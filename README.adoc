@@ -33,19 +33,18 @@ See the link:docs/editor.adoc[editor guide] for shortcuts and examples.
 [#build--dev]
 == Building and running
 
-Use a current stable Rust toolchain, `prlimit` from util-linux, and a
-terminal that supports the kitty keyboard protocol. For WezTerm, set
-`enable_kitty_keyboard = true`.
-
-From the repository root, open an existing outline or name a new one.
+From the repository root, build with a current stable Rust toolchain.
+Then open an existing outline or name a new one.
 
 [source,sh]
 ----
-cargo run --release --bin otled -- work.OTL
+cargo build --release
+./target/release/otled work.OTL
 ----
 
+Run the editor in a terminal that supports the kitty keyboard protocol.
+For WezTerm, set `enable_kitty_keyboard = true`.
 Press `f1` for the key list, `f9` to open a headline's note, and `f2` to save.
-Use `make build` to build both binaries under `target/release/`.
 `otled --keytest` reports how the terminal sends each key. Opening links
 uses `xdg-open`.
 
@@ -54,6 +53,13 @@ For `c-v` clipboard paste, install `wl-clipboard`, which provides
 session, paste with your terminal's own shortcut. The editor accepts
 bracketed paste from the terminal on either display system. `c-c` copies
 through the terminal and requires OSC 52 clipboard support.
+
+=== Development runner
+
+On Linux, install `prlimit` from util-linux for `cargo test` and
+`cargo run`. The link:.cargo/config.toml[Cargo runner] uses it to cap
+process address space at 4 GiB to contain runaway memory allocations.
+The built editor runs directly without this runner.
 
 == Design and architecture
 
@@ -76,9 +82,16 @@ through the terminal and requires OSC 52 clipboard support.
 
 image::https://github.com/fwmechanic/otled/actions/workflows/check.yml/badge.svg?branch=master[CI status,link=https://github.com/fwmechanic/otled/actions/workflows/check.yml]
 
-The initial editor took shape in about five days of AI-assisted development.
-The December 2026 snapshot has about 13,000 lines of Rust outside test
-modules and 246 tests in the default suite.
+The 2025 work produced the decoder and its first round-trip tests. The
+`.OTL` format specification and the first DOSBox tools were in place
+before interactive editing began in December 2026.
+
+In about five days of AI-assisted development, that groundwork grew into
+the initial editor, with headline and note editing, search, undo, and a
+growing suite of compatibility recordings. The PTY and off-screen WezTerm
+runners were committed afterward so those release-binary checks were
+reproducible. The December 2026 snapshot has about 13,000 lines of Rust
+outside test modules and 246 tests in the default suite.
 
 * *Agent context.* link:AGENTS.md[AGENTS.md] records the code layout,
   development commands, compatibility rules, and test expectations.
@@ -99,15 +112,17 @@ modules and 246 tests in the default suite.
   The link:tools/otled-pty.py[PTY harness] and
   link:tools/otled-run.sh[off-screen WezTerm harness] exercise the built
   binary, including how keys and paste events arrive at the editor.
-* *Adversarial review.* A fresh reviewer examines substantial diffs and
-  traces state, save, and recovery paths. One AI-assisted review found that
-  a refused Replace All across hoisted branches could leave the wrong note
-  active. The fix includes a regression test for the active note and its
-  undo history. link:src/outline.rs[Editor and regression tests]
+* *Adversarial review.* A separate, read-only AI agent reviews substantial
+  diffs. It receives the task context and checks the diff, call sites, and
+  failure paths independently. The implementing agent addresses the
+  findings and reruns the checks. One review found that a refused Replace
+  All across hoisted branches could leave the wrong note active. The fix
+  includes a regression test for the active note and its undo history.
+  link:src/outline.rs[Editor and regression tests]
 * *Quality gates.* `make check` runs formatting, Clippy across all targets,
   and tests. link:.github/workflows/check.yml[GitHub Actions] runs the same
   checks on pushes to `master` and pull requests. The crate forbids
-  `unsafe` Rust, and the Linux test runner caps address space.
+  `unsafe` Rust.
 
 == Project history
 
@@ -120,45 +135,9 @@ documents the reverse-engineering evidence.
 
 == Original file format decoder
 
-The original `otl` command-line utility remains useful for inspecting files,
-exporting their contents, and comparing saved versions. Build it with
-`make build` and run it from `target/release/`.
-
-[source,sh]
-----
-target/release/otl --canon work.OTL
-target/release/otl --json work.OTL
-target/release/otl --diff old.OTL work.OTL
-target/release/otl --history work.OTL
-----
-
-* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
-  `make json FILE=path/to/file.OTL` prints JSON.
-* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
-  two versions as one outline. The marks are `<` moved away, `>` moved here,
-  `~` changed text, level or note, `-` gone, and `+` new. For repeated
-  titles, notes and levels break ties. The comparison ignores the cursor,
-  folding and block marks.
-* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
-  from `.kbackup`, newest first. Each entry gives the time, counts of added
-  (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
-  headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
-  matching headline came, went or changed. To compare files you supply,
-  pass them oldest first to `otl --history a.OTL b.OTL`.
-* `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` watches `~/SKPLUS`
-  by default and needs `inotifywait`, `diff` and `flock`. A new file or
-  changed bytes create a binary snapshot and a full canonical dump. The
-  displayed diff omits note bodies.
-* `make roundtrip` reads, rewrites and compares every `.OTL` under
-  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
-
-Use link:testdata/skplus_features.OTL[the format fixture] to try the decoder.
-With Sidekick Plus installed, run link:tools/skplus-setup.sh[`tools/skplus-setup.sh`]
-to prepare the reference harness. The link:tools/skplus-run.sh[DOSBox runner],
-link:tools/skplus-record.sh[case recorder], and
-link:tools/skdis.py[disassembler] support further format research.
-The link:tools/skplus-cases.py[case generator] lists the test runs behind
-the specification and editor regressions.
+The `otl` CLI reads `.OTL` files for text or JSON export, comparisons,
+and save history. The link:docs/decoder.adoc[decoder guide] has the commands
+and the DOSBox tools for reproducing the format research.
 
 == License
 

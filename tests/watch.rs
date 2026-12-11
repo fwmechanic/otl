@@ -47,7 +47,7 @@ printf 'MOVED_TO %s/new.OTL\nCLOSE_WRITE %s/existing.OTL\nCLOSE_WRITE %s/existin
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
     let run = Command::new("bash")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/watch-otl.sh"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/watch-otl.sh"))
         .arg(&dir)
         .env("PATH", &path)
         .env("changed", changed)
@@ -87,7 +87,7 @@ printf 'MOVED_TO %s/new.OTL\nCLOSE_WRITE %s/existing.OTL\nCLOSE_WRITE %s/existin
     let alias = temp.join("alias");
     symlink(&dir, &alias).unwrap();
     let run = Command::new("bash")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/watch-otl.sh"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/watch-otl.sh"))
         .arg(&dir)
         .env("PATH", &path)
         .env("OTL_ARCHDIR", alias)

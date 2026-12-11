@@ -1,0 +1,53 @@
+= otl decoder guide
+:toc: preamble
+
+The original `otl` command-line utility remains useful for inspecting files,
+exporting their contents, and comparing saved versions. From the repository
+root, build it with `cargo build --release` or `make build`, then run the
+binary in `target/release/`.
+
+[source,sh]
+----
+target/release/otl --canon work.OTL
+target/release/otl --json work.OTL
+target/release/otl --diff old.OTL work.OTL
+target/release/otl --history work.OTL
+----
+
+== Makefile command reference
+
+* `make run ARGS='--canon path/to/file.OTL'` prints a canonical dump.
+  `make json FILE=path/to/file.OTL` prints JSON.
+* `make diff PREV=prev.OTL CURR=curr.OTL` (`otl --diff OLD NEW`) shows the
+  two versions as one outline. The marks are `<` moved away, `>` moved here,
+  `~` changed text, level or note, `-` gone, and `+` new. For repeated
+  titles, notes and levels break ties. The comparison ignores the cursor,
+  folding and block marks.
+* `make history FILE=path/to/file.OTL` (`otl --history FILE`) lists saves
+  from `.kbackup`, newest first. Each entry gives the time, counts of added
+  (`+`), removed (`-`) and changed or moved (`~`) headlines, and the first
+  headline removed. Add `FIND=text` (`--find TEXT`) to see saves where a
+  matching headline came, went or changed. To compare files you supply,
+  pass them oldest first to `otl --history a.OTL b.OTL`.
+* `make watch [OTLDIR=<file|dir>] [ARGS='--validate']` launches the
+  link:../tools/watch-otl.sh[watcher]. It watches `~/SKPLUS` by default and
+  needs `inotifywait`, `diff` and `flock`. A new file or changed bytes
+  create a binary snapshot and a full canonical dump. The displayed diff
+  omits note bodies.
+* `make roundtrip` reads, rewrites and compares every `.OTL` under
+  `~/SKPLUS` (or `$OTL_SRC_RO_DIR`). It writes only under `target/`.
+
+== Reference fixtures and tools
+
+Use link:../testdata/skplus_features.OTL[the format fixture] to try the decoder.
+With Sidekick Plus installed, run link:../tools/skplus-setup.sh[`tools/skplus-setup.sh`]
+to prepare the reference harness. The link:../tools/skplus-run.sh[DOSBox runner],
+link:../tools/skplus-record.sh[case recorder], and
+link:../tools/skdis.py[disassembler] support further format research.
+The link:../tools/skplus-cases.py[case generator] lists the test runs behind
+the specification and editor regressions.
+
+See the link:../about_skplus/otl_file_format.md[.OTL format specification] for the
+reverse-engineering evidence and the
+link:../about_skplus/Borland.Sidekick.Plus.100a_notes.txt[original DOSBox setup notes]
+for the Sidekick Plus installation and configuration.
